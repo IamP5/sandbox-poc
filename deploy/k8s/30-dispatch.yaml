@@ -23,15 +23,19 @@ spec:
             - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: api}}}
             - {name: DATABASE_URL, value: "postgresql://aidlc_api:$(DB_PASSWORD)@postgres:5432/aidlc"}
             - {name: GRANT_VERIFY_KEY_FILE, value: /etc/grant/grant-verify.pem}
-            - {name: GATEWAY_HEALTH_URL, value: "http://llm-gateway:8080/healthz"}
+            - {name: GATEWAY_CAPABILITIES_FILE, value: /etc/gateway/capabilities.json}
             - {name: ATTACH_URL, value: "ws://localhost:8082/v1/terminal"}
           ports: [{containerPort: 8080, name: public}, {containerPort: 8081, name: ingest}]
           readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 3}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
-          volumeMounts: [{name: grant, mountPath: /etc/grant, readOnly: true}, {name: tmp, mountPath: /tmp}]
+          volumeMounts:
+            - {name: grant, mountPath: /etc/grant, readOnly: true}
+            - {name: capabilities, mountPath: /etc/gateway, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
       volumes:
         - {name: grant, secret: {secretName: grant-verify}}
+        - {name: capabilities, configMap: {name: gateway-capabilities}}
         - {name: tmp, emptyDir: {}}
 ---
 apiVersion: v1

@@ -403,8 +403,9 @@ class KiroCli(CliAdapter):
 
     def argv(self) -> list[str]:
         resume = ["--resume-id", self.ctx.resume_ref] if self.ctx.resume_ref else []
+        model = [] if self.ctx.model == "auto" else ["--model", self.ctx.model]  # "auto" = Kiro picks
         return ["kiro-cli", "chat", "--no-interactive", "--v3", "--trust-all-tools", "--output-format", "stream-json",
-                "--model", self.ctx.model, *resume, self.ctx.prompt]
+                *model, *resume, self.ctx.prompt]
 
     def own_env(self) -> dict[str, str]:
         assert self.api_key, "prepare() sets the key"

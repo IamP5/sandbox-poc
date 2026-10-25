@@ -129,6 +129,18 @@ The gateway holds every provider key and lets a grant spend only through its own
 | Network | Default deny. Egress to DNS, git, gateway and ingest. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
 | Credentials | Grant only, in the runner's start-command env, never in a CR or file. Provider keys only in the gateway | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
 
+## Measured on this cluster
+
+Numbers below come from `.local/clean-os.txt` and `.local/final-run.txt` (5 serial samples unless stated). The client sits on the Mac host, so each includes the NodePort hop.
+
+| What | Value | Note |
+|---|---|---|
+| POST /v1/runs to `runner.started`, warm pool | p50 0.94-0.96 s, max 0.99 s | claim about 0.35 s (spike), bind, StartRunner, runner boot |
+| POST /v1/runs to `turn.started`, warm pool | p50 1.45-1.46 s, max 1.50 s | adds the clone and the first inbox poll |
+| Follow-up POST to `turn.started` | 0.34-0.35 s | NOTIFY wakes the parked poll in the same process |
+| Pool miss, created to runner started | 11-21 s | A pool pod is Ready 3 s after creation. The rest is most likely the pool's allocation recheck (5 s, sourced from OpenSandbox's operator docs) plus quota waits. Inferred, not measured. Size `bufferMin` to the expected burst |
+| Idle close | at exactly `idle_timeout_s` after the last activity | observed on a leftover session: 600 s, with the final commit published |
+
 ## Tradeoffs accepted
 
 - We accept losing Kueue's fair sharing and preemption in exchange for one backend and one lifecycle. `admit()` gives FIFO per tenant and nothing more.
@@ -137,7 +149,7 @@ The gateway holds every provider key and lets a grant spend only through its own
 - We accept that a retried attempt starts its agent cold, with briefs of earlier turns instead of the native session, in exchange for sandboxes that hold nothing worth saving.
 - We accept that a person at the terminal can read the grant (and Kiro's key) from `/proc`, in exchange for never writing either to disk or to the cluster. Both are per-session, and the grant is budgeted and expiring.
 - We accept a third Deployment (`dispatch-attach`) in exchange for the OpenSandbox key staying out of the process sandboxes can reach.
-- We accept the gateway's canned mode on kind (`GATEWAY_CANNED_AVAILABLE=true`), so the real CLIs run end to end without provider keys. It is a manifest setting, and it never reports a vendor key.
+- We accept the gateway's canned mode on kind, so the real CLIs run end to end without provider keys. `up.sh` turns it on only when no provider key is set, the manifests never do, and it never reports a vendor key. The e2e "real CLI" checks therefore prove argv, env, gateway routing and stream parsing, not a model's work.
 
 ## Open questions and risks
 

@@ -16,8 +16,6 @@ spec:
           env:
             - {name: GRANT_VERIFY_KEY_FILE, value: /etc/grant/grant-verify.pem}
             - {name: UPSTREAM_URL, value: "https://api.anthropic.com"}
-            # kind PoC only: without provider keys, canned answers stand in so the real CLIs run end to end.
-            - {name: GATEWAY_CANNED_AVAILABLE, value: "true"}
             - {name: ANTHROPIC_API_KEY, valueFrom: {secretKeyRef: {name: provider-keys, key: anthropic, optional: true}}}
             - {name: OPENAI_API_KEY, valueFrom: {secretKeyRef: {name: provider-keys, key: openai, optional: true}}}
             - {name: KIRO_API_KEY, valueFrom: {secretKeyRef: {name: provider-keys, key: kiro, optional: true}}}

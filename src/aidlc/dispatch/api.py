@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -232,15 +231,16 @@ class Deps:
     poll_wait_s: float = POLL_WAIT_S
 
 
-def gateway_probe(url: str | None) -> Callable[[], Awaitable[GatewayHealth]]:
+def gateway_capabilities(path: str | None) -> Callable[[], Awaitable[GatewayHealth]]:
+    """Which agents the gateway can serve, from the file the deployment writes next to the provider keys.
+
+    Not a live probe: KEDA scales the gateway to zero when no session is live, and an idle gateway must
+    not make every new task look unavailable."""
     async def health() -> GatewayHealth:
-        if not url:
-            return GatewayHealth(ok=False)
         try:
-            async with httpx.AsyncClient(timeout=3) as http:
-                response = await http.get(url)
-            return GatewayHealth.model_validate(response.json()) if response.status_code == 200 else GatewayHealth(ok=False)
-        except (httpx.HTTPError, ValueError):
+            with open(path or "") as fh:
+                return GatewayHealth.model_validate_json(fh.read())
+        except (OSError, ValueError):
             return GatewayHealth(ok=False)
 
     return health
@@ -588,7 +588,7 @@ async def main() -> None:
         verify_key = fh.read()
     pool = await create_pool(dsn, min_size=1, max_size=20)
     hub = Hub()
-    deps = Deps(ApiStore(pool), hub, verify_key, gateway_probe(os.environ.get("GATEWAY_HEALTH_URL")),
+    deps = Deps(ApiStore(pool), hub, verify_key, gateway_capabilities(os.environ.get("GATEWAY_CAPABILITIES_FILE")),
                 attach_url=os.environ.get("ATTACH_URL", "ws://localhost:8082/v1/terminal"))
     servers = [
         _Server(uvicorn.Config(build_public_app(deps), host="0.0.0.0", port=8080, proxy_headers=False, timeout_graceful_shutdown=5)),

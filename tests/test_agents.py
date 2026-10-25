@@ -111,7 +111,7 @@ def test_kiro_argv_and_env_after_key_fetch():
     a = KiroCli(ctx(AgentKind.KIRO, resume="k1"))
     a.api_key = "ksk_vendor"
     assert a.argv() == ["kiro-cli", "chat", "--no-interactive", "--v3", "--trust-all-tools", "--output-format",
-                        "stream-json", "--model", "auto", "--resume-id", "k1", a.ctx.prompt]
+                        "stream-json", "--resume-id", "k1", a.ctx.prompt]  # model "auto" = let Kiro pick
     proxy = "http://egress-proxy.aidlc-system:3128"
     assert a.env() == {
         "PATH": "/usr/bin:/bin", "HOME": "/workspace/home", "LANG": "C.UTF-8",

@@ -57,7 +57,7 @@ Nothing is mounted into a sandbox. The grant reaches it only in the env of the r
 |---|---|
 | `DATABASE_URL` | `postgresql://aidlc_api:<pw>@postgres:5432/aidlc` |
 | `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
-| `GATEWAY_HEALTH_URL` | `http://llm-gateway:8080/healthz`. The API answers 422 for an agent the gateway cannot serve |
+| `GATEWAY_CAPABILITIES_FILE` | `/etc/gateway/capabilities.json`, from ConfigMap `gateway-capabilities` that `up.sh` writes (booleans only). The API answers 422 for an agent the gateway cannot serve. It is a file, not a probe, because KEDA scales the gateway to zero |
 | `ATTACH_URL` | `ws://localhost:8082/v1/terminal`, returned with each terminal ticket |
 
 ### dispatch-reconciler

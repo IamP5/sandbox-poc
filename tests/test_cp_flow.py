@@ -354,3 +354,36 @@ async def test_runner_env_holds_only_the_grant_and_service_urls(world) -> None:
     assert set(env) == {"AIDLC_GRANT", "INGEST_URL", "GATEWAY_URL", "GIT_URL", "HOME", "WORKSPACE"}
     grant = verify(env["AIDLC_GRANT"], PUBLIC)
     assert grant.agent is AgentKind.STUB and not grant.vendor_key
+
+
+async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world, reconciler_pool) -> None:
+    """Two replicas tick concurrently against one database and a provider whose list lags."""
+    import asyncio
+
+    second = Reconciler(ReconcilerStore(reconciler_pool), world.backend, Publisher(world.git_url, "unused"), PRIVATE,
+                        RunnerEnv("http://ingest", "http://gw", world.git_url, "http://proxy:3128"))
+    [tid] = await world.post("orders")
+    await world.reconciler.tick()  # inserts attempt 1
+    real_ensure = world.backend.ensure
+    gate = asyncio.Event()
+
+    async def blind_ensure(ref, pool, timeout_s):
+        # Both replicas list before either create lands, so each creates its own sandbox.
+        world.backend.n += 1
+        sid = f"sb-race-{world.backend.n}"
+        await gate.wait()
+        world.backend.sandboxes[sid] = SandboxObservation(sandbox_id=sid, ref=ref, phase=SandboxPhase.RUNNING,
+                                                          created_at=datetime.now(UTC))
+        return sid
+
+    world.backend.ensure = blind_ensure
+    racing = asyncio.gather(world.reconciler.tick(), second.tick())
+    await asyncio.sleep(0.05)
+    gate.set()
+    await racing
+    world.backend.ensure = real_ensure
+    assert len(world.backend.sandboxes) == 2
+    await world.settle()
+    assert len(world.backend.sandboxes) == 1, "the unbound duplicate is reaped"
+    [(sid, env)] = world.backend.envs.items()
+    assert verify(env["AIDLC_GRANT"], PUBLIC).sandbox_id == sid, "only the bound sandbox got a grant"

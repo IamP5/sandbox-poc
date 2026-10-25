@@ -40,7 +40,12 @@ done
 demo_sha=$(tr -d '\n' < "$STATE/demo-token" | shasum -a 256 | cut -d' ' -f1)
 
 apply_secret() { kubectl -n "$1" create secret generic "${@:2}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; }
+# The chart owns its namespace, but the server needs the key Secret before it starts: create the
+# namespace with Helm's ownership marks so the release adopts it.
 kubectl create namespace opensandbox-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl label namespace opensandbox-system app.kubernetes.io/managed-by=Helm --overwrite >/dev/null
+kubectl annotate namespace opensandbox-system meta.helm.sh/release-name=opensandbox \
+  meta.helm.sh/release-namespace=opensandbox-system --overwrite >/dev/null
 apply_secret opensandbox-system opensandbox-api-key --from-file=api-key="$STATE/opensandbox-api-key"
 apply_secret aidlc-system opensandbox-api-key --from-file=api-key="$STATE/opensandbox-api-key"
 apply_secret aidlc-system grant-signing --from-file=grant-signing.pem="$STATE/grant-signing.pem"
@@ -67,7 +72,20 @@ fi
 helm upgrade --install opensandbox "$STATE/opensandbox-src/manifests/charts/opensandbox" --dependency-update \
   -n opensandbox-system -f deploy/opensandbox/values.yaml --wait --timeout 6m >/dev/null
 
+# The ConfigMap must exist before dispatch-api starts; the block below fills it.
+kubectl -n aidlc-system create configmap gateway-capabilities --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl apply -f deploy/k8s/ -f deploy/opensandbox/20-pools.yaml >/dev/null
+# With no provider key at all (this kind PoC), canned answers stand in so the real CLIs run end to end.
+# Any key turns this off; the manifests never set it, so a copied deployment never fakes a model.
+canned=$([[ -z ${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-} ]] && echo true || echo false)
+kubectl -n aidlc-system set env deploy/llm-gateway GATEWAY_CANNED_AVAILABLE="$canned" >/dev/null
+# What the gateway can serve, for the API's agent gate. Booleans only; the keys stay in provider-keys.
+has() { [[ -n $1 || $canned == true ]] && echo true || echo false; }
+printf '{"ok": true, "upstreams": {"anthropic_messages": %s, "openai_responses": %s}, "vendor_keys": {"kiro": %s}}' \
+  "$(has "${ANTHROPIC_API_KEY:-}")" "$(has "${OPENAI_API_KEY:-}")" "$([[ -n ${KIRO_API_KEY:-} ]] && echo true || echo false)" \
+  > "$STATE/gateway-capabilities.json"
+kubectl -n aidlc-system create configmap gateway-capabilities --from-file=capabilities.json="$STATE/gateway-capabilities.json" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n aidlc-os-sandboxes delete pool spike spike-gvisor --ignore-not-found >/dev/null
 
 # A pod reads its Secrets only at start, so tie each consumer's pod template to the secret contents.
