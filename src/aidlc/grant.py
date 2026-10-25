@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from pydantic import BaseModel, ConfigDict
 
-from aidlc.contracts import AgentKind, AuthMode, Purpose
+from aidlc.contracts import AgentKind, AuthMode, Purpose, Storage
 
 
 class AttemptGrant(BaseModel):
@@ -36,6 +36,7 @@ class AttemptGrant(BaseModel):
     agent: AgentKind  # the gateway allows only this agent's wire, and its vendor key only if vendor_key
     auth: AuthMode = AuthMode.GATEWAY  # the gateway refuses a subscription grant: a seat never spends company keys
     purpose: Purpose = Purpose.WORK
+    storage: Storage | None = None  # subscription only: credential-broker serves SEALED alone (stub_in_session is NONE)
     vendor_key: bool = False  # the tenant opted in and the agent needs its vendor's own key
     max_budget_usd: float
     exp: int  # unix seconds

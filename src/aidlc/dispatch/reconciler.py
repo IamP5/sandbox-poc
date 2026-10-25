@@ -189,6 +189,7 @@ class Reconciler:
         grant = AttemptGrant(
             task_id=ref.task_id, attempt_no=ref.attempt_no, sandbox_id=sandbox_id, tenant=task.tenant,
             owner=spec.owner, agent=spec.agent.kind, auth=spec.agent.auth, purpose=spec.purpose,
+            storage=sub.storage if (sub := spec.agent.subscription) else None,
             vendor_key=route.credential is Credential.VENDOR_KEY, max_budget_usd=spec.agent.max_budget_usd,
             exp=int(time.time()) + grant_ttl_s(spec),
         )

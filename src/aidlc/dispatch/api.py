@@ -733,7 +733,7 @@ def build_public_app(deps: Deps) -> FastAPI:
 
     @app.post("/v1/subscriptions/{agent}/deposit-ticket")
     async def deposit_ticket(agent: str, request: Request) -> JSONResponse:
-        """For a pasted key: the browser posts {ticket, key} to `url`, credential-broker. The key never passes here."""
+        """For a pasted key: the browser posts {ticket, value} to `url`, credential-broker. The key never passes here."""
         tenant, actor = await caller(request)
         kind, sub = subscription(agent)
         seat = SeatKey(tenant.id, person(actor).id, kind)

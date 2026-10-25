@@ -12,6 +12,7 @@ seat goes through the reconciler's own admission.
 from __future__ import annotations
 
 import random
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from hypothesis import given, settings
@@ -27,6 +28,7 @@ from aidlc.contracts import (
     FinalReport,
     Interrupt,
     OutcomeDigest,
+    Purpose,
     RepoRef,
     RunTurn,
     TurnReport,
@@ -44,6 +46,7 @@ from aidlc.dispatch.domain import (
     RecordPhase,
     RequestClose,
     SandboxObservation,
+    SeatKey,
     SandboxPhase,
     SetTaskPhase,
     StartRunner,
@@ -61,6 +64,7 @@ from aidlc.dispatch.domain import (
 )
 from aidlc.dispatch.reconciler import snapshots
 from aidlc.dispatch.store import LoadedTask
+from aidlc.seats import GrantFacts, Seat, SeatEvent, SeatState, Step, checkin, checkout, expire, next_state
 
 TASK = "01jbx3k9q2w8e5r7t6y4u1i0p9"
 T0 = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
@@ -416,3 +420,193 @@ def test_a_rotating_seat_never_has_two_live_attempts(seed, n_tasks, crash_p, los
         if all(w.task.phase.terminal and not w.sandboxes for w in fleet):
             break
     assert all(w.task.phase is TaskPhase.SUCCEEDED for w in fleet), [w.task for w in fleet]
+
+
+# --------------------------------------------------------------------------- seat histories
+
+CODEX_SEAT = SeatKey("acme", OWNER, AgentKind.CODEX)
+Token = tuple[int, int]  # (sign-in session, rotation number)
+
+
+@dataclass(eq=False)
+class SeatRunner:
+    task_id: str
+    purpose: Purpose
+    uses_left: int
+    epoch: int  # revokes before it started
+    checked_out: bool = False
+    base: int = 0
+    token: Token | None = None
+    unsaved: bool = False  # the CLI rotated (or the owner signed in) and the runner has not checked the token in yet
+    zombie: bool = False  # its attempt ended, but the process still runs and still calls
+
+
+class SeatWorld:
+    """One rotating seat driven through the broker's rules (seats.checkout / checkin / expire), applied the way the
+    broker's store applies a Step, against a vendor that rotates refresh tokens per sign-in session and accepts only
+    the newest of each. Runners crash anywhere, notably between a rotation and its check-in, and a crashed runner may
+    keep calling as a zombie. Admission sometimes lets two attempts overlap. The owner revokes, sometimes between a
+    runner's liveness read and its write, and signs in again at a work session's terminal after a 401, while that
+    session's expired(generation) call arrives late."""
+
+    def __init__(self, rng: random.Random, crash_p: float, zombie_p: float, overlap_p: float, revoke_p: float) -> None:
+        self.rng, self.crash_p, self.zombie_p, self.overlap_p, self.revoke_p = rng, crash_p, zombie_p, overlap_p, revoke_p
+        self.seat = Seat()
+        self.stored: Token | None = None
+        self.vendor: dict[int, int] = {}
+        self.live: dict[str, bool] = {}
+        self.runners: list[SeatRunner] = []
+        self.late: list[tuple[SeatRunner, int]] = []  # expired(generation) calls still in flight
+        self.epoch = 0
+        self.lost_rotations = 0
+        self.clean_finishes = 0
+
+    def valid(self, token: Token | None) -> bool:
+        return token is not None and self.vendor.get(token[0]) == token[1]
+
+    def facts(self, r: SeatRunner) -> GrantFacts:
+        return GrantFacts(CODEX_SEAT, r.task_id, 1, r.purpose, live_and_bound=self.live[r.task_id])
+
+    def view(self) -> Seat:
+        h = self.seat.holder
+        return replace(self.seat, holder=replace(h, live=self.live[h.task_id]) if h else None)
+
+    def apply(self, r: SeatRunner, g: GrantFacts, step: Step, material: Token | None = None) -> None:
+        assert g.live_and_bound, f"an ended attempt changed the seat: {step}"
+        if step.wrote:
+            assert step.seat.generation == self.seat.generation + 1, "a write skipped the generation fence"
+            assert step.seat.holder and step.seat.holder.task_id == r.task_id, "a write by someone not holding the lease"
+            assert r.epoch == self.epoch, "an attempt from before a revoke wrote the credential back"
+            self.stored = material
+        else:
+            assert step.seat.generation == self.seat.generation
+        self.seat = step.seat
+
+    def drop(self, r: SeatRunner) -> None:
+        if r in self.runners:
+            self.runners.remove(r)
+
+    def end(self, r: SeatRunner, *, crashed: bool = False) -> None:
+        if r.zombie or not self.live[r.task_id]:
+            return self.drop(r)
+        self.live[r.task_id] = False
+        if crashed and r.unsaved:
+            self.lost_rotations += 1
+        if crashed and self.rng.random() < self.zombie_p:
+            r.zombie = True
+        else:
+            self.drop(r)
+        return None
+
+    def start(self) -> None:
+        purpose = Purpose.WORK if self.seat.state is SeatState.CONNECTED else Purpose.ENROLL
+        r = SeatRunner(f"t{len(self.live)}", purpose, uses_left=self.rng.randint(1, 4), epoch=self.epoch)
+        self.live[r.task_id] = True
+        self.runners.append(r)
+
+    def revoke(self) -> None:
+        """As dispatch-api does it: shred, bump the generation, hard-cancel the owner's live attempts."""
+        if self.seat.state not in (SeatState.CONNECTED, SeatState.EXPIRED):
+            return
+        self.seat = replace(self.seat, state=next_state(self.seat.state, SeatEvent.REVOKE, True),
+                            generation=self.seat.generation + 1)
+        self.stored = None
+        self.epoch += 1
+        for r in [r for r in self.runners if self.live[r.task_id]]:
+            self.end(r, crashed=True)
+
+    def sign_in(self, r: SeatRunner) -> None:
+        session = len(self.vendor)
+        self.vendor[session] = 0
+        r.token, r.unsaved = (session, 0), True
+
+    def act(self, r: SeatRunner) -> None:
+        if self.live[r.task_id] and not r.zombie and self.rng.random() < self.crash_p:
+            return self.end(r, crashed=True)
+        g = self.facts(r)
+        if self.rng.random() < self.revoke_p:
+            self.revoke()  # lands after the broker read the attempt's liveness, before it locked the seat
+        seat = self.view()
+        if not r.checked_out:
+            step = checkout(g, seat)
+            if isinstance(step, str):
+                return self.end(r)
+            self.apply(r, g, step)
+            r.checked_out, r.base = True, self.seat.generation
+            if r.purpose is Purpose.WORK:
+                r.token = self.stored
+            else:
+                self.sign_in(r)  # the owner signs in at the enrollment's terminal
+            return None
+        if r.unsaved:
+            step = checkin(g, seat, r.base)
+            if isinstance(step, str):
+                return self.end(r)
+            self.apply(r, g, step, r.token)
+            r.base, r.unsaved = self.seat.generation, False
+            return self.end(r) if r.purpose is Purpose.ENROLL else None
+        if not self.valid(r.token):  # the vendor answers 401
+            if r.purpose is Purpose.WORK and self.live[r.task_id] and self.rng.random() < 0.5:
+                self.late.append((r, r.base))
+                return self.sign_in(r)  # the owner signs in again at this session's terminal
+            step = expire(g, seat, r.base)
+            if not isinstance(step, str):
+                self.apply(r, g, step)
+            return self.end(r)
+        if self.rng.random() < 0.6:  # this turn's CLI refreshed, and the vendor rotated the token
+            session, n = r.token
+            self.vendor[session] = n + 1
+            r.token, r.unsaved = (session, n + 1), True
+            return None
+        r.uses_left -= 1
+        if r.uses_left <= 0 and self.live[r.task_id] and not r.zombie:
+            self.clean_finishes += 1
+            self.end(r)
+        return None
+
+    def deliver_late(self) -> None:
+        r, generation = self.late.pop(self.rng.randrange(len(self.late)))
+        g = self.facts(r)
+        step = expire(g, self.view(), generation)
+        if not isinstance(step, str):
+            self.apply(r, g, step)
+
+    def check(self) -> None:
+        holding = [r for r in self.runners if self.live[r.task_id] and r.checked_out]
+        assert len(holding) <= 1, f"two live attempts hold one rotating seat: {holding}"
+        if self.seat.state is SeatState.EXPIRED:
+            assert not self.valid(self.stored), "a seat expired a token the vendor still accepts"
+        if self.seat.state is not SeatState.NOT_CONNECTED:
+            assert (self.seat.state is SeatState.REVOKED) == (self.stored is None)
+
+    def event(self) -> None:
+        if not any(self.live[r.task_id] for r in self.runners):
+            self.start()
+            if self.rng.random() < self.overlap_p:
+                self.start()
+        if self.rng.random() < self.revoke_p:
+            self.revoke()
+        if self.late and self.rng.random() < 0.3:
+            self.deliver_late()
+        elif self.runners:
+            self.act(self.rng.choice(self.runners))
+        self.check()
+
+
+@settings(max_examples=300, deadline=None)
+@given(seed=st.integers(0, 2**32), crash_p=st.sampled_from([0.0, 0.1, 0.3]), zombie_p=st.sampled_from([0.0, 0.5]),
+       overlap_p=st.sampled_from([0.0, 0.3]), revoke_p=st.sampled_from([0.0, 0.02]))
+def test_seat_histories_with_crashes_between_rotation_and_check_in(seed, crash_p, zombie_p, overlap_p, revoke_p):
+    w = SeatWorld(random.Random(seed), crash_p, zombie_p, overlap_p, revoke_p)
+    for _ in range(300):
+        w.event()
+    # The sandboxes are gone and nothing crashes any more: the owner's sessions bring the seat back to a sign-in
+    # the vendor accepts, signing in again where a lost rotation left a dead token behind.
+    w.runners, w.late = [r for r in w.runners if not r.zombie], []
+    w.crash_p = w.overlap_p = w.revoke_p = 0.0
+    finished = w.clean_finishes
+    for _ in range(400):
+        w.event()
+        if w.clean_finishes > finished and not any(w.live[r.task_id] for r in w.runners):
+            break
+    assert w.seat.state is SeatState.CONNECTED and w.valid(w.stored), (w.seat, w.stored, w.vendor)

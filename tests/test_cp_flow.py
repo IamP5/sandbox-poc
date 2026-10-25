@@ -378,7 +378,7 @@ async def test_runner_env_holds_only_the_grant_and_service_urls(world) -> None:
     [env] = world.backend.envs.values()
     assert set(env) == {"AIDLC_GRANT", "INGEST_URL", "GATEWAY_URL", "GIT_URL", "HOME", "WORKSPACE"}
     grant = verify(env["AIDLC_GRANT"], PUBLIC)
-    assert grant.agent is AgentKind.STUB and not grant.vendor_key
+    assert grant.agent is AgentKind.STUB and not grant.vendor_key and grant.storage is None
 
 
 async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world, reconciler_pool) -> None:

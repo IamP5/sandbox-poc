@@ -286,6 +286,8 @@ def test_may_checkout():
     assert may_checkout(facts(), SeatState.CONNECTED, Holder("t1", 1, live=True)) is None  # its own lease
     assert may_checkout(facts(), SeatState.EXPIRED, None) == "seat_expired"
     assert may_checkout(facts(), SeatState.NOT_CONNECTED, None) == "seat_not_connected"
+    assert may_checkout(facts(), SeatState.REVOKED, None) == "seat_revoked"
+    assert may_checkout(facts(purpose=Purpose.ENROLL), SeatState.REVOKED, None) is None  # reconnecting after a revoke
     assert may_checkout(facts(purpose=Purpose.ENROLL), SeatState.NOT_CONNECTED, None) is None
     claude = SeatKey("acme", "u-17", AgentKind.CLAUDE_CODE)
     assert may_checkout(facts(key=claude), SeatState.CONNECTED, None) == "not_stored"

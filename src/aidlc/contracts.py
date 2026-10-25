@@ -194,6 +194,11 @@ class Artifact:
     name: str
     readable: bool = True  # False = the runner may stat it, never read it: we must not collect it
 
+    @property
+    def key(self) -> str:
+        """Its name in a stored credential's material, e.g. "file:.codex/auth.json" or "env:KIRO_API_KEY"."""
+        return f"{self.kind.value}:{self.name}"
+
 
 class Purpose(StrEnum):
     WORK = "work"  # an agent turn per instruction

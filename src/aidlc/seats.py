@@ -6,11 +6,11 @@ call these and add no rules of their own. The sealed blob is not a field of any 
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
-from aidlc.contracts import SUBSCRIPTIONS, AgentKind, Purpose, Storage
+from aidlc.contracts import SUBSCRIPTIONS, AgentKind, Connect, Purpose, Storage
 from aidlc.dispatch.domain import APP_ACTOR, Actor, SeatKey, TaskSpec
 
 # --------------------------------------------------------------------------- state
@@ -153,7 +153,7 @@ def may_checkout(g: GrantFacts, state: SeatState, holder: Holder | None) -> str 
     if sub.rotates and _rival(g, holder):
         return "seat_busy"
     if g.purpose is Purpose.WORK and state is not SeatState.CONNECTED:
-        return "seat_expired" if state is SeatState.EXPIRED else "seat_not_connected"
+        return {SeatState.EXPIRED: "seat_expired", SeatState.REVOKED: "seat_revoked"}.get(state, "seat_not_connected")
     return None
 
 
@@ -171,3 +171,70 @@ def may_checkin(g: GrantFacts, base_generation: int, current_generation: int, ho
     if base_generation != current_generation:
         return "stale_generation"
     return None
+
+
+# --------------------------------------------------------------------------- what the broker writes
+
+
+@dataclass(frozen=True)
+class Seat:
+    """The broker's row for one stored seat as the rules see it. No row reads as the default."""
+
+    state: SeatState = SeatState.NOT_CONNECTED
+    generation: int = 0
+    holder: Holder | None = None
+
+
+@dataclass(frozen=True)
+class Step:
+    """One allowed broker call: the seat to write in the same transaction, and the audit action.
+    wrote = the call stores a new blob at seat.generation; seat.holder differing from before = the caller took the lease."""
+
+    seat: Seat
+    audit: str
+    wrote: bool = False
+
+
+def _lease(g: GrantFacts, seat: Seat) -> Holder | None:
+    return Holder(g.task_id, g.attempt_no, live=True) if SUBSCRIPTIONS[g.key.agent].rotates else seat.holder
+
+
+def checkout(g: GrantFacts, seat: Seat) -> Step | str:
+    """A step, or a refusal code. On a rotating seat the caller takes the lease."""
+    if (code := may_checkout(g, seat.state, seat.holder)) is not None:
+        return code
+    return Step(replace(seat, holder=_lease(g, seat)), "checked_out")
+
+
+def checkin(g: GrantFacts, seat: Seat, base_generation: int) -> Step | str:
+    """The holder's write-back, compare-and-set on the generation. The winner of an empty seat takes the lease in the
+    same write. A work attempt never writes a revoked seat back; an enrollment started after the revoke reconnects it
+    (revoke hard-cancels the live ones, so those are not live)."""
+    if (code := may_checkin(g, base_generation, seat.generation, seat.holder)) is not None:
+        return code
+    if g.purpose is Purpose.WORK and seat.state is SeatState.REVOKED:
+        return "seat_revoked"
+    audit = "enrolled" if g.purpose is Purpose.ENROLL and seat.state is not SeatState.CONNECTED else "checked_in"
+    return Step(Seat(next_state(seat.state, SeatEvent.CHECKIN, True), seat.generation + 1, _lease(g, seat)), audit, wrote=True)
+
+
+def expire(g: GrantFacts, seat: Seat, generation: int) -> Step | str:
+    """The vendor rejected `generation`. Only that generation expires: a stale report cannot expire a newer sign-in.
+    The blob stays, so the generation does not move."""
+    if not g.live_and_bound:
+        return "attempt_not_live"
+    if SUBSCRIPTIONS[g.key.agent].rotates and _rival(g, seat.holder):
+        return "not_holder"
+    if seat.state not in (SeatState.CONNECTED, SeatState.EXPIRED):
+        return "seat_revoked" if seat.state is SeatState.REVOKED else "seat_not_connected"
+    if generation != seat.generation:
+        return "stale_generation"
+    return Step(replace(seat, state=next_state(seat.state, SeatEvent.EXPIRE, True)), "expired")
+
+
+def deposit(agent: AgentKind, seat: Seat) -> Step | str:
+    """A pasted key from the owner's browser. It replaces whatever is stored, a revoked seat included: the ticket was
+    minted for the owner after every start-gate check."""
+    if SUBSCRIPTIONS[agent].connect is not Connect.PASTE:
+        return "not_pasted"
+    return Step(Seat(next_state(seat.state, SeatEvent.DEPOSIT, True), seat.generation + 1, seat.holder), "deposited", wrote=True)
