@@ -105,7 +105,7 @@ KEDA scales `llm-gateway` from 0 to N on `SELECT n FROM keda_active_attempts` (p
 
 | Layer | PoC on kind | Prod |
 |---|---|---|
-| Runtime | gVisor (`runtimeClassName: gvisor`), verified | gVisor, Kata on KVM pools for Docker-in-sandbox; ValidatingAdmissionPolicy rejects sandbox pods without it |
+| Runtime | gVisor (`runtimeClassName: gvisor`), verified. A ValidatingAdmissionPolicy rejects any pod in `aidlc-sandboxes` without it | Same, plus Kata on KVM pools for Docker-in-sandbox |
 | Pod | PSS `restricted` on the namespace, uid 10001, drop ALL, RuntimeDefault seccomp, read-only root, emptyDir workspace with size limit, CPU/memory limits, no SA token, `enableServiceLinks: false` | Same, plus `hostUsers: false` (kernel 6.3+), `podPidsLimit`, tainted node pool |
 | Network | Default deny. Egress only to DNS, git-server :8080, llm-gateway :8080, dispatch-api ingest :8081 | Same, plus FQDN allowlist at the gateway or Cilium for package registries |
 | Credentials | One Ed25519-signed grant per attempt. LLM key only in llm-gateway (stub mode without it). Git push token only in the reconciler | Same, plus GitHub App tokens in the publisher, Bedrock through workload identity on the gateway |
@@ -150,6 +150,18 @@ Rejected: A's KEDA ScaledJob dispatch, which costs per-lane pod specs, no per-te
 - How long do events and patches stay in Postgres before moving to object storage?
 - Should prod run one namespace per tenant for NetworkPolicy and quota blast radius?
 - gVisor slows heavy small-file I/O (research 01). Do real repos' test suites stay inside the timeout?
+
+## As built: differences from the sketch above
+
+- The publisher applies the patch onto the commit the runner cloned (`report.base_sha`), not the current tip of `base_ref`. A moved base branch would otherwise change the commit sha, and re-publishing would stop being a no-op.
+- A soft-deadline exit (digest `interrupted`, no terminate reason of ours) is `timed_out`, not `infra_failed`. A partial patch is never published.
+- A pending cancel stops retries. An infra failure with a cancel pending ends `cancelled`.
+- When `decide` first sees a live Job, it re-runs `EnsureSandbox`. That covers a crash between creating the Job and creating its Secret.
+- A report that can never become a commit (base missing, or the patch does not apply) fails the task as `publish_failed`. The reconciler sets this outside `decide`, because no column records it.
+- Once an attempt has an outcome, ingest answers `409` to a different report and `204` to the same one.
+- Sandbox pods request only cpu and memory. Kueue refuses to admit a pod that requests a resource its ClusterQueue does not cover.
+- The `cryptography` package is pinned below 47. Linux arm64 wheels from 47.0.0 through 50.0.2 crash with SIGILL inside the Docker Desktop VM.
+- Kueue preemption is not handled yet. The queue timeout counts from `attempt.created_at`, so a Job that Kueue preempts after a long run would time out at once. The fix is an `attempt.admitted_at` column, set once, that the timeout counts from.
 
 ## PoC build plan
 

@@ -151,11 +151,12 @@ def s_fanout() -> None:
         check(branch in branches and branches[branch] == result.get("head_sha"),
               f"fanout: {v['key']} branch {branch} published at reported sha", result)
     sample = next(iter(views.values()))
-    check("def " in branch_file(sample["result"]["branch"], f"src/{sample['key'].replace('-', '_')}.py")
-          or bool(sample["result"].get("files_changed")), "fanout: published branch contains the agent's code")
+    check("def " in branch_file(sample["result"]["branch"], f"src/aidlc_{sample['id']}.py"),
+          "fanout: published branch contains the agent's code")
     patch = httpx.get(f"{API}/v1/tasks/{sample['id']}/patch", headers=HEADERS, timeout=10)
     check(patch.status_code == 200 and "diff --git" in patch.text, "fanout: GET patch returns the diff")
-    check(all(len(jobs_for(t)) <= 1 for t in ids), "fanout: at most one Job per task (cleaned up after finish)")
+    check(all(v.get("attempt") == 1 for v in views.values()), "fanout: each task ran exactly one attempt")
+    check(all(jobs_for(t) == [] for t in ids), "fanout: sandbox Jobs deleted after the outcome was recorded")
 
 
 def s_idempotency() -> None:

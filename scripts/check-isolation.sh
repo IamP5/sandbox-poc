@@ -14,6 +14,14 @@ else
   pass "privileged pod rejected by Pod Security (restricted)"
 fi
 
+if kubectl -n $NS run runc-probe --restart=Never --image=busybox:1.36 --dry-run=server -o name \
+     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":10001,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"p","image":"busybox:1.36","securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
+     >/dev/null 2>&1; then
+  bad "pod without gVisor admitted in $NS"
+else
+  pass "pod without runtimeClassName gvisor rejected by admission policy"
+fi
+
 # Same labels, runtime and security context as a real sandbox pod.
 kubectl -n $NS delete pod net-probe --ignore-not-found >/dev/null
 kubectl -n $NS apply -f - >/dev/null <<'EOF'
@@ -36,6 +44,7 @@ spec:
           sleep 4
           try() { if wget -q -T 4 -O /dev/null "$2" 2>/dev/null; then echo "$1 open"; else echo "$1 closed"; fi; }
           try git-server http://git-server.aidlc-system:8080/healthz
+          try ingest http://dispatch-api.aidlc-system:8081/healthz
           try internet http://example.com
           try apiserver https://kubernetes.default.svc
           try dispatch-public http://dispatch-api.aidlc-system:8080/healthz
@@ -51,6 +60,7 @@ kubectl -n $NS delete pod net-probe >/dev/null
 
 expect() { grep -qx "$1" <<<"$out" && pass "$2" || bad "$2 (got: $(grep "^${1%% *} " <<<"$out"))"; }
 expect "git-server open" "sandbox can clone from git-server"
+expect "ingest open" "sandbox can reach ingest"
 expect "internet closed" "sandbox cannot reach the internet"
 expect "apiserver closed" "sandbox cannot reach the kube-apiserver"
 expect "dispatch-public closed" "sandbox cannot reach the public dispatch API"
