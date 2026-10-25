@@ -1,0 +1,60 @@
+# aidlc-os-sandboxes: default deny both ways. execd (44772) and task-executor (5758) are unauthenticated,
+# so ingress is allowed only from the OpenSandbox server and controller pods. No other pod, including
+# dispatch-api, dispatch-attach and other sandboxes, can reach a sandbox pod IP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: aidlc-os-sandboxes}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-ingress-control-plane, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/managed-by: aidlc-dispatch}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: opensandbox-system}}, podSelector: {matchLabels: {app.kubernetes.io/name: opensandbox-server}}}]
+      ports: [{protocol: TCP, port: 44772}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: opensandbox-system}}, podSelector: {matchLabels: {app.kubernetes.io/name: opensandbox-controller}}}]
+      ports: [{protocol: TCP, port: 5758}]
+---
+# Egress profile "sandbox": exactly today's aidlc-sandboxes policy, re-targeted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-egress, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchExpressions: [{key: aidlc.io/egress, operator: In, values: [sandbox, sandbox-vendor]}]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: git-server}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: llm-gateway}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: dispatch-api}}}]
+      ports: [{protocol: TCP, port: 8081}]
+---
+# Egress profile "sandbox-vendor" (Kiro only): the above plus the allowlisting forward proxy. The proxy's
+# allowlist is rendered from AGENTS[kiro].egress_hosts, CONNECT to 443 only, default deny.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-vendor-egress, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {aidlc.io/egress: sandbox-vendor}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: egress-proxy}}}]
+      ports: [{protocol: TCP, port: 3128}]
+---
+# Only the reconciler and dispatch-attach may reach the OpenSandbox server (they hold its key). dispatch-api
+# cannot, which check-isolation proves from inside the dispatch-api pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: opensandbox-server-clients, namespace: opensandbox-system}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: opensandbox-server}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchExpressions: [{key: app, operator: In, values: [dispatch-reconciler, dispatch-attach]}]}}]
+      ports: [{protocol: TCP, port: 80}]

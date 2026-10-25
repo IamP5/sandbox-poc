@@ -1,0 +1,57 @@
+# Namespace aidlc-os-sandboxes. Same posture as aidlc-sandboxes (50-network.yaml) plus the one inbound path execd needs.
+# execd (44772) and task-executor (5758) are unauthenticated: only the OpenSandbox server (proxy) and controller may reach them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: aidlc-os-sandboxes}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: execd-from-server-only, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {aidlc.io/egress: sandbox}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: opensandbox-system}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: opensandbox-server}}
+      ports: [{protocol: TCP, port: 44772}]
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: opensandbox-system}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: opensandbox-controller}}
+      ports: [{protocol: TCP, port: 5758}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-egress, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {aidlc.io/egress: sandbox}}
+  policyTypes: [Egress]
+  egress:   # identical to aidlc-sandboxes: DNS, git-server:8080, llm-gateway:8080, dispatch-api ingest:8081
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: git-server}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: llm-gateway}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: dispatch-api}}}]
+      ports: [{protocol: TCP, port: 8081}]
+---
+# Kiro's sandboxes only (Pool runner-kiro, label aidlc.io/egress: kiro): the above minus the llm-gateway, plus ONE route
+# out, to the CONNECT-allowlist proxy. The proxy permits *.kiro.dev:443, q.*.amazonaws.com:443 and the Kiro auth host, and
+# nothing else; it does not intercept TLS and never sees the key. A FQDN allowlist cannot live in a NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: kiro-egress, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {aidlc.io/egress: kiro}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: git-server}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: dispatch-api}}}]
+      ports: [{protocol: TCP, port: 8081}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: egress-proxy}}}]
+      ports: [{protocol: TCP, port: 3128}]

@@ -1,0 +1,53 @@
+# Warm pool of the runner image for namespace aidlc-os-sandboxes. Claimed with poolRef: runner.
+# Derived from the measured spike (scratchpad/pool-gvisor.yaml): uid 10001, drop ALL, RuntimeDefault seccomp,
+# gVisor, no SA token. Pool mode rejects per-request volumes and networkPolicy, so everything is fixed here.
+# Kata/Firecracker on a KVM host: change runtimeClassName and add the egress sidecar to this template.
+apiVersion: sandbox.opensandbox.io/v1alpha1
+kind: Pool
+metadata: {name: runner, namespace: aidlc-os-sandboxes}
+spec:
+  template:
+    metadata:
+      labels:
+        aidlc.io/egress: sandbox          # selected by the sandbox-egress NetworkPolicy (DNS, git, gateway, ingest)
+        aidlc.io/pool: runner
+    spec:
+      runtimeClassName: gvisor            # the ValidatingAdmissionPolicy of 55-require-gvisor.yaml must cover this namespace
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      volumes:
+        - {name: opensandbox-bin, emptyDir: {}}
+        - {name: workspace, emptyDir: {sizeLimit: 4Gi}}     # clone + agent state; the runner's HOME is /workspace/home
+        - {name: sandbox-state, emptyDir: {}}               # task-executor writes under /var/lib/sandbox (spike)
+      initContainers:
+        - name: task-executor-installer
+          image: docker.io/opensandbox/task-executor:release-1.1.1
+          command: ["/bin/sh", "-c", "cp /workspace/server /opt/opensandbox/task-executor && chmod +x /opt/opensandbox/task-executor"]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: opensandbox-bin, mountPath: /opt/opensandbox}]
+        - name: execd-installer
+          image: docker.io/opensandbox/execd:release-1.1.1
+          command: ["/bin/sh", "-c", "cp ./execd /opt/opensandbox/execd && cp ./bootstrap.sh /opt/opensandbox/bootstrap.sh && chmod +x /opt/opensandbox/execd /opt/opensandbox/bootstrap.sh"]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: opensandbox-bin, mountPath: /opt/opensandbox}]
+      containers:
+        - name: sandbox
+          image: aidlc/runner:dev                           # contains git, node, claude, copilot, codex (install-checked); not kiro
+          imagePullPolicy: Never
+          command: ["/opt/opensandbox/task-executor", "-listen-addr=0.0.0.0:5758", "-log-dir=/tmp"]
+          env:
+            - {name: SANDBOX_MAIN_CONTAINER, value: main}
+            - {name: EXECD_ENVS, value: /opt/opensandbox/.env}
+            - {name: EXECD, value: /opt/opensandbox/execd}
+            - {name: HOME, value: /workspace/home}
+            - {name: WORKSPACE, value: /workspace/repo}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: "2", memory: 2Gi}}
+          volumeMounts:
+            - {name: opensandbox-bin, mountPath: /opt/opensandbox}
+            - {name: workspace, mountPath: /workspace}
+            - {name: sandbox-state, mountPath: /var/lib/sandbox}
+  # bufferMin sets the warm-hit rate (spike: 2 warm claims ~350 ms, misses 1.7-3.4 s). poolMax is the hard
+  # provider-side ceiling; tenant.max_live_sandboxes keeps normal load far below it.
+  capacitySpec: {bufferMin: 3, bufferMax: 6, poolMin: 3, poolMax: 24}

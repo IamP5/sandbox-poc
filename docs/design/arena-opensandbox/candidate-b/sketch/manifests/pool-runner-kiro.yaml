@@ -1,0 +1,9 @@
+# Same template as pool-runner.yaml with three differences: the label aidlc.io/egress: kiro (selects kiro-egress),
+# the image aidlc/runner-kiro:dev (runner image + kiro-cli, checksum-verified zip from the Kiro manifest), and a small pool.
+# Kiro attempts are the only ones that ever land here; the API refuses `kiro` unless the tenant lists it in own_key_agents.
+apiVersion: sandbox.opensandbox.io/v1alpha1
+kind: Pool
+metadata: {name: runner-kiro, namespace: aidlc-os-sandboxes}
+spec:
+  template: {}   # = pool-runner.yaml's template with the three changes above (rendered by deploy/render-pools.py, not hand-copied)
+  capacitySpec: {bufferMin: 0, bufferMax: 1, poolMin: 0, poolMax: 4}

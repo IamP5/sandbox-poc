@@ -1,0 +1,63 @@
+# Two warm pools of the same runner image (all five agent CLIs installed). They differ only in the egress
+# label, because pool mode rejects per-request networkPolicy and the NetworkPolicy selects on pod labels.
+# AgentProfile.pool picks one. Kata/Firecracker on KVM hosts: change runtimeClassName only.
+apiVersion: sandbox.opensandbox.io/v1alpha1
+kind: Pool
+metadata: {name: aidlc-runner, namespace: aidlc-os-sandboxes}
+spec:
+  template:
+    metadata:
+      labels: {app.kubernetes.io/managed-by: aidlc-dispatch, aidlc.io/egress: sandbox}
+    spec: &runner-pod
+      runtimeClassName: gvisor          # admission policy 55-require-gvisor now also covers aidlc-os-sandboxes
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      volumes:
+        - {name: opensandbox-bin, emptyDir: {sizeLimit: 256Mi}}
+        - {name: workspace, emptyDir: {sizeLimit: 4Gi}}     # repo + HOME; dies with the sandbox
+        - {name: sandbox-state, emptyDir: {sizeLimit: 64Mi}} # task-executor writes /var/lib/sandbox (measured: required)
+        - {name: tmp, emptyDir: {sizeLimit: 1Gi}}
+      initContainers:
+        - name: task-executor-installer
+          image: docker.io/opensandbox/task-executor:release-1.1.1
+          command: ["/bin/sh", "-c", "cp /workspace/server /opt/opensandbox/task-executor && chmod +x /opt/opensandbox/task-executor"]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: opensandbox-bin, mountPath: /opt/opensandbox}]
+        - name: execd-installer
+          image: docker.io/opensandbox/execd:release-1.1.1
+          command: ["/bin/sh", "-c", "cp ./execd ./bootstrap.sh /opt/opensandbox/ && chmod +x /opt/opensandbox/execd /opt/opensandbox/bootstrap.sh"]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: opensandbox-bin, mountPath: /opt/opensandbox}]
+      containers:
+        - name: sandbox
+          image: aidlc/runner:dev
+          imagePullPolicy: Never
+          command: ["/opt/opensandbox/task-executor", "-listen-addr=0.0.0.0:5758", "-log-dir=/tmp"]
+          env:
+            - {name: SANDBOX_MAIN_CONTAINER, value: main}
+            - {name: EXECD_ENVS, value: /opt/opensandbox/.env}
+            - {name: EXECD, value: /opt/opensandbox/execd}
+            - {name: HOME, value: /workspace/home}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, runAsNonRoot: true, capabilities: {drop: [ALL]}}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "2", memory: 2Gi}
+          volumeMounts:
+            - {name: opensandbox-bin, mountPath: /opt/opensandbox}
+            - {name: workspace, mountPath: /workspace}
+            - {name: sandbox-state, mountPath: /var/lib/sandbox}
+            - {name: tmp, mountPath: /tmp}
+  capacitySpec: {poolMin: 2, poolMax: 12, bufferMin: 2, bufferMax: 4}   # poolMax = cluster-wide cap on gateway-agent sandboxes
+  recycleStrategy: Delete               # never Noop: state would leak into the next claim
+---
+apiVersion: sandbox.opensandbox.io/v1alpha1
+kind: Pool
+metadata: {name: aidlc-runner-vendor, namespace: aidlc-os-sandboxes}
+spec:
+  template:
+    metadata:
+      labels: {app.kubernetes.io/managed-by: aidlc-dispatch, aidlc.io/egress: sandbox-vendor}
+    spec: *runner-pod                   # rendered expanded by up.sh; YAML anchors shown for brevity
+  capacitySpec: {poolMin: 0, poolMax: 2, bufferMin: 0, bufferMax: 1}    # Kiro is opt-in; cold claim is ~2-4 s
+  recycleStrategy: Delete
