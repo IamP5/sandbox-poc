@@ -50,15 +50,24 @@ class Upstream:
 
     async def alive(self, sandbox_id: str, pty_id: str) -> bool:
         resp = await self.http.get(f"{self._proxy(sandbox_id)}/pty/{pty_id}")
-        return resp.status_code == 200
+        return resp.is_success
 
     async def create(self, sandbox_id: str) -> str:
         for _ in range(50):
             resp = await self.http.post(f"{self._proxy(sandbox_id)}/pty", json={"cwd": PTY_CWD})
-            if resp.status_code == 200:
+            if resp.is_success:  # execd answers 201 Created
                 return resp.json()["session_id"]
             await asyncio.sleep(0.2)
         raise RuntimeError(f"execd pty create failed: HTTP {resp.status_code}")
+
+    async def start_shell(self, sandbox_id: str, pty_id: str) -> None:
+        """execd starts a PTY's shell on the first controller connection and refuses viewers (409) before that.
+        Connect once as controller and leave: the shell keeps running, so viewers can always attach."""
+        async with websockets.connect(self.ws_url(sandbox_id, pty_id, viewer=False), additional_headers=self.headers) as ws:
+            async with asyncio.timeout(10):
+                async for frame in ws:
+                    if isinstance(frame, str) and json.loads(frame).get("type") == "connected":
+                        return
 
     def ws_url(self, sandbox_id: str, pty_id: str, viewer: bool) -> str:
         base = self.cfg.base_url.replace("http://", "ws://").replace("https://", "wss://").rstrip("/")
@@ -122,7 +131,10 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
         created = await deps.upstream.create(sandbox_id)
         if existing:  # the old shell exited
             await store.forget_pty_session(task_id, attempt_no, existing)
-        return await store.save_pty_session(task_id, attempt_no, created)
+        shared = await store.save_pty_session(task_id, attempt_no, created)
+        if shared == created:
+            await deps.upstream.start_shell(sandbox_id, shared)
+        return shared
 
     @app.websocket("/v1/terminal")
     async def terminal(ws: WebSocket) -> None:

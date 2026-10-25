@@ -6,6 +6,8 @@ nodes:
     extraPortMappings:
       - containerPort: 30080
         hostPort: 8080
+      - containerPort: 30082
+        hostPort: 8082
   - role: worker
     labels:
       sandbox.aidlc.io/pool: agents

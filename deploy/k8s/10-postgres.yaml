@@ -10,7 +10,8 @@ data:
     ALTER ROLE aidlc_api PASSWORD '$API_PASSWORD';
     ALTER ROLE aidlc_reconciler PASSWORD '$RECONCILER_PASSWORD';
     ALTER ROLE aidlc_keda PASSWORD '$KEDA_PASSWORD';
-    INSERT INTO tenant (id, token_sha256, kueue_queue) VALUES ('demo', '$DEMO_TOKEN_SHA256', 'lq-demo');
+    ALTER ROLE aidlc_attach PASSWORD '$ATTACH_PASSWORD';
+    INSERT INTO tenant (id, token_sha256, max_concurrent) VALUES ('demo', '$DEMO_TOKEN_SHA256', 4);
     SQL
 ---
 apiVersion: apps/v1
@@ -34,6 +35,7 @@ spec:
             - {name: API_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: api}}}
             - {name: RECONCILER_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: reconciler}}}
             - {name: KEDA_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: keda}}}
+            - {name: ATTACH_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: attach}}}
             - {name: DEMO_TOKEN_SHA256, valueFrom: {secretKeyRef: {name: postgres-auth, key: demo-token-sha256}}}
           ports: [{containerPort: 5432}]
           readinessProbe: {exec: {command: [pg_isready, -U, postgres, -d, aidlc]}, periodSeconds: 3}

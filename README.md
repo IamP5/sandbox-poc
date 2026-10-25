@@ -1,12 +1,13 @@
-# AIDLC coding-agent dispatch PoC
+# AIDLC cloud agents PoC
 
-This PoC is a Python service that takes "run coding agents for these N tasks" from an AIDLC app. It runs each task in its own gVisor sandbox on Kubernetes and hands back a git branch per task. It runs on a local kind cluster.
+This PoC runs coding agents for the AIDLC app in isolated OpenSandbox sandboxes on Kubernetes. A tech lead or developer starts a task with Claude Code, GitHub Copilot, Codex or Kiro. They follow the agent live, send it follow-up instructions, and open a terminal into the same sandbox. Every turn lands as a commit on the branch `aidlc/<task_id>`. Batch fan-out with nobody watching uses the same API. Everything runs on a local kind cluster.
 
 - Design and the reasons behind it: [docs/design/DESIGN.md](docs/design/DESIGN.md)
-- Names, ports, Secrets, and env vars shared by every component: [docs/design/RUNTIME.md](docs/design/RUNTIME.md)
-- Research that fed the design: [docs/research/](docs/research/)
-- The three competing designs and how the final one was picked: [docs/design/arena/](docs/design/arena/)
-- Decision log for this build: [decisions.tsv](decisions.tsv)
+- Names, ports, Secrets, env vars and the API: [docs/design/RUNTIME.md](docs/design/RUNTIME.md)
+- The sandbox's side of the protocol: [docs/design/RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md)
+- Research and spikes: [docs/research/](docs/research/). `08` covers the agent CLIs, and `09` covers OpenSandbox as measured on this cluster.
+- The design arena and how the shape was picked: [docs/design/arena-opensandbox/](docs/design/arena-opensandbox/)
+- Decision log for the build: [decisions.tsv](decisions.tsv)
 
 ## Run the PoC on kind
 
@@ -18,7 +19,12 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    ./scripts/up.sh
    ```
 
-   The script creates the `agent-sandbox` cluster and installs KEDA 2.21.0, Kueue 0.20.3, and gVisor. It builds and loads the images, generates Secrets into `.local/`, and deploys the stack. It prints the API URL and the demo tenant token. You can run it again after any code change.
+   The script does the following, and you can run it again after any code change:
+   - Creates the `agent-sandbox` cluster.
+   - Installs KEDA 2.21.0, gVisor, and OpenSandbox 1.1.1 from its pinned Helm chart.
+   - Builds and loads the images. The agent image carries all four CLIs.
+   - Generates Secrets into `.local/` and deploys the stack with two warm sandbox pools.
+   - Prints the API URL, the terminal URL, and the demo tenant token.
 
 2. Check the sandbox guardrails:
 
@@ -26,15 +32,26 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    ./scripts/check-isolation.sh
    ```
 
-   Every line reads `PASS`. The script proves that Pod Security rejects privileged pods and that an admission policy rejects pods without gVisor. It also proves a sandbox reaches only DNS, git-server, the LLM gateway, and ingest, has no ServiceAccount token, and runs under gVisor.
+   Every line reads `PASS`. The script checks these guardrails:
+   - Pod Security and an admission policy reject privileged pods and pods without gVisor.
+   - A sandbox reaches only DNS, git-server, the LLM gateway and ingest. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
+   - Only the reconciler can reach the OpenSandbox server.
+   - The Kiro pool gets out only through the allowlisting egress proxy.
 
 3. Run the end-to-end suite:
 
    ```bash
-   uv run python scripts/e2e.py
+   uv run --with websockets python scripts/e2e.py
    ```
 
-   The suite covers fan-out under the Kueue quota, KEDA scaling the gateway from zero and back, branch publishing, idempotent dispatch, cancel, timeout, retry, a reconciler crash, SSE, and the Claude gate. The last line reads `all checks passed`. To run one scenario, name it: `uv run python scripts/e2e.py cancel`.
+   The suite covers these scenarios:
+   - Fan-out under the tenant quota, and warm-pool start latency.
+   - Idempotent dispatch.
+   - A full interactive session: live events, a follow-up, a terminal with a viewer, takeover and audit, then close.
+   - Interrupt, cancel, timeout, agent and infra failures, a reconciler crash, and a sandbox lost mid-turn.
+   - The real Claude Code, Copilot and Codex CLIs in the sandbox, the Kiro opt-in gate, and KEDA scaling the gateway back to zero.
+
+   The last line reads `all checks passed`. To run one scenario, name it: `uv run --with websockets python scripts/e2e.py interactive`.
 
 4. Run the unit tests. The Postgres-backed tests need a database on port 55432:
 
@@ -46,49 +63,67 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    uv run pytest -q
    ```
 
-## Dispatch tasks by hand
+## Start and steer a session by hand
 
 ```bash
 TOKEN=$(cat .local/demo-token)
 ```
 
 ```bash
-curl -s localhost:8080/v1/runs -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-1" -H 'Content-Type: application/json' -d '{"tasks":[{"key":"orders","repo":{"name":"demo"},"instruction":"Add an orders module with a test.","verify_commands":["python -m pytest -q"],"agent":{"kind":"stub","stub_sleep_s":5}},{"key":"payments","repo":{"name":"demo"},"instruction":"Add a payments module with a test.","agent":{"kind":"stub"}}]}'
+curl -s localhost:8080/v1/runs -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-1" -H 'Content-Type: application/json' -d '{"tasks":[{"key":"orders","repo":{"name":"demo"},"instruction":"Add an orders module with a test.","verify_commands":["python -m pytest -q"],"interactive":true,"agent":{"kind":"claude_code"}}]}'
 ```
 
-Follow the run with the `id` from the response:
+Follow it, with the task `id` from the response:
 
 ```bash
-curl -N localhost:8080/v1/runs/<run-id>/events -H "Authorization: Bearer $TOKEN"
+curl -N localhost:8080/v1/tasks/<task-id>/events -H "Authorization: Bearer $TOKEN"
 ```
 
-`agent.kind` accepts `stub` and `claude_code`. The stub agent is deterministic and needs no API key. `stub_mode` can be `ok`, `fail`, `infra`, or `hang`, which exercise success, agent failure, retry, and cancel or timeout.
+Send a follow-up:
 
-## Use the real Claude agent
+```bash
+curl -s localhost:8080/v1/tasks/<task-id>/turns -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: msg-1" -H 'Content-Type: application/json' -d '{"instruction":"Also add refunds.","actor":"alice"}'
+```
 
-The sandbox never sees the Anthropic key. Only `llm-gateway` holds it, and the gateway swaps it in for the per-attempt grant the sandbox sends.
+Ask for a terminal ticket. The response has the WebSocket URL and a single-use ticket, which the client sends as its first frame, `{"type":"auth","ticket":"..."}`:
 
-1. Export the key and rerun `up.sh`. The script stores the key in the `anthropic` Secret:
+```bash
+curl -s localhost:8080/v1/tasks/<task-id>/terminal -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"actor":"alice","mode":"control"}'
+```
 
-   ```bash
-   ANTHROPIC_API_KEY=sk-ant-... ./scripts/up.sh
-   ```
+Close the session. Its final snapshot, edits made in the terminal included, becomes the last commit:
 
-2. Allow the gateway to reach `api.anthropic.com`. The PoC does not restrict egress from `aidlc-system`, so this works on kind as-is.
+```bash
+curl -s -X POST localhost:8080/v1/tasks/<task-id>/close -H "Authorization: Bearer $TOKEN"
+```
 
-3. Send tasks with `"agent": {"kind": "claude_code", "model": "claude-sonnet-5-5", "max_turns": 40, "max_budget_usd": 5}`.
+Leave out `interactive` for a batch task: it closes itself after turn 1 and publishes only if that turn succeeded.
 
-Without the Secret, the API answers `422` for `claude_code`. This path has unit tests only. No real Claude call ran during the build.
+## Agents and keys
+
+`agent.kind` accepts `stub`, `claude_code`, `copilot`, `codex` and `kiro`.
+
+- The **stub** is a fake CLI that prints Claude's event stream. It needs no key. Markers in the instruction pick its behaviour: `[stub:fail]`, `[stub:hang]`, `[stub:infra]`.
+- **Claude Code, Copilot and Codex** reach the model only through `llm-gateway`, using a per-attempt grant as their key. The gateway holds the provider keys. Copilot uses BYOK in offline mode, so no GitHub token is involved.
+  - Without keys, on kind, the gateway answers with canned responses (`GATEWAY_CANNED_AVAILABLE=true`). The real CLIs still run end to end that way.
+  - To use real models, export the keys before `up.sh`:
+
+    ```bash
+    ANTHROPIC_API_KEY=sk-ant-... OPENAI_API_KEY=sk-... ./scripts/up.sh
+    ```
+
+- **Kiro** has no custom endpoint, so it needs its own key inside the sandbox. It is off unless the tenant opts in (`tenant.allow_vendor_keys`) and `KIRO_API_KEY` is set for `up.sh`. Kiro sandboxes run in their own pool, which gets out only through `egress-proxy`. No real Kiro run was made during the build, so its adapter is experimental.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `src/aidlc/contracts.py` | The runner contract shared by the control plane and the sandbox |
-| `src/aidlc/grant.py` | Ed25519 per-attempt grants |
-| `src/aidlc/dispatch/` | `domain.py` (the lifecycle as pure functions), `store.py`, `api.py`, `reconciler.py`, `k8s_backend.py`, and `publisher.py` |
-| `src/aidlc/runner/` | The sandbox entrypoint, with stub and Claude Agent SDK adapters |
-| `src/aidlc/gateway/` | The LLM gateway |
+| `src/aidlc/contracts.py` | The runner contract and the agent registry (`AGENTS`) |
+| `src/aidlc/dispatch/domain.py` | The lifecycle as pure functions: `decide`, `directive_for`, `admit` |
+| `src/aidlc/dispatch/` | `store.py`, `api.py` (public API and ingest), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
+| `src/aidlc/runner/` | The sandbox daemon, the subprocess driver, the agent adapters, and the stub CLI |
+| `src/aidlc/gateway/` | The LLM gateway: Anthropic Messages, OpenAI Responses, and vendor credentials |
+| `src/aidlc/egress_proxy.py` | The allowlisting CONNECT proxy for vendor-key agents |
 | `db/schema.sql` | Tables, plus one Postgres role per writer |
-| `deploy/` | kind config, gVisor installer, Dockerfiles, git-server, and manifests |
-| `scripts/` | `up.sh`, `check-isolation.sh`, and `e2e.py` |
+| `deploy/` | kind config, gVisor installer, Dockerfiles, OpenSandbox values and pools, manifests |
+| `scripts/` | `up.sh`, `check-isolation.sh`, `e2e.py`, and the OpenSandbox spikes |

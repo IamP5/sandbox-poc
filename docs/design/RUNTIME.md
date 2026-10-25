@@ -1,35 +1,41 @@
 # Runtime contract (names every component agrees on)
 
-One table per process. Change a name here first, then in code and manifests.
+One table per process. Change a name here first, then in code and manifests. The sandbox side of the transport (runner env, state file, ingest calls) is in [RUNNER-PROTOCOL.md](RUNNER-PROTOCOL.md).
 
 ## Namespaces and labels
 
 | Name | Value |
 |---|---|
-| Control plane namespace | `aidlc-system` |
-| Sandbox namespace | `aidlc-sandboxes` (PSS `restricted` enforced) |
-| Job/Secret name | `AttemptRef.name` = `t-<task_id>-a<n>` |
-| Labels on Job and pod template | `app.kubernetes.io/managed-by=aidlc-dispatch`, `aidlc.io/task-id=<task_id>`, `aidlc.io/attempt=<n>`, `aidlc.io/run-id=<run_id>`, `aidlc.io/egress=sandbox`, `kueue.x-k8s.io/queue-name=<tenant.kueue_queue>` |
-| RuntimeClass | `gvisor` (env `SANDBOX_RUNTIME_CLASS`, empty = runc) |
-| ServiceAccount for sandboxes | `sandbox-runner` (no RBAC, `automountServiceAccountToken: false`) |
+| Control plane namespace | `aidlc-system` (PSS `restricted`) |
+| OpenSandbox namespace | `opensandbox-system` (server, controller; Helm release `opensandbox`) |
+| Sandbox namespace | `aidlc-os-sandboxes` (PSS `restricted`, default deny, gVisor required by admission policy) |
+| Pools | `aidlc-runner` (label `aidlc.io/egress=sandbox`), `aidlc-runner-vendor` (label `aidlc.io/egress=sandbox-vendor`) |
+| Sandbox metadata | `aidlc.io/attempt=t-<task_id>-a<n>` (`AttemptRef.name`), `aidlc.io/managed=true` |
+| RuntimeClass | `gvisor` in the Pool template |
 
 ## Images (loaded into kind with `kind load docker-image`)
 
 | Image | Built from | Entrypoints |
 |---|---|---|
-| `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, package extras `server` | `python -m aidlc.dispatch.api`, `python -m aidlc.dispatch.reconciler`, `python -m aidlc.gateway.app` |
-| `aidlc/runner:dev` | `deploy/images/runner.Dockerfile`, package extras `runner`, plus git | `python -m aidlc.runner` |
+| `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, extras `server` | `python -m aidlc.dispatch.api`, `aidlc.dispatch.reconciler`, `aidlc.dispatch.attach`, `aidlc.gateway.app`, `aidlc.egress_proxy` |
+| `aidlc/agent-sandbox:dev` | `deploy/images/agent-sandbox.Dockerfile`, extras `runner` | the Pool image: `python -m aidlc.runner daemon` and `status`, plus `claude`, `copilot`, `codex`, `kiro-cli` |
 | `aidlc/git-server:dev` | `deploy/images/git-server.Dockerfile` | serves `/repos/<name>.git` over smart HTTP |
+| `docker.io/opensandbox/*:release-1.1.1` | upstream | server, controller, execd, task-executor |
 
-## Services (all in `aidlc-system`)
+## Services
 
 | Service | Port | Who calls it |
 |---|---|---|
-| `dispatch-api` | 8080 public API (NodePort 30080, host 8080) | AIDLC app |
+| `dispatch-api` (aidlc-system) | 8080 public API (NodePort 30080, host 8080) | AIDLC app |
 | `dispatch-api` | 8081 ingest | sandboxes (grant auth) |
-| `llm-gateway` | 8080 | sandboxes (grant auth); Anthropic Messages API shape |
-| `git-server` | 8080 | sandboxes clone (no auth, read only); reconciler pushes (Basic auth `publisher:<GIT_PUSH_TOKEN>`) |
-| `postgres` | 5432 | api, reconciler, KEDA |
+| `dispatch-attach` (aidlc-system) | 8082 terminal WebSocket (NodePort 30082, host 8082) | browsers, with a ticket from dispatch-api |
+| `llm-gateway` (aidlc-system) | 8080 | sandboxes (grant auth); Anthropic Messages and OpenAI Responses |
+| `egress-proxy` (aidlc-system) | 3128 | the vendor pool only; CONNECT to allowlisted hosts on 443 |
+| `git-server` (aidlc-system) | 8080 | sandboxes clone (read only); reconciler pushes (Basic auth `publisher:<GIT_PUSH_TOKEN>`) |
+| `postgres` (aidlc-system) | 5432 | api, reconciler, attach, KEDA |
+| `opensandbox-server` (opensandbox-system) | 80, `/v1` | reconciler and attach only (NetworkPolicy `server-clients`) |
+| execd in each sandbox | 44772 | OpenSandbox server proxy only |
+| task-executor in each sandbox | 5758 | OpenSandbox controller only |
 
 ## Secrets
 
@@ -37,10 +43,12 @@ One table per process. Change a name here first, then in code and manifests.
 |---|---|---|
 | `grant-signing` (aidlc-system) | `grant-signing.pem` | reconciler only |
 | `grant-verify` (aidlc-system) | `grant-verify.pem` | api (ingest), llm-gateway |
-| `postgres-auth` (aidlc-system) | `superuser`, `api`, `reconciler`, `keda` (passwords) | postgres, api, reconciler, KEDA TriggerAuthentication |
+| `postgres-auth` (aidlc-system) | `superuser`, `api`, `reconciler`, `keda`, `attach`, `demo-token-sha256` | postgres, api, reconciler, attach, KEDA |
 | `git-push` (aidlc-system) | `token` | git-server, reconciler |
-| `anthropic` (aidlc-system), optional | `api-key` | llm-gateway only. Absent = stub LLM |
-| `t-<task>-a<n>` (aidlc-sandboxes), per attempt | `task.json` (RunnerInput), `grant` | the attempt's pod at `/etc/aidlc` (read only) |
+| `opensandbox-api-key` (aidlc-system and opensandbox-system) | `api-key` | reconciler, attach, OpenSandbox server |
+| `provider-keys` (aidlc-system), optional | `anthropic`, `openai`, `kiro` | llm-gateway only |
+
+Nothing is mounted into a sandbox. The grant reaches it only in the env of the runner's execd start command.
 
 ## Environment
 
@@ -49,46 +57,55 @@ One table per process. Change a name here first, then in code and manifests.
 |---|---|
 | `DATABASE_URL` | `postgresql://aidlc_api:<pw>@postgres:5432/aidlc` |
 | `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
-| `CLAUDE_AVAILABLE_URL` | `http://llm-gateway:8080/healthz` (API answers 422 for `claude_code` unless it reports `{"claude": true}`) |
+| `GATEWAY_HEALTH_URL` | `http://llm-gateway:8080/healthz`. The API answers 422 for an agent the gateway cannot serve |
+| `ATTACH_URL` | `ws://localhost:8082/v1/terminal`, returned with each terminal ticket |
 
 ### dispatch-reconciler
 | Var | Example |
 |---|---|
 | `DATABASE_URL` | `postgresql://aidlc_reconciler:<pw>@postgres:5432/aidlc` |
 | `GRANT_SIGNING_KEY_FILE` | `/etc/grant/grant-signing.pem` |
-| `SANDBOX_NAMESPACE` | `aidlc-sandboxes` |
-| `RUNNER_IMAGE` | `aidlc/runner:dev` |
-| `SANDBOX_RUNTIME_CLASS` | `gvisor` |
-| `GATEWAY_URL` | `http://llm-gateway.aidlc-system:8080` |
-| `INGEST_URL` | `http://dispatch-api.aidlc-system:8081` |
-| `GIT_URL` | `http://git-server.aidlc-system:8080` |
+| `OPENSANDBOX_URL` | `http://opensandbox-server.opensandbox-system/v1` |
+| `OPENSANDBOX_API_KEY_FILE` | `/etc/opensandbox/api-key` |
+| `GATEWAY_URL`, `INGEST_URL`, `GIT_URL`, `EGRESS_PROXY_URL` | passed to each runner |
 | `GIT_PUSH_TOKEN` | from `git-push` |
 | `TICK_SECONDS` | `2` |
+
+The reconciler has no Kubernetes credential.
+
+### dispatch-attach
+| Var | Example |
+|---|---|
+| `DATABASE_URL` | `postgresql://aidlc_attach:<pw>@postgres:5432/aidlc` |
+| `OPENSANDBOX_URL`, `OPENSANDBOX_API_KEY_FILE` | as for the reconciler |
 
 ### llm-gateway
 | Var | Example |
 |---|---|
 | `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
-| `ANTHROPIC_API_KEY` | from optional Secret `anthropic`; unset = stub responses |
-| `UPSTREAM_URL` | `https://api.anthropic.com` |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `KIRO_API_KEY` | from optional `provider-keys`; unset = canned answers (Kiro: unavailable) |
+| `UPSTREAM_URL`, `OPENAI_UPSTREAM_URL` | `https://api.anthropic.com`, `https://api.openai.com` |
+| `GATEWAY_CANNED_AVAILABLE` | `true` on kind: canned answers count as available so the real CLIs run end to end |
 
-### runner (inside the sandbox)
-| Var | Value |
+## Public API (port 8080, `Authorization: Bearer <tenant token>`)
+
+| Call | Returns |
 |---|---|
-| `AIDLC_INPUT_DIR` | `/etc/aidlc` |
-| `GATEWAY_URL`, `INGEST_URL`, `GIT_URL` | as above |
-| `HOME` | `/workspace/home` (emptyDir; root FS is read only) |
-| `WORKSPACE` | `/workspace/repo` |
+| `POST /v1/runs` + `Idempotency-Key` | 201 run (200 on replay, 422 on a changed body or an unavailable agent) |
+| `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `state`, `turns`, `branch`, `terminal`, `caps`, `result` |
+| `POST /v1/tasks/{id}/turns` + `Idempotency-Key`, `{instruction, actor, interrupt}` | 202 `{turn_no, task}`; 409 for batch or closing tasks |
+| `POST /v1/tasks/{id}/close` | 202; graceful |
+| `POST /v1/tasks/{id}/cancel`, `POST /v1/runs/{id}/cancel` | 202; hard stop |
+| `POST /v1/tasks/{id}/terminal`, `{actor, mode: control or view, takeover}` | 201 `{url, ticket, expires_in_s}`; 409 without a live sandbox, 403 control for a view-only tenant |
+| `GET /v1/tasks/{id}/patch` | the newest cumulative patch |
+| `GET /v1/runs/{id}/events`, `GET /v1/tasks/{id}/events` | SSE: `state` snapshots, then runner events with `turn_no`; `Last-Event-ID` resumes |
 
-## Ingest endpoints (port 8081, `Authorization: Bearer <grant>`)
+Task states: `queued`, `starting`, `working`, `idle`, `closing`, then `succeeded`, `failed`, `timed_out`, `cancelled`.
 
-| Call | Body |
-|---|---|
-| `POST /internal/v1/attempts/{task_id}/{attempt_no}/events` | `{"events": [RunnerEvent, ...]}`; idempotent on seq |
-| `PUT /internal/v1/attempts/{task_id}/{attempt_no}/report` | `RunnerReport`; idempotent upsert |
+## Terminal WebSocket (port 8082)
 
-The grant's `task_id` and `attempt_no` must match the path, or 403.
+First frame `{"type": "auth", "ticket": "<ticket>"}`. Then execd's PTY protocol unchanged: binary `0x01` stdout, `0x02` stderr, `0x03` replay (8-byte offset, then bytes) out; JSON `stdin`, `resize`, `signal` (or binary `0x00` stdin) in. Close codes: 4401 bad ticket, 4403 view only, 4404 no live sandbox, 4409 controlled by someone else (reason names them), 4410 evicted by a takeover.
 
 ## llm-gateway
 
-`POST /v1/messages` with `x-api-key: <grant>` (what the Claude Agent SDK sends when `ANTHROPIC_API_KEY=<grant>` and `ANTHROPIC_BASE_URL=<gateway>`), or `Authorization: Bearer <grant>`. With a real key it forwards to `UPSTREAM_URL` with the real key swapped in, streaming included. Without one it returns a canned Messages API response. `GET /healthz` returns `{"ok": true, "claude": <bool>}`.
+`POST /v1/messages` (and `/count_tokens`) and `POST /v1/responses`, with the grant as `x-api-key` or `Authorization: Bearer`. A grant may call only its agent's wire API. `GET /v1/vendor-credentials/kiro` returns the Kiro key to a grant with `agent=kiro` and `vendor_key=true`. `GET /healthz` returns `GatewayHealth`: `{"ok", "upstreams": {wire: bool}, "vendor_keys": {agent: bool}}`.

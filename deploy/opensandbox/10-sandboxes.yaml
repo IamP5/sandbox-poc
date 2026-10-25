@@ -1,4 +1,4 @@
-# The namespace OpenSandbox creates sandboxes in, with the same guardrails as aidlc-sandboxes.
+# The namespace OpenSandbox creates sandboxes in: Pod Security restricted, default deny, gVisor required (55-require-gvisor).
 apiVersion: v1
 kind: Namespace
 metadata:

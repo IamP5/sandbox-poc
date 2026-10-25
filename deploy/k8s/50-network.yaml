@@ -1,15 +1,36 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: default-deny, namespace: aidlc-sandboxes}
+metadata: {name: postgres-clients, namespace: aidlc-system}
 spec:
-  podSelector: {}
-  policyTypes: [Ingress, Egress]
+  podSelector: {matchLabels: {app: postgres}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchExpressions: [{key: app, operator: In, values: [dispatch-api, dispatch-reconciler, dispatch-attach]}]}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}
+      ports: [{protocol: TCP, port: 5432}]
 ---
+# The OpenSandbox server key can create, exec into and delete any sandbox, so the server itself is
+# reachable only from the two processes that hold it (and from inside its namespace).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: sandbox-egress, namespace: aidlc-sandboxes}
+metadata: {name: server-clients, namespace: opensandbox-system}
 spec:
-  podSelector: {matchLabels: {aidlc.io/egress: sandbox}}
+  podSelector: {matchLabels: {app.kubernetes.io/name: opensandbox-server}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}
+          podSelector: {matchExpressions: [{key: app, operator: In, values: [dispatch-reconciler, dispatch-attach]}]}
+        - podSelector: {}
+---
+# Kiro's pool: no llm-gateway LLM route needed, but the vendor-key fetch goes to the gateway; the
+# internet only through egress-proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-vendor-egress, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {aidlc.io/egress: sandbox-vendor}}
   policyTypes: [Egress]
   egress:
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
@@ -20,15 +41,5 @@ spec:
       ports: [{protocol: TCP, port: 8080}]
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: dispatch-api}}}]
       ports: [{protocol: TCP, port: 8081}]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: postgres-clients, namespace: aidlc-system}
-spec:
-  podSelector: {matchLabels: {app: postgres}}
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector: {matchExpressions: [{key: app, operator: In, values: [dispatch-api, dispatch-reconciler]}]}
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}
-      ports: [{protocol: TCP, port: 5432}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: egress-proxy}}}]
+      ports: [{protocol: TCP, port: 3128}]

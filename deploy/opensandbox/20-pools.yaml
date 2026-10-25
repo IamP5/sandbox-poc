@@ -1,0 +1,59 @@
+# Warm sandboxes, one pool per egress profile (pool mode takes no per-request network policy).
+# The template provides OpenSandbox's execution path itself: task-executor and execd are copied in
+# by init containers, and task-executor needs a writable /var/lib/sandbox.
+# Kata or Firecracker on KVM hosts: set runtimeClassName to that class and extend the admission policy.
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: sandbox.opensandbox.io/v1alpha1
+    kind: Pool
+    metadata: {name: aidlc-runner, namespace: aidlc-os-sandboxes}
+    spec:
+      template: &template
+        metadata: {labels: {aidlc.io/egress: sandbox}}
+        spec:
+          runtimeClassName: gvisor
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+          volumes:
+            - {name: opensandbox-bin, emptyDir: {}}
+            - {name: workspace, emptyDir: {sizeLimit: 4Gi}}
+            - {name: sandbox-state, emptyDir: {}}
+          initContainers:
+            - name: task-executor-installer
+              image: docker.io/opensandbox/task-executor:release-1.1.1
+              command: ["/bin/sh", "-c", "cp /workspace/server /opt/opensandbox/task-executor && chmod +x /opt/opensandbox/task-executor"]
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+              volumeMounts: [{name: opensandbox-bin, mountPath: /opt/opensandbox}]
+            - name: execd-installer
+              image: docker.io/opensandbox/execd:release-1.1.1
+              command: ["/bin/sh", "-c", "cp ./execd ./bootstrap.sh /opt/opensandbox/ && chmod +x /opt/opensandbox/execd /opt/opensandbox/bootstrap.sh"]
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+              volumeMounts: [{name: opensandbox-bin, mountPath: /opt/opensandbox}]
+          containers:
+            - name: sandbox
+              image: aidlc/agent-sandbox:dev
+              imagePullPolicy: Never
+              command: ["/opt/opensandbox/task-executor", "-listen-addr=0.0.0.0:5758", "-log-dir=/tmp"]
+              env:
+                - {name: SANDBOX_MAIN_CONTAINER, value: main}
+                - {name: EXECD_ENVS, value: /opt/opensandbox/.env}
+                - {name: EXECD, value: /opt/opensandbox/execd}
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+              resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "2", memory: 2Gi}}
+              volumeMounts:
+                - {name: opensandbox-bin, mountPath: /opt/opensandbox}
+                - {name: workspace, mountPath: /workspace}
+                - {name: sandbox-state, mountPath: /var/lib/sandbox}
+      capacitySpec: {bufferMin: 2, bufferMax: 3, poolMin: 2, poolMax: 8}
+      recycleStrategy: {type: Delete}
+  - apiVersion: sandbox.opensandbox.io/v1alpha1
+    kind: Pool
+    metadata: {name: aidlc-runner-vendor, namespace: aidlc-os-sandboxes}
+    spec:
+      template:
+        <<: *template
+        metadata: {labels: {aidlc.io/egress: sandbox-vendor}}
+      capacitySpec: {bufferMin: 1, bufferMax: 1, poolMin: 1, poolMax: 2}
+      recycleStrategy: {type: Delete}

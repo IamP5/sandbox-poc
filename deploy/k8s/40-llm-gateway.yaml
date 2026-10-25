@@ -16,7 +16,11 @@ spec:
           env:
             - {name: GRANT_VERIFY_KEY_FILE, value: /etc/grant/grant-verify.pem}
             - {name: UPSTREAM_URL, value: "https://api.anthropic.com"}
-            - {name: ANTHROPIC_API_KEY, valueFrom: {secretKeyRef: {name: anthropic, key: api-key, optional: true}}}
+            # kind PoC only: without provider keys, canned answers stand in so the real CLIs run end to end.
+            - {name: GATEWAY_CANNED_AVAILABLE, value: "true"}
+            - {name: ANTHROPIC_API_KEY, valueFrom: {secretKeyRef: {name: provider-keys, key: anthropic, optional: true}}}
+            - {name: OPENAI_API_KEY, valueFrom: {secretKeyRef: {name: provider-keys, key: openai, optional: true}}}
+            - {name: KIRO_API_KEY, valueFrom: {secretKeyRef: {name: provider-keys, key: kiro, optional: true}}}
           ports: [{containerPort: 8080}]
           readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 2}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
@@ -37,8 +41,8 @@ metadata: {name: postgres-keda, namespace: aidlc-system}
 spec:
   secretTargetRef: [{parameter: password, name: postgres-auth, key: keda}]
 ---
-# Scales on live attempts, not CPU: the count rises when the attempt row is inserted,
-# before Kueue admits, and reaching zero takes the key-holding process off the network.
+# Scales on live attempts, not CPU: the count rises when the attempt row is inserted, before a
+# sandbox is claimed, and reaching zero takes the key-holding process off the network.
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata: {name: llm-gateway, namespace: aidlc-system}
