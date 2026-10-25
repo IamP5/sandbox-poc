@@ -10,7 +10,13 @@
 
 Batch is not a second lifecycle: it is a task with interactive=False, whose policy is "close as soon
 as turn 1 is done, publish only if it succeeded". `decide` holds every rule the reconciler applies,
-`directive_for` every answer ingest gives the runner, and `admit` the one cross-task rule.
+`directive_for` every answer ingest gives the runner, and `admit` the cross-task rules.
+
+Subscription mode (AgentSpec.auth) adds an owner, and `authorize` is the only function that says who may
+do what to the task. Its runner reports `signed_in`; while that is false no turn is handed out. A turn
+can end `blocked` (a limit, an expired sign-in): it is neither done nor an infra retry, and the same turn
+is handed out again at `resets_at` or on the owner's resume, in the same attempt. Enrollment is the same
+task with Purpose.ENROLL: no repo, no turn, only the sign-in gate.
 
 The reconciler gathers a TaskSnapshot, calls `decide`, and applies the actions in order. Every crash
 point between two actions is a snapshot `decide` already handles, so running it again converges.
@@ -18,23 +24,30 @@ point between two actions is a snapshot `decide` already handles, so running it 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
+from types import MappingProxyType
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aidlc.contracts import (
+    AgentKind,
     AgentSpec,
+    AuthMode,
+    Blocker,
     Checkpoint,
     Close,
+    Connect,
     ContextFile,
     Directive,
     FinalReport,
     Interrupt,
+    Purpose,
     RepoRef,
     RunTurn,
+    Storage,
     TurnBrief,
     TurnReport,
     Wait,
@@ -47,6 +60,7 @@ LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing fr
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives
 POLL_WAIT_S = 20  # how long ingest parks a long poll
+APP_ACTOR = "app"  # a service run with no person behind it, so never a subscription
 
 # --------------------------------------------------------------------------- identity
 
@@ -84,30 +98,64 @@ class Limits(BaseModel):
     session_timeout_s: int = Field(4 * 3600, ge=60, le=24 * 3600)  # absolute, from task creation
     idle_timeout_s: int = Field(1800, ge=30, le=24 * 3600)  # interactive only: no turn and no controller
     queue_timeout_s: int = Field(1800, ge=10, le=86_400)  # waiting for admission or a pool pod
+    signin_timeout_s: int = Field(900, ge=60, le=3600)  # subscription: waiting for the owner to sign in
 
 
 class TaskSpec(BaseModel):
-    """Written by the API once, at run creation. Immutable."""
+    """Written by the API once, at run creation. Immutable. `owner` is the verified actor who created the
+    task, stamped by the API (never read from a body) and kept across retries."""
 
     model_config = ConfigDict(frozen=True)
     key: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")  # caller's id within the run, e.g. the AIDLC Unit
-    repo: RepoRef
+    owner: str = Field(APP_ACTOR, min_length=1, max_length=200)
+    purpose: Purpose = Purpose.WORK
+    repo: RepoRef | None = None  # required for work; an enrollment has none
     instruction: str = Field(min_length=1, max_length=50_000)  # becomes turn 1
     context: tuple[ContextFile, ...] = ()
     verify_commands: tuple[str, ...] = ()
     agent: AgentSpec = AgentSpec()
     interactive: bool = False  # False = batch: close after turn 1, publish only if it succeeded
     limits: Limits = Limits()
-    max_attempts: int = Field(2, ge=1, le=5)  # sandboxes per task; only INFRA_FAILED and LOST retry
+    max_attempts: int | None = Field(None, ge=1, le=5)  # sandboxes per task; None = see attempts_allowed
+
+    @model_validator(mode="after")
+    def _subscription_rules(self) -> TaskSpec:
+        if (self.repo is None) != (self.purpose is Purpose.ENROLL):
+            raise ValueError("a work task needs a repo, and an enrollment has none")
+        sub = self.agent.subscription
+        if sub is None:
+            if self.purpose is Purpose.ENROLL:
+                raise ValueError("only a subscription is enrolled")
+            return self
+        kind = self.agent.kind.value
+        if self.owner == APP_ACTOR:
+            raise ValueError("subscription_needs_user: a subscription runs for a person, not the app")
+        if self.purpose is Purpose.ENROLL and (sub.connect is not Connect.ENROLL or not self.interactive):
+            raise ValueError(f"{kind} is connected by {sub.connect.value}, not by an interactive enrollment")
+        if not self.interactive and not sub.batch_allowed:
+            raise ValueError(f"{kind} on a subscription is interactive only: nothing is stored to run unattended")
+        if sub.storage is Storage.NONE and self.max_attempts not in (None, 1):
+            raise ValueError(f"{kind} on a subscription runs one attempt: a retry would need a new sign-in")
+        return self
+
+    @property
+    def attempts_allowed(self) -> int:
+        """What `decide` compares attempt_no with. An unstored sign-in dies with its sandbox, so one."""
+        sub = self.agent.subscription
+        if sub is not None and sub.storage is Storage.NONE:
+            return 1
+        return self.max_attempts or 2
 
 
 # --------------------------------------------------------------------------- states
 
 
 class TaskPhase(StrEnum):
-    QUEUED = "queued"  # no sandbox bound yet (tenant quota, pool growing, or a retry pending)
+    QUEUED = "queued"  # no sandbox bound yet (tenant quota, seat, pool growing, or a retry pending)
     STARTING = "starting"  # sandbox bound; runner launching or cloning
+    AWAITING_CREDENTIAL = "awaiting_credential"  # subscription: runner ready, no usable sign-in; no turn is handed out
     WORKING = "working"  # a turn is running or waiting to be handed out
+    BLOCKED = "blocked"  # the current turn is blocked; it runs again at resets_at or on the owner's resume
     IDLE = "idle"  # interactive: waiting for a follow-up or a person in the terminal
     CLOSING = "closing"  # close decided, or checkpoints still publishing
     SUCCEEDED = "succeeded"
@@ -165,6 +213,7 @@ class CloseReason(StrEnum):
     IDLE = "idle"
     DEADLINE = "deadline"
     BATCH_DONE = "batch_done"
+    SIGNIN_TIMEOUT = "signin_timeout"  # nobody signed in within signin_timeout_s: the task fails credential_required
 
 
 class OutcomeKind(StrEnum):
@@ -192,7 +241,7 @@ class Outcome(BaseModel):
 
 
 class AttemptRow(BaseModel):
-    """Reconciler-owned, except runner_ready_at and runner_seen_at (ingest)."""
+    """Reconciler-owned, except runner_ready_at, runner_seen_at, signed_in and signed_in_changed_at (ingest)."""
 
     ref: AttemptRef
     start_sha: str | None  # published head when inserted; None = spec.repo.base_ref
@@ -209,6 +258,9 @@ class AttemptRow(BaseModel):
     outcome: Outcome | None
     final_published_sha: str | None
     created_at: datetime
+    # Subscription only: the runner's report on every poll. For an enrollment, true once the capture is checked in.
+    signed_in: bool = False
+    signed_in_changed_at: datetime | None = None
 
 
 class TurnRow(BaseModel):
@@ -223,11 +275,13 @@ class TurnRow(BaseModel):
 
 
 class TurnRunRow(BaseModel):
-    """Ingest-owned: a turn handed to an attempt's runner, and its report once in."""
+    """Ingest-owned: a turn handed to an attempt's runner, and its report once in. Handing a blocked turn out
+    again resets this row (report, received_at, started_at) by compare-and-set on its blocked report, and counts `tries`."""
 
     turn_no: int
     attempt_no: int
     started_at: datetime
+    tries: int = 1
     report: TurnReport | None = None
     received_at: datetime | None = None
 
@@ -242,6 +296,7 @@ class TaskRow(BaseModel):
     phase: TaskPhase
     phase_reason: str
     created_at: datetime
+    resume_requested_at: datetime | None = None  # API, the owner's latest resume. Re-runs a blocked turn reported before it
 
 
 @dataclass(frozen=True)
@@ -340,25 +395,182 @@ Action = (
 # --------------------------------------------------------------------------- admission
 
 
-def admit(waiting: Iterable[tuple[str, str, datetime]], live: dict[str, int], quota: dict[str, int]) -> frozenset[str]:
-    """Tenant fairness. waiting = (tenant, task_id, attempt.created_at) for every unbound latest attempt;
-    live = bound attempts without an outcome, per tenant. FIFO per tenant up to its quota."""
+@dataclass(frozen=True)
+class SeatKey:
+    """One person's connection to one vendor plan inside one tenant."""
+
+    tenant: str
+    owner: str
+    agent: AgentKind
+
+
+def seat_of(tenant: str, spec: TaskSpec) -> SeatKey | None:
+    return SeatKey(tenant, spec.owner, spec.agent.kind) if spec.agent.auth is AuthMode.SUBSCRIPTION else None
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """An unbound latest attempt. `seat` and `seat_cap` (max_live_per_owner) only in subscription mode."""
+
+    tenant: str
+    task_id: str
+    created_at: datetime
+    seat: SeatKey | None = None
+    seat_cap: int = 0
+
+
+def admit(
+    waiting: Iterable[Waiting], live: Mapping[str, int], quota: Mapping[str, int],
+    seat_live: Mapping[SeatKey, int] | None = None,
+) -> frozenset[str]:
+    """FIFO by attempt creation. An attempt is admitted when its tenant has room under its quota and, in
+    subscription mode, its seat has room under max_live_per_owner (Codex: one, the lease). live and seat_live
+    count bound attempts without an outcome. A task held back by its seat is skipped, not queued ahead of others."""
+    seat_live = seat_live or {}
     admitted: set[str] = set()
     room = {tenant: quota.get(tenant, 0) - live.get(tenant, 0) for tenant in quota}
-    for tenant, task_id, _created in sorted(waiting, key=lambda w: w[2]):
-        if room.get(tenant, 0) > 0:
-            admitted.add(task_id)
-            room[tenant] -= 1
+    seat_room: dict[SeatKey, int] = {}
+    for w in sorted(waiting, key=lambda w: w.created_at):
+        if room.get(w.tenant, 0) <= 0:
+            continue
+        if w.seat is not None:
+            left = seat_room.setdefault(w.seat, w.seat_cap - seat_live.get(w.seat, 0))
+            if left <= 0:
+                continue
+            seat_room[w.seat] = left - 1
+        admitted.add(w.task_id)
+        room[w.tenant] -= 1
     return frozenset(admitted)
+
+
+# --------------------------------------------------------------------------- who may do what
+
+
+@dataclass(frozen=True)
+class Actor:
+    """Resolved once at the API boundary from a verified identity. admin = a tenant admin."""
+
+    id: str
+    admin: bool = False
+
+
+class Act(StrEnum):
+    CREATE = "create"
+    FOLLOW_UP = "follow_up"
+    INTERRUPT = "interrupt"
+    RESUME = "resume"
+    TERMINAL_CONTROL = "terminal_control"
+    TERMINAL_VIEW = "terminal_view"
+    TAKEOVER = "takeover"  # only ever between the owner's own tabs, since control is the owner's alone
+    CLOSE = "close"
+    CANCEL = "cancel"
+    READ = "read"  # state, events, patch, branch: company work product, events redacted in the sandbox
+    REVOKE_SEAT = "revoke_seat"
+    READ_AUDIT = "read_audit"  # a seat's credential audit, never values
+
+
+class Who(StrEnum):
+    OWNER = "owner"
+    OWNER_OR_ADMIN = "owner_or_admin"
+    TENANT = "tenant"
+
+
+# A subscription is one person's. Whatever drives the agent with it, or shows a shell that can print it, is
+# the owner's alone, admins included. Ending a session does not use the plan.
+SUBSCRIPTION_RULES: Mapping[Act, Who] = MappingProxyType({
+    Act.CREATE: Who.OWNER,
+    Act.FOLLOW_UP: Who.OWNER,
+    Act.INTERRUPT: Who.OWNER,
+    Act.RESUME: Who.OWNER,
+    Act.TERMINAL_CONTROL: Who.OWNER,
+    Act.TERMINAL_VIEW: Who.OWNER,
+    Act.TAKEOVER: Who.OWNER,
+    Act.CLOSE: Who.OWNER_OR_ADMIN,
+    Act.CANCEL: Who.OWNER_OR_ADMIN,
+    Act.READ: Who.TENANT,
+    Act.REVOKE_SEAT: Who.OWNER_OR_ADMIN,
+    Act.READ_AUDIT: Who.OWNER_OR_ADMIN,
+})
+
+
+@dataclass(frozen=True)
+class Denied:
+    code: str
+    why: str
+
+
+def _allowed(owner: str, actor: Actor, act: Act) -> bool:
+    who = SUBSCRIPTION_RULES[act]
+    is_owner = actor.id == owner and actor.id != APP_ACTOR
+    return who is Who.TENANT or is_owner or (who is Who.OWNER_OR_ADMIN and actor.admin)
+
+
+def authorize(spec: TaskSpec, actor: Actor, act: Act) -> Denied | None:
+    """The one owner check on a task: the API calls it, and attach again when it redeems a ticket.
+    The caller has already scoped the actor to the task's tenant. Gateway-mode tasks keep today's rules."""
+    if spec.agent.auth is AuthMode.GATEWAY or _allowed(spec.owner, actor, act):
+        return None
+    return Denied("not_owner", f"this session runs on {spec.owner}'s {spec.agent.kind.value} plan")
+
+
+def authorize_seat(seat: SeatKey, actor: Actor, act: Act) -> Denied | None:
+    """Revoke and audit: the owner for their own seat, a tenant admin for any seat."""
+    if _allowed(seat.owner, actor, act):
+        return None
+    return Denied("not_owner", f"this is {seat.owner}'s {seat.agent.value} seat")
 
 
 # --------------------------------------------------------------------------- turns and checkpoints
 
 
+def _finishes(r: TurnRunRow) -> bool:
+    """An `infra` report does not finish a turn: the runner exits INFRA after sending it, and the next
+    attempt runs the turn again. A `blocked` one does not either: the same attempt runs it again later."""
+    return r.report is not None and r.report.status not in ("infra", "blocked")
+
+
+def is_blocked(r: TurnRunRow) -> bool:
+    return r.report is not None and r.report.status == "blocked"
+
+
 def done_turns(s: TaskSnapshot) -> dict[int, TurnRunRow]:
-    """turn_no -> the run whose report finished it. An `infra` report does not finish a turn: the
-    runner exits INFRA after sending it, and the next attempt runs the turn again."""
-    return {r.turn_no: r for r in s.turn_runs if r.report is not None and r.report.status != "infra"}
+    """turn_no -> the run whose report finished it."""
+    return {r.turn_no: r for r in s.turn_runs if _finishes(r)}
+
+
+def blocked_run(attempt_no: int, runs: Iterable[TurnRunRow]) -> TurnRunRow | None:
+    """The attempt's blocked run. At most one: a blocked turn holds the queue (I3)."""
+    return next((r for r in runs if r.attempt_no == attempt_no and is_blocked(r)), None)
+
+
+def unblocked(run: TurnRunRow, now: datetime, resume_requested_at: datetime | None) -> bool:
+    """A resume newer than the blocked report, or a reset time the vendor gave that has passed."""
+    assert run.report is not None and run.report.blocker is not None
+    if resume_requested_at is not None and run.received_at is not None and resume_requested_at > run.received_at:
+        return True
+    resets_at = run.report.blocker.resets_at
+    return resets_at is not None and now >= resets_at
+
+
+def task_blocker(s: TaskSnapshot) -> Blocker | None:
+    """What the owner must act on, for the task view, so callers never parse phase_reason."""
+    latest = s.attempts[-1] if s.attempts else None
+    if latest is not None and latest.close_reason is CloseReason.SIGNIN_TIMEOUT:
+        return Blocker(kind="credential_required", detail="nobody signed in within signin_timeout_s")
+    newest = {r.turn_no: r for r in s.turn_runs}  # ordered by attempt_no, so the latest attempt's run wins
+    return next((r.report.blocker for _, r in sorted(newest.items()) if is_blocked(r)), None)
+
+
+def awaiting_credential(s: TaskSnapshot, latest: AttemptRow) -> bool:
+    """A subscription runner is ready and says there is no usable sign-in right now."""
+    return s.task.spec.agent.auth is AuthMode.SUBSCRIPTION and latest.runner_ready_at is not None and not latest.signed_in
+
+
+def signin_overdue(s: TaskSnapshot, latest: AttemptRow, now: datetime) -> bool:
+    if not awaiting_credential(s, latest):
+        return False
+    since = max(t for t in (latest.runner_ready_at, latest.signed_in_changed_at) if t is not None)
+    return since + timedelta(seconds=s.task.spec.limits.signin_timeout_s) < now
 
 
 def outstanding_run(s: TaskSnapshot) -> TurnRunRow | None:
@@ -386,7 +598,9 @@ class _Checkpoint:
 
 def _checkpoints(s: TaskSnapshot) -> list[_Checkpoint]:
     """Every publishable checkpoint, in commit order. Interactive: each succeeded turn, then the latest
-    attempt's closed FinalReport. Batch: turn 1, only if it succeeded."""
+    attempt's closed FinalReport. Batch: turn 1, only if it succeeded. An enrollment publishes nothing."""
+    if s.task.spec.purpose is Purpose.ENROLL:
+        return []
     done = done_turns(s)
     published = {t.turn_no: t.published_sha for t in s.turns}
     out = [
@@ -421,13 +635,22 @@ def head_sha(s: TaskSnapshot) -> str | None:
 
 
 def close_phase(s: TaskSnapshot, why: str = "") -> tuple[TaskPhase, str]:
-    """Terminal phase of a closed session. Interactive: succeeded. Batch: turn 1 decides."""
+    """Terminal phase of a closed session. Interactive: succeeded. Batch: turn 1 decides. An enrollment
+    succeeds once its capture is checked in. A sign-in timeout fails, whatever the mode."""
     latest = s.attempts[-1] if s.attempts else None
+    if latest is not None and latest.close_reason is CloseReason.SIGNIN_TIMEOUT:
+        return TaskPhase.FAILED, "credential_required: nobody signed in within signin_timeout_s"
+    if s.task.spec.purpose is Purpose.ENROLL:
+        if latest is not None and latest.signed_in:
+            return TaskPhase.SUCCEEDED, "enrolled"
+        return TaskPhase.FAILED, "closed before a credential was captured"
     reason = why or (f"closed: {latest.close_reason.value}" if latest and latest.close_reason else "closed")
     if s.task.spec.interactive:
         return TaskPhase.SUCCEEDED, reason
     first = done_turns(s).get(1)
     if first is None:
+        if (blocker := task_blocker(s)) is not None:
+            return TaskPhase.FAILED, f"blocked: {blocker.kind}"
         return TaskPhase.FAILED, "closed before turn 1 finished"
     report = first.report
     assert report is not None
@@ -553,7 +776,9 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
 
     acts.extend(publish_queue(s)[:1])
 
-    pending = pending_turns(s)
+    blocked = blocked_run(latest.ref.attempt_no, s.turn_runs)
+    held = blocked is not None and not unblocked(blocked, now, task.resume_requested_at)
+    pending = [] if held else pending_turns(s)  # turns behind a held block wait (I3)
     closing = latest.close_reason is not None
     if not closing:
         why = _close_why(s, latest, running, pending, session_end, now)
@@ -563,6 +788,10 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
             closing = True
     if closing:
         phase = TaskPhase.CLOSING
+    elif running is None and awaiting_credential(s, latest):
+        phase = TaskPhase.AWAITING_CREDENTIAL
+    elif running is None and held:
+        phase = TaskPhase.BLOCKED
     elif running is not None or pending:
         phase = TaskPhase.WORKING
     else:
@@ -578,19 +807,25 @@ def _close_why(
         return CloseReason.USER
     if not task.spec.interactive and 1 in done_turns(s):
         return CloseReason.BATCH_DONE
+    if running is None and signin_overdue(s, latest, now):
+        return CloseReason.SIGNIN_TIMEOUT
     if session_end < now:
         return CloseReason.DEADLINE
-    if task.spec.interactive and running is None and not pending and latest.runner_ready_at is not None:
+    idle = running is None and not pending and latest.runner_ready_at is not None and not awaiting_credential(s, latest)
+    if task.spec.interactive and idle:
         if last_activity(s, latest) + timedelta(seconds=task.spec.limits.idle_timeout_s) < now:
             return CloseReason.IDLE
     return None
 
 
 def last_activity(s: TaskSnapshot, latest: AttemptRow) -> datetime:
-    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a controller lease."""
+    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a controller lease,
+    and a blocked turn's reset time, which may lie in the future: waiting for a limit to reset is not idling."""
     times = [t.created_at for t in s.turns]
     times += [r.received_at for r in s.turn_runs if r.received_at is not None]
     times += [x for x in (latest.runner_ready_at, s.controller_until) if x is not None]
+    if (blocked := blocked_run(latest.ref.attempt_no, s.turn_runs)) is not None and blocked.report.blocker.resets_at:
+        times.append(blocked.report.blocker.resets_at)
     return max(times, default=latest.created_at)
 
 
@@ -617,7 +852,7 @@ def _after_attempt(s: TaskSnapshot, latest: AttemptRow, outcome: Outcome) -> lis
             return [*tidy, SetTaskPhase(TaskPhase.CANCELLED, reason)]
         if closing:
             return [*tidy, SetTaskPhase(*close_phase(s, f"closed; last attempt {reason}"))]
-        if latest.ref.attempt_no < task.spec.max_attempts:
+        if latest.ref.attempt_no < task.spec.attempts_allowed:
             nxt = AttemptRef(task.task_id, latest.ref.attempt_no + 1)
             return [*tidy, InsertAttempt(nxt, head_sha(s)), SetTaskPhase(TaskPhase.QUEUED, f"retrying after {reason}")]
         return [*tidy, SetTaskPhase(TaskPhase.FAILED, reason)]
@@ -626,19 +861,32 @@ def _after_attempt(s: TaskSnapshot, latest: AttemptRow, outcome: Outcome) -> lis
     return [*tidy, SetTaskPhase(TaskPhase.TIMED_OUT, reason)]
 
 
+@dataclass(frozen=True)
+class Handout:
+    """What ingest records with a RunTurn. retry=False inserts the turn_run row; retry=True resets the
+    attempt's blocked row by compare-and-set on its blocked report and counts tries + 1."""
+
+    turn_no: int
+    retry: bool = False
+
+
 def directive_for(
     spec: TaskSpec,
     attempt: AttemptRow,
     turns: tuple[TurnRow, ...],
     runs: tuple[TurnRunRow, ...],
     current: int | None,
-) -> tuple[Directive, TurnRow | None]:
-    """What the runner's poll gets, and the turn ingest must record as handed out (if any).
+    *,
+    now: datetime,
+    resume_requested_at: datetime | None,
+) -> tuple[Directive, Handout | None]:
+    """What the runner's poll gets, and the hand-out ingest must record (if any).
 
     `runs` are every attempt's runs; `current` is the turn the runner says it is running (None = none).
-    A projection of rows, never a policy of its own: close and deadlines are decided by `decide`.
+    A projection of rows, never a policy of its own: close and deadlines are decided by `decide`. A
+    subscription attempt that is not signed in gets no new turn; one it already runs is still re-sent.
     """
-    done = {r.turn_no for r in runs if r.report is not None and r.report.status != "infra"}
+    done = {r.turn_no for r in runs if _finishes(r)}
     mine = [r for r in runs if r.attempt_no == attempt.ref.attempt_no]
     running = next((r for r in mine if r.report is None), None)
     if running is not None:
@@ -651,11 +899,18 @@ def directive_for(
         return Wait(), None
     if attempt.close_reason is not None:
         return Close(reason=attempt.close_reason.value), None
+    if spec.agent.auth is AuthMode.SUBSCRIPTION and not attempt.signed_in:
+        return Wait(), None
+    if (blocked := blocked_run(attempt.ref.attempt_no, mine)) is not None:
+        if not unblocked(blocked, now, resume_requested_at):
+            return Wait(), None
+        turn = next(t for t in turns if t.turn_no == blocked.turn_no)
+        return _run(spec, turn, turns, runs, mine), Handout(turn.turn_no, retry=True)
     handed = {r.turn_no for r in mine}
     nxt = next((t for t in turns if t.turn_no not in done and t.turn_no not in handed), None)
     if nxt is None:
         return Wait(), None
-    return _run(spec, nxt, turns, runs, mine), nxt
+    return _run(spec, nxt, turns, runs, mine), Handout(nxt.turn_no)
 
 
 def _run(spec: TaskSpec, turn: TurnRow, turns: tuple[TurnRow, ...], runs: tuple[TurnRunRow, ...], mine: list[TurnRunRow]) -> RunTurn:
@@ -666,13 +921,15 @@ def _run(spec: TaskSpec, turn: TurnRow, turns: tuple[TurnRow, ...], runs: tuple[
         history = tuple(
             TurnBrief(turn_no=r.turn_no, instruction=by_no[r.turn_no].instruction, summary=r.report.summary)
             for r in sorted(runs, key=lambda r: r.turn_no)
-            if r.report is not None and r.report.status != "infra" and r.turn_no < turn.turn_no
+            if _finishes(r) and r.turn_no < turn.turn_no
         )
     return RunTurn(turn_no=turn.turn_no, instruction=turn.instruction, timeout_s=spec.limits.turn_timeout_s, history=history)
 
 
 def accepts_follow_up(spec: TaskSpec, phase: TaskPhase, cancel_requested: bool, close_requested: bool, closing: bool) -> str | None:
     """Why the API refuses a follow-up turn, or None. Checked under the task row lock."""
+    if spec.purpose is Purpose.ENROLL:
+        return "an enrollment takes no turns"
     if not spec.interactive:
         return "batch tasks take no follow-up turns"
     if phase.terminal:

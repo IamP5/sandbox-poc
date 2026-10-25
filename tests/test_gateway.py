@@ -4,7 +4,7 @@ import time
 import httpx
 import pytest
 
-from aidlc.contracts import AgentKind
+from aidlc.contracts import AgentKind, AuthMode
 from aidlc.gateway.app import CANNED_TEXT, create_app, openai
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
@@ -13,9 +13,10 @@ OTHER_PRIV, _ = new_keypair()
 REAL_KEY = "sk-ant-real-key"
 
 
-def grant_token(priv: bytes = PRIV, exp_in: int = 600, agent: AgentKind = AgentKind.CLAUDE_CODE, vendor_key: bool = False) -> str:
+def grant_token(priv: bytes = PRIV, exp_in: int = 600, agent: AgentKind = AgentKind.CLAUDE_CODE, vendor_key: bool = False,
+                auth: AuthMode = AuthMode.GATEWAY) -> str:
     g = AttemptGrant(task_id="t1", attempt_no=1, sandbox_id="sb-1", tenant="acme", agent=agent, vendor_key=vendor_key,
-                     max_budget_usd=5, exp=int(time.time()) + exp_in)
+                     auth=auth, max_budget_usd=5, exp=int(time.time()) + exp_in)
     return sign(g, priv)
 
 
@@ -211,3 +212,13 @@ async def test_vendor_key_only_for_an_opted_in_grant_of_that_agent():
     async with client_for(create_app(PUB, api_key=None)) as c:
         missing = await c.get("/v1/vendor-credentials/kiro", headers={"authorization": f"Bearer {grant_token(agent=AgentKind.KIRO, vendor_key=True)}"})
     assert missing.status_code == 404
+
+
+async def test_a_subscription_grant_spends_no_company_key():
+    app = create_app(PUB, api_key=None, vendor_keys={AgentKind.KIRO: "ksk_real"})
+    async with client_for(app) as c:
+        llm = await c.post("/v1/messages", json=BODY,
+                           headers={"authorization": f"Bearer {grant_token(agent=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION)}"})
+        key = await c.get("/v1/vendor-credentials/kiro", headers={
+            "authorization": f"Bearer {grant_token(agent=AgentKind.KIRO, vendor_key=True, auth=AuthMode.SUBSCRIPTION)}"})
+    assert (llm.status_code, key.status_code) == (403, 403)

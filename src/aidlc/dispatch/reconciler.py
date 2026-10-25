@@ -15,7 +15,7 @@ import os
 import time
 from datetime import UTC, datetime
 
-from aidlc.contracts import AGENTS, GRANT_ENV, Credential
+from aidlc.contracts import GRANT_ENV, Credential
 from aidlc.dispatch.backend import BackendUnavailable, PoolBusy, SandboxBackend
 from aidlc.dispatch.domain import (
     Action,
@@ -34,9 +34,11 @@ from aidlc.dispatch.domain import (
     TaskPhase,
     TaskSnapshot,
     Terminate,
+    Waiting,
     admit,
     decide,
     grant_ttl_s,
+    seat_of,
 )
 from aidlc.dispatch.publisher import Publisher, PublishError
 from aidlc.dispatch.store import LoadedTask, ReconcilerStore, create_pool, listen_forever
@@ -67,18 +69,23 @@ class RunnerEnv:
 
 
 def snapshots(loaded: list[LoadedTask], observed: list[SandboxObservation]) -> list[TaskSnapshot]:
-    """One snapshot per task, with `admitted` decided across all of them (tenant FIFO within quota)."""
-    waiting, live, quota = [], {}, {}
+    """One snapshot per task, with `admitted` decided across all of them (tenant FIFO within quota, and
+    within max_live_per_owner per seat)."""
+    waiting, live, quota, seat_live = [], {}, {}, {}
     for t in loaded:
         quota[t.task.tenant] = t.tenant_quota
         latest = t.attempts[-1] if t.attempts else None
         if latest is None or latest.outcome is not None or t.task.phase.terminal:
             continue
+        seat, sub = seat_of(t.task.tenant, t.task.spec), t.task.spec.agent.subscription
         if latest.sandbox_id is None:
-            waiting.append((t.task.tenant, t.task.task_id, latest.created_at))
+            cap = sub.max_live_per_owner if sub is not None else 0
+            waiting.append(Waiting(t.task.tenant, t.task.task_id, latest.created_at, seat, cap))
         else:
             live[t.task.tenant] = live.get(t.task.tenant, 0) + 1
-    admitted = admit(waiting, live, quota)
+            if seat is not None:
+                seat_live[seat] = seat_live.get(seat, 0) + 1
+    admitted = admit(waiting, live, quota, seat_live)
     by_task: dict[str, list[SandboxObservation]] = {}
     for o in observed:
         by_task.setdefault(o.ref.task_id, []).append(o)
@@ -143,9 +150,8 @@ class Reconciler:
             case InsertAttempt(ref, start_sha):
                 await self.store.insert_attempt(ref, start_sha)
             case EnsureSandbox(ref):
-                profile = AGENTS[task.spec.agent.kind]
                 ttl = task.spec.limits.session_timeout_s + SANDBOX_TTL_SLACK_S
-                sandbox_id = await self.backend.ensure(ref, profile.pool, ttl)
+                sandbox_id = await self.backend.ensure(ref, task.spec.agent.route.pool, ttl)
                 if not await self.store.bind(ref, sandbox_id):
                     log.info("task %s: %s already bound elsewhere; %s will be reaped", task.task_id, ref.name, sandbox_id)
             case RecordPhase(ref, phase):
@@ -178,14 +184,15 @@ class Reconciler:
         task = loaded.task
         sandbox_id = await self.store.bound_sandbox(ref)
         assert sandbox_id is not None, "StartRunner before the bind"
-        profile = AGENTS[task.spec.agent.kind]
-        vendor = profile.credential is Credential.VENDOR_KEY
+        spec = task.spec
+        route = spec.agent.route
         grant = AttemptGrant(
             task_id=ref.task_id, attempt_no=ref.attempt_no, sandbox_id=sandbox_id, tenant=task.tenant,
-            agent=task.spec.agent.kind, vendor_key=vendor, max_budget_usd=task.spec.agent.max_budget_usd,
-            exp=int(time.time()) + grant_ttl_s(task.spec),
+            owner=spec.owner, agent=spec.agent.kind, auth=spec.agent.auth, purpose=spec.purpose,
+            vendor_key=route.credential is Credential.VENDOR_KEY, max_budget_usd=spec.agent.max_budget_usd,
+            exp=int(time.time()) + grant_ttl_s(spec),
         )
-        env = self.runner_env.for_attempt(sign(grant, self.signing_key), vendor_egress=vendor)
+        env = self.runner_env.for_attempt(sign(grant, self.signing_key), vendor_egress=route.rule.proxy_port is not None)
         await self.backend.start_runner(sandbox_id, env)
         await self.store.set_runner_started(ref)
 

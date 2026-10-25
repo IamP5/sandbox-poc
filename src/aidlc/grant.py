@@ -3,7 +3,8 @@
 Only the reconciler holds the private key. Verifiers hold the public key, so a
 compromised gateway cannot mint grants. A grant is scoped to one attempt, names the
 sandbox it was minted for (only the bound sandbox ever gets one), and expires shortly
-after the session deadline.
+after the session deadline. In subscription mode it also names the seat, (tenant, owner, agent), which is
+the only seat credential-broker will serve it.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from pydantic import BaseModel, ConfigDict
 
-from aidlc.contracts import AgentKind
+from aidlc.contracts import AgentKind, AuthMode, Purpose
 
 
 class AttemptGrant(BaseModel):
@@ -31,7 +32,10 @@ class AttemptGrant(BaseModel):
     attempt_no: int
     sandbox_id: str
     tenant: str
+    owner: str = "app"  # the task owner: the only person whose seat this attempt may check out
     agent: AgentKind  # the gateway allows only this agent's wire, and its vendor key only if vendor_key
+    auth: AuthMode = AuthMode.GATEWAY  # the gateway refuses a subscription grant: a seat never spends company keys
+    purpose: Purpose = Purpose.WORK
     vendor_key: bool = False  # the tenant opted in and the agent needs its vendor's own key
     max_budget_usd: float
     exp: int  # unix seconds

@@ -3,12 +3,17 @@ import json
 
 import pytest
 
+from aidlc.contracts import EGRESS, EgressProfile
 from aidlc.dispatch.attach import input_counts
-from aidlc.egress_proxy import allowed, allowlist, handle, parse_connect
+from aidlc.egress_proxy import allowed, handle, listeners, parse_connect
+
+KIRO = EGRESS[EgressProfile.KIRO].hosts
 
 
-def test_allowlist_comes_from_the_vendor_agents():
-    assert allowlist() == (".amazonaws.com", ".kiro.dev")
+def test_proxy_listens_once_per_vendor_pool_with_its_own_hosts():
+    ports = listeners()
+    assert ports[3128] == KIRO  # the port company-mode Kiro already uses
+    assert len(ports) == len({r.proxy_port for r in EGRESS.values() if r.proxy_port is not None}) == 4
 
 
 @pytest.mark.parametrize(("host", "port", "ok"), [
@@ -20,9 +25,29 @@ def test_allowlist_comes_from_the_vendor_agents():
     ("evilkiro.dev", 443, False),
     ("kiro.dev.evil.com", 443, False),
     ("example.com", 443, False),
+    ("s3.amazonaws.com", 443, False),
+    ("q.eu-central-1.amazonaws.com", 443, False),
 ])
 def test_allowed(host, port, ok):
-    assert allowed(host, port, allowlist()) is ok
+    assert allowed(host, port, KIRO) is ok
+
+
+@pytest.mark.parametrize(("profile", "host", "ok"), [
+    (EgressProfile.ANTHROPIC, "api.anthropic.com", True),
+    (EgressProfile.ANTHROPIC, "claude.ai", True),
+    (EgressProfile.ANTHROPIC, "api.github.com", False),
+    (EgressProfile.ANTHROPIC, "chatgpt.com", False),
+    (EgressProfile.OPENAI, "chatgpt.com", True),
+    (EgressProfile.OPENAI, "auth.openai.com", True),
+    (EgressProfile.OPENAI, "api.openai.com", False),
+    (EgressProfile.GITHUB, "api.github.com", True),
+    (EgressProfile.GITHUB, "api.individual.githubcopilot.com", True),
+    (EgressProfile.GITHUB, "github.com", False),
+    (EgressProfile.GITHUB, "api.anthropic.com", False),
+])
+def test_each_vendor_port_reaches_only_its_vendor(profile, host, ok):
+    rule = EGRESS[profile]
+    assert allowed(host, 443, listeners()[rule.proxy_port]) is ok
 
 
 def test_parse_connect():
@@ -43,7 +68,7 @@ async def test_proxy_refuses_a_host_outside_the_allowlist():
         def close(self): pass
         def get_extra_info(self, _): return ("10.0.0.1", 1)
 
-    await handle(reader, Writer(), allowlist())
+    await handle(reader, Writer(), KIRO)
     assert out.startswith(b"HTTP/1.1 403")
 
 

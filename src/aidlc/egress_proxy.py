@@ -1,24 +1,26 @@
-"""egress-proxy: the only path out of the vendor pool (Kiro). CONNECT to allowlisted hosts on 443, nothing else.
+"""egress-proxy: the only path out of a vendor pool. CONNECT to allowlisted hosts on 443, nothing else.
 
-It tunnels TLS without terminating it, so it never sees the vendor key the agent sends. The allowlist is
-the union of `egress_hosts` of every VENDOR_PROXY agent in `aidlc.contracts.AGENTS`: an entry starting
-with "." matches that domain and its subdomains, any other entry matches exactly.
+It tunnels TLS without terminating it, so it never sees a key the agent sends, and it cannot read, add or
+swap a header. It listens once per egress profile that has a proxy port in `aidlc.contracts.EGRESS`, with
+that profile's hosts as the allowlist, so a pool reaches only its own vendor: an entry starting with "."
+matches that domain and its subdomains, any other entry matches exactly.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
+from collections.abc import Mapping
 
-from aidlc.contracts import AGENTS, EgressProfile
+from aidlc.contracts import EGRESS
 
 log = logging.getLogger(__name__)
 ALLOWED_PORTS = frozenset({443})
 HEADER_LIMIT = 8192
 
 
-def allowlist() -> tuple[str, ...]:
-    return tuple(sorted({h for p in AGENTS.values() if p.egress is EgressProfile.VENDOR_PROXY for h in p.egress_hosts}))
+def listeners() -> Mapping[int, tuple[str, ...]]:
+    """proxy port -> its allowlist."""
+    return {rule.proxy_port: rule.hosts for rule in EGRESS.values() if rule.proxy_port is not None}
 
 
 def allowed(host: str, port: int, hosts: tuple[str, ...]) -> bool:
@@ -78,12 +80,12 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, hos
 
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    hosts = allowlist()
-    server = await asyncio.start_server(lambda r, w: handle(r, w, hosts), "0.0.0.0", int(os.environ.get("PORT", "3128")),
-                                        limit=HEADER_LIMIT)
-    log.info("egress-proxy allowing %s", ", ".join(hosts))
-    async with server:
-        await server.serve_forever()
+    servers = []
+    for port, hosts in listeners().items():
+        servers.append(await asyncio.start_server(lambda r, w, hosts=hosts: handle(r, w, hosts), "0.0.0.0", port,
+                                                  limit=HEADER_LIMIT))
+        log.info("egress-proxy :%d allowing %s", port, ", ".join(hosts))
+    await asyncio.gather(*(server.serve_forever() for server in servers))
 
 
 if __name__ == "__main__":

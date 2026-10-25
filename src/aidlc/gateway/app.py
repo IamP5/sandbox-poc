@@ -19,7 +19,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from aidlc.contracts import AGENTS, WIRE_PATHS, AgentKind, Credential, GatewayHealth, Wire
+from aidlc.contracts import AGENTS, WIRE_PATHS, AgentKind, AuthMode, Credential, GatewayHealth, Wire
 from aidlc.grant import AttemptGrant, GrantError, verify
 
 FORWARD_REQUEST_HEADERS = ("anthropic-version", "anthropic-beta", "content-type")
@@ -118,8 +118,9 @@ def openai(api_key: str | None, upstream_url: str = "https://api.openai.com") ->
 
 
 def route_allowed(grant: AttemptGrant, path: str) -> bool:
-    """A grant spends only through its own agent's wire API: a Codex grant cannot call /v1/messages."""
-    return path in WIRE_PATHS[AGENTS[grant.agent].wire]
+    """A grant spends only through its own agent's wire API: a Codex grant cannot call /v1/messages.
+    A subscription grant spends nothing here: a seat never uses company keys."""
+    return grant.auth is AuthMode.GATEWAY and path in WIRE_PATHS[AGENTS[grant.agent].wire]
 
 
 def create_app(
@@ -166,7 +167,8 @@ def create_app(
         grant = _grant(request)
         if grant is None:
             return _error(401, "authentication_error", "invalid or expired grant")
-        if grant.agent.value != agent or not grant.vendor_key or AGENTS[grant.agent].credential is not Credential.VENDOR_KEY:
+        if (grant.auth is not AuthMode.GATEWAY or grant.agent.value != agent or not grant.vendor_key
+                or AGENTS[grant.agent].credential is not Credential.VENDOR_KEY):
             return _error(403, "permission_error", "this grant may not fetch that vendor key")
         if grant.agent not in vendor_keys:
             return _error(404, "not_found_error", "no vendor key configured")

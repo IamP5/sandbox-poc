@@ -17,7 +17,7 @@ import secrets
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import asyncpg
@@ -454,7 +454,8 @@ class ApiStore:
             turns = tuple(_turn_row(r) for r in await conn.fetch("SELECT * FROM turn WHERE task_id = $1 ORDER BY turn_no", task_id))
             runs = tuple(_run_row(r) for r in await conn.fetch(
                 "SELECT * FROM turn_run WHERE task_id = $1 ORDER BY attempt_no, turn_no", task_id))
-            directive, handed = directive_for(spec, _attempt_row(arow), turns, runs, current)
+            directive, handed = directive_for(spec, _attempt_row(arow), turns, runs, current,
+                                              now=datetime.now(UTC), resume_requested_at=None)
             if handed is not None:
                 await conn.execute(
                     "INSERT INTO turn_run (task_id, turn_no, attempt_no) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",

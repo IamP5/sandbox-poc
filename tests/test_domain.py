@@ -34,6 +34,7 @@ from aidlc.dispatch.domain import (
     TerminateReason,
     TurnRow,
     TurnRunRow,
+    Waiting,
     accepts_follow_up,
     admit,
     decide,
@@ -146,7 +147,8 @@ def test_queue_timeout_ends_timed_out_even_when_never_admitted():
 
 
 def test_admit_is_fifo_per_tenant_within_quota():
-    waiting = [("a", "t3", T0 + timedelta(3)), ("a", "t1", T0), ("a", "t2", T0 + timedelta(1)), ("b", "t4", T0)]
+    waiting = [Waiting("a", "t3", T0 + timedelta(3)), Waiting("a", "t1", T0), Waiting("a", "t2", T0 + timedelta(1)),
+               Waiting("b", "t4", T0)]
     assert admit(waiting, live={"a": 1}, quota={"a": 3, "b": 0}) == {"t1", "t2"}
 
 
@@ -328,7 +330,7 @@ def test_terminal_task_is_immutable():
 
 
 def _dir(attempt_row, turns, runs, current=None, s=None):
-    return directive_for(s or spec(True), attempt_row, tuple(turns), tuple(runs), current)
+    return directive_for(s or spec(True), attempt_row, tuple(turns), tuple(runs), current, now=T0, resume_requested_at=None)
 
 
 def test_directive_hands_out_turns_in_order_and_waits_while_one_runs():
