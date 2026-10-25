@@ -4,6 +4,7 @@ import time
 import httpx
 import pytest
 
+from aidlc.contracts import AgentKind
 from aidlc.gateway.app import CANNED_TEXT, create_app, openai
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
@@ -12,8 +13,9 @@ OTHER_PRIV, _ = new_keypair()
 REAL_KEY = "sk-ant-real-key"
 
 
-def grant_token(priv: bytes = PRIV, exp_in: int = 600) -> str:
-    g = AttemptGrant(task_id="t1", attempt_no=1, tenant="acme", max_budget_usd=5, exp=int(time.time()) + exp_in)
+def grant_token(priv: bytes = PRIV, exp_in: int = 600, agent: AgentKind = AgentKind.CLAUDE_CODE, vendor_key: bool = False) -> str:
+    g = AttemptGrant(task_id="t1", attempt_no=1, sandbox_id="sb-1", tenant="acme", agent=agent, vendor_key=vendor_key,
+                     max_budget_usd=5, exp=int(time.time()) + exp_in)
     return sign(g, priv)
 
 
@@ -44,9 +46,18 @@ async def test_rejects_bad_grant(headers):
 
 async def test_healthz_reports_claude_availability():
     async with client_for(create_app(PUB, api_key=None)) as c:
-        assert (await c.get("/healthz")).json() == {"ok": True, "claude": False, "openai": False}
-    async with client_for(create_app(PUB, api_key=REAL_KEY)) as c:
-        assert (await c.get("/healthz")).json() == {"ok": True, "claude": True, "openai": False}
+        assert (await c.get("/healthz")).json() == {
+            "ok": True, "upstreams": {"anthropic_messages": False, "openai_responses": False}, "vendor_keys": {"kiro": False}}
+    async with client_for(create_app(PUB, api_key=REAL_KEY, vendor_keys={AgentKind.KIRO: "ksk_x"})) as c:
+        assert (await c.get("/healthz")).json() == {
+            "ok": True, "upstreams": {"anthropic_messages": True, "openai_responses": False}, "vendor_keys": {"kiro": True}}
+
+
+async def test_canned_mode_reports_upstreams_available_but_never_vendor_keys():
+    async with client_for(create_app(PUB, api_key=None, canned_counts_as_available=True)) as c:
+        health = (await c.get("/healthz")).json()
+    assert health["upstreams"] == {"anthropic_messages": True, "openai_responses": True}
+    assert health["vendor_keys"] == {"kiro": False}
 
 
 async def test_canned_json_without_key_accepts_bearer_or_x_api_key():
@@ -140,7 +151,7 @@ RESPONSES_BODY = {"model": "gpt-5.5-codex", "input": [{"role": "user", "content"
 
 async def test_canned_responses_stream_without_key():
     async with client_for(create_app(PUB, api_key=None)) as c:
-        resp = await c.post("/v1/responses", json=RESPONSES_BODY, headers={"authorization": f"Bearer {grant_token()}"})
+        resp = await c.post("/v1/responses", json=RESPONSES_BODY, headers={"authorization": f"Bearer {grant_token(agent=AgentKind.CODEX)}"})
     assert resp.status_code == 200
     events = [json.loads(f.split("data: ", 1)[1]) for f in resp.text.split("\n\n") if f]
     assert events[0]["type"] == "response.created" and events[-1]["type"] == "response.completed"
@@ -164,13 +175,39 @@ async def test_openai_proxy_swaps_grant_for_bearer_key():
 
     app = create_app(PUB, api_key=None, transport=httpx.MockTransport(upstream),
                      openai_provider=openai("sk-openai-real", "https://oai.test"))
-    grant = grant_token()
+    grant = grant_token(agent=AgentKind.CODEX)
     async with client_for(app) as c:
         resp = await c.post("/v1/responses", json=RESPONSES_BODY, headers={"authorization": f"Bearer {grant}"})
-        claude = await c.post("/v1/messages", json=BODY, headers={"x-api-key": grant})
     assert resp.status_code == 200 and resp.json() == {"object": "response"}
     [req] = seen
     assert req.url == "https://oai.test/v1/responses"
     assert req.headers["authorization"] == "Bearer sk-openai-real"
     assert grant not in json.dumps(dict(req.headers))
-    assert claude.json()["content"][0]["text"] == CANNED_TEXT
+
+
+@pytest.mark.parametrize(("agent", "path", "status"), [
+    (AgentKind.CODEX, "/v1/messages", 403),
+    (AgentKind.CLAUDE_CODE, "/v1/responses", 403),
+    (AgentKind.COPILOT, "/v1/messages", 200),
+    (AgentKind.KIRO, "/v1/messages", 403),
+    (AgentKind.STUB, "/v1/messages", 200),
+])
+async def test_a_grant_spends_only_through_its_agents_wire(agent, path, status):
+    body = RESPONSES_BODY if path == "/v1/responses" else BODY
+    async with client_for(create_app(PUB, api_key=None)) as c:
+        resp = await c.post(path, json=body, headers={"authorization": f"Bearer {grant_token(agent=agent)}"})
+    assert resp.status_code == status
+
+
+async def test_vendor_key_only_for_an_opted_in_grant_of_that_agent():
+    app = create_app(PUB, api_key=None, vendor_keys={AgentKind.KIRO: "ksk_real"})
+    async with client_for(app) as c:
+        ok = await c.get("/v1/vendor-credentials/kiro", headers={"authorization": f"Bearer {grant_token(agent=AgentKind.KIRO, vendor_key=True)}"})
+        not_opted = await c.get("/v1/vendor-credentials/kiro", headers={"authorization": f"Bearer {grant_token(agent=AgentKind.KIRO)}"})
+        other_agent = await c.get("/v1/vendor-credentials/kiro", headers={"authorization": f"Bearer {grant_token(vendor_key=True)}"})
+        no_grant = await c.get("/v1/vendor-credentials/kiro")
+    assert ok.status_code == 200 and ok.json() == {"api_key": "ksk_real"} and ok.headers["cache-control"] == "no-store"
+    assert (not_opted.status_code, other_agent.status_code, no_grant.status_code) == (403, 403, 401)
+    async with client_for(create_app(PUB, api_key=None)) as c:
+        missing = await c.get("/v1/vendor-credentials/kiro", headers={"authorization": f"Bearer {grant_token(agent=AgentKind.KIRO, vendor_key=True)}"})
+    assert missing.status_code == 404

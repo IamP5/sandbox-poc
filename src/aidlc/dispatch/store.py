@@ -1,37 +1,48 @@
 """Postgres access, split by writer. Each process holds only its own class and connects as its own
 role, and db/schema.sql's column grants make every other write fail.
 
-  ApiStore         aidlc_api         runs, tasks, cancel_requested_at, events, reports (ingest)
-  ReconcilerStore  aidlc_reconciler  attempts, task.phase / phase_reason / terminal_at
+  ApiStore         aidlc_api         runs, tasks, turns, cancel/close requests, tickets; ingest: events,
+                                     turn runs and reports, final reports, runner heartbeat
+  ReconcilerStore  aidlc_reconciler  attempts, turn.published_sha, task.phase / phase_reason / terminal_at
+  AttachStore      aidlc_attach      ticket redemption, the shared PTY, the controller lease, the audit
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import secrets
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import asyncpg
 
-from aidlc.contracts import RunnerReport
+from aidlc.contracts import Directive, FinalReport, RunnerInput, TurnReport
 from aidlc.dispatch.domain import (
     AttemptRef,
     AttemptRow,
+    CloseReason,
     Outcome,
     SandboxPhase,
     TaskPhase,
     TaskRow,
     TaskSpec,
     TerminateReason,
+    TurnRow,
+    TurnRunRow,
+    accepts_follow_up,
+    directive_for,
 )
 
 log = logging.getLogger(__name__)
 _CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
+TICKET_TTL = timedelta(seconds=60)
+LEASE_TTL = timedelta(seconds=30)
 
 
 def new_ulid() -> str:
@@ -79,35 +90,61 @@ class IdempotencyMismatch(Exception):
 
 
 class ReportFrozen(Exception):
-    """The attempt already has an outcome and the stored report differs."""
+    """The checkpoint is already final and the stored report differs."""
 
 
 class UnknownTask(Exception):
     pass
 
 
+class Refused(Exception):
+    """The request is valid but the task's state does not allow it. The message says why."""
+
+
+class AttemptGone(Exception):
+    """The attempt is not the task's live attempt any more (ingest answers 410)."""
+
+
 @dataclass(frozen=True)
 class Tenant:
     id: str
-    kueue_queue: str
+    max_concurrent: int
     max_timeout_s: int
+    allow_vendor_keys: bool
+    terminal_control: bool
+
+
+@dataclass(frozen=True)
+class TurnRecord:
+    turn_no: int
+    actor: str
+    instruction: str
+    created_at: datetime
+    state: str  # pending | running | <TurnStatus>
+    published_sha: str | None
+    summary: str
+    verification_passed: bool | None
 
 
 @dataclass(frozen=True)
 class TaskRecord:
-    """Read-side join of task, its latest attempt and that attempt's report (without the patch)."""
+    """Read side: task, latest attempt, turns and the terminal controller."""
 
     id: str
     run_id: str
     key: str
+    interactive: bool
     phase: TaskPhase
     phase_reason: str
     cancel_requested_at: datetime | None
+    close_requested_at: datetime | None
     created_at: datetime
     terminal_at: datetime | None
     attempt_no: int | None
-    published_sha: str | None
-    report: dict | None
+    attempt_live: bool  # bound, no outcome: a terminal can attach
+    head_sha: str | None
+    turns: list[TurnRecord]
+    controller: str | None
 
 
 @dataclass(frozen=True)
@@ -124,24 +161,103 @@ class EventRecord:
     task_id: str
     attempt_no: int
     seq: int
+    turn_no: int | None
     ts: datetime
     type: str
     data: dict
 
 
-_TASK_RECORD_SQL = """
-SELECT t.id, t.run_id, t.key, t.phase, t.phase_reason, t.cancel_requested_at, t.created_at, t.terminal_at,
-       a.attempt_no, a.published_sha, r.report - 'patch' AS report
+def turn_state(runs: list[dict]) -> tuple[str, dict | None]:
+    """A turn's read-side state from its runs (all attempts): the last run decides."""
+    if not runs:
+        return "pending", None
+    last = max(runs, key=lambda r: r["attempt_no"])
+    report = last["report"]
+    if report is None:
+        return "running", None
+    if report["status"] == "infra":
+        return "pending", report  # the next attempt runs it again
+    return report["status"], report
+
+
+_TASK_SQL = """
+SELECT t.id, t.run_id, t.key, (t.spec->>'interactive')::bool AS interactive, t.phase, t.phase_reason,
+       t.cancel_requested_at, t.close_requested_at, t.created_at, t.terminal_at,
+       a.attempt_no, (a.sandbox_id IS NOT NULL AND a.outcome IS NULL) AS attempt_live, a.final_published_sha,
+       l.actor AS controller,
+       coalesce((SELECT jsonb_agg(jsonb_build_object(
+                   'turn_no', u.turn_no, 'actor', u.actor, 'instruction', u.instruction, 'created_at', u.created_at,
+                   'published_sha', u.published_sha,
+                   'runs', coalesce((SELECT jsonb_agg(jsonb_build_object('attempt_no', r.attempt_no, 'report', r.report - 'patch'))
+                                     FROM turn_run r WHERE r.task_id = u.task_id AND r.turn_no = u.turn_no), '[]'))
+                   ORDER BY u.turn_no)
+                 FROM turn u WHERE u.task_id = t.id), '[]') AS turns
 FROM task t
 LEFT JOIN LATERAL (
-  SELECT attempt_no, published_sha FROM attempt WHERE task_id = t.id ORDER BY attempt_no DESC LIMIT 1
+  SELECT attempt_no, sandbox_id, outcome, final_published_sha FROM attempt WHERE task_id = t.id
+  ORDER BY attempt_no DESC LIMIT 1
 ) a ON true
-LEFT JOIN attempt_report r ON r.task_id = t.id AND r.attempt_no = a.attempt_no
+LEFT JOIN terminal_lease l ON l.task_id = t.id AND l.lease_until > now()
 """
 
 
 def _task_record(row: asyncpg.Record) -> TaskRecord:
-    return TaskRecord(**{**dict(row), "phase": TaskPhase(row["phase"])})
+    turns = []
+    for u in row["turns"]:
+        state, report = turn_state(u["runs"])
+        turns.append(TurnRecord(
+            turn_no=u["turn_no"], actor=u["actor"], instruction=u["instruction"],
+            created_at=datetime.fromisoformat(u["created_at"]), state=state, published_sha=u["published_sha"],
+            summary=(report or {}).get("summary", ""), verification_passed=(report or {}).get("verification_passed"),
+        ))
+    shas = [t.published_sha for t in turns if t.published_sha] + ([row["final_published_sha"]] if row["final_published_sha"] else [])
+    return TaskRecord(
+        id=row["id"], run_id=row["run_id"], key=row["key"], interactive=bool(row["interactive"]),
+        phase=TaskPhase(row["phase"]), phase_reason=row["phase_reason"],
+        cancel_requested_at=row["cancel_requested_at"], close_requested_at=row["close_requested_at"],
+        created_at=row["created_at"], terminal_at=row["terminal_at"], attempt_no=row["attempt_no"],
+        attempt_live=bool(row["attempt_live"]), head_sha=shas[-1] if shas else None, turns=turns,
+        controller=row["controller"],
+    )
+
+
+def ticket_sha256(ticket: str) -> str:
+    return hashlib.sha256(ticket.encode()).hexdigest()
+
+
+def _spec(raw: dict) -> TaskSpec:
+    return TaskSpec.model_validate(raw)
+
+
+def _attempt_row(row: asyncpg.Record) -> AttemptRow:
+    return AttemptRow(
+        ref=AttemptRef(row["task_id"], row["attempt_no"]),
+        start_sha=row["start_sha"],
+        sandbox_id=row["sandbox_id"],
+        bound_at=row["bound_at"],
+        phase=SandboxPhase(row["phase"]) if row["phase"] else None,
+        runner_started_at=row["runner_started_at"],
+        runner_exit_code=row["runner_exit_code"],
+        runner_ready_at=row["runner_ready_at"],
+        runner_seen_at=row["runner_seen_at"],
+        close_reason=CloseReason(row["close_reason"]) if row["close_reason"] else None,
+        closed_at=row["closed_at"],
+        terminate_reason=TerminateReason(row["terminate_reason"]) if row["terminate_reason"] else None,
+        outcome=Outcome.model_validate(row["outcome"]) if row["outcome"] else None,
+        final_published_sha=row["final_published_sha"],
+        created_at=row["created_at"],
+    )
+
+
+def _turn_row(row: asyncpg.Record) -> TurnRow:
+    return TurnRow(turn_no=row["turn_no"], instruction=row["instruction"], actor=row["actor"], interrupt=row["interrupt"],
+                   created_at=row["created_at"], published_sha=row["published_sha"])
+
+
+def _run_row(row: asyncpg.Record) -> TurnRunRow:
+    return TurnRunRow(turn_no=row["turn_no"], attempt_no=row["attempt_no"], started_at=row["started_at"],
+                      report=TurnReport.model_validate(row["report"]) if row["report"] else None,
+                      received_at=row["received_at"])
 
 
 class ApiStore:
@@ -153,37 +269,32 @@ class ApiStore:
 
     async def tenant_by_token_sha256(self, token_sha256: str) -> Tenant | None:
         row = await self.pool.fetchrow(
-            "SELECT id, kueue_queue, max_timeout_s FROM tenant WHERE token_sha256 = $1", token_sha256
+            """SELECT id, max_concurrent, max_timeout_s, allow_vendor_keys, terminal_control
+               FROM tenant WHERE token_sha256 = $1""",
+            token_sha256,
         )
         return Tenant(**dict(row)) if row else None
 
     async def existing_run(self, tenant_id: str, idempotency_key: str) -> tuple[str, str] | None:
         row = await self.pool.fetchrow(
-            "SELECT id, request_sha256 FROM run WHERE tenant_id = $1 AND idempotency_key = $2",
-            tenant_id,
-            idempotency_key,
+            "SELECT id, request_sha256 FROM run WHERE tenant_id = $1 AND idempotency_key = $2", tenant_id, idempotency_key
         )
         return (row["id"], row["request_sha256"]) if row else None
 
     async def create_run(
         self, tenant_id: str, idempotency_key: str, request_sha256: str, labels: dict[str, str], specs: list[TaskSpec]
     ) -> tuple[str, bool]:
-        """(run_id, created). Concurrent duplicates serialize on the unique index; the loser reads the winner."""
+        """(run_id, created). Concurrent duplicates serialize on the unique index; the loser reads the winner.
+        Each task gets its turn 1 (the instruction) in the same transaction."""
         async with self.pool.acquire() as conn, conn.transaction():
             run_id = await conn.fetchval(
                 """INSERT INTO run (id, tenant_id, idempotency_key, request_sha256, labels) VALUES ($1, $2, $3, $4, $5)
                    ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING id""",
-                new_ulid(),
-                tenant_id,
-                idempotency_key,
-                request_sha256,
-                labels,
+                new_ulid(), tenant_id, idempotency_key, request_sha256, labels,
             )
             if run_id is None:
                 existing_id, existing_sha = await conn.fetchrow(
-                    "SELECT id, request_sha256 FROM run WHERE tenant_id = $1 AND idempotency_key = $2",
-                    tenant_id,
-                    idempotency_key,
+                    "SELECT id, request_sha256 FROM run WHERE tenant_id = $1 AND idempotency_key = $2", tenant_id, idempotency_key
                 )
                 if existing_sha != request_sha256:
                     raise IdempotencyMismatch(existing_id)
@@ -193,21 +304,23 @@ class ApiStore:
                 "INSERT INTO task (id, run_id, tenant_id, key, spec) VALUES ($1, $2, $3, $4, $5)",
                 [(tid, run_id, tenant_id, s.key, s.model_dump(mode="json")) for tid, s in zip(task_ids, specs)],
             )
+            await conn.executemany(
+                "INSERT INTO turn (task_id, turn_no, instruction, actor, idempotency_key) VALUES ($1, 1, $2, 'app', 'turn-1')",
+                [(tid, s.instruction) for tid, s in zip(task_ids, specs)],
+            )
             await conn.execute("SELECT pg_notify('task_changed', id) FROM unnest($1::text[]) AS id", task_ids)
             return run_id, True
 
     async def run(self, tenant_id: str, run_id: str) -> RunRecord | None:
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, labels, created_at FROM run WHERE id = $1 AND tenant_id = $2", run_id, tenant_id
-            )
+            row = await conn.fetchrow("SELECT id, labels, created_at FROM run WHERE id = $1 AND tenant_id = $2", run_id, tenant_id)
             if row is None:
                 return None
-            rows = await conn.fetch(_TASK_RECORD_SQL + "WHERE t.run_id = $1 ORDER BY t.key", run_id)
+            rows = await conn.fetch(_TASK_SQL + "WHERE t.run_id = $1 ORDER BY t.key", run_id)
         return RunRecord(id=row["id"], labels=row["labels"], created_at=row["created_at"], tasks=[_task_record(r) for r in rows])
 
     async def task(self, tenant_id: str, task_id: str) -> TaskRecord | None:
-        row = await self.pool.fetchrow(_TASK_RECORD_SQL + "WHERE t.id = $1 AND t.tenant_id = $2", task_id, tenant_id)
+        row = await self.pool.fetchrow(_TASK_SQL + "WHERE t.id = $1 AND t.tenant_id = $2", task_id, tenant_id)
         return _task_record(row) if row else None
 
     async def request_cancel(self, tenant_id: str, *, task_id: str | None = None, run_id: str | None = None) -> int:
@@ -219,35 +332,185 @@ class ApiStore:
                    AND cancel_requested_at IS NULL AND terminal_at IS NULL
                  RETURNING id)
                SELECT pg_notify('task_changed', id) FROM c""",
-            tenant_id,
-            task_id,
-            run_id,
+            tenant_id, task_id, run_id,
         )
         return len(rows)
 
+    async def request_close(self, tenant_id: str, task_id: str) -> bool:
+        rows = await self.pool.fetch(
+            """WITH c AS (
+                 UPDATE task SET close_requested_at = now()
+                 WHERE tenant_id = $1 AND id = $2 AND close_requested_at IS NULL AND terminal_at IS NULL
+                 RETURNING id)
+               SELECT pg_notify('task_changed', id) FROM c""",
+            tenant_id, task_id,
+        )
+        return bool(rows)
+
+    async def add_turn(self, tenant_id: str, task_id: str, instruction: str, actor: str, interrupt: bool, idempotency_key: str) -> int:
+        """Queue a follow-up and return its turn_no. A replayed key returns the original turn.
+
+        Takes the task row lock, the same lock ReconcilerStore.request_close takes, so a follow-up and a
+        close decision cannot both succeed against a stale view of each other."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            task = await conn.fetchrow(
+                """SELECT spec, phase, cancel_requested_at, close_requested_at FROM task
+                   WHERE id = $1 AND tenant_id = $2 FOR UPDATE""",
+                task_id, tenant_id,
+            )
+            if task is None:
+                raise UnknownTask(task_id)
+            existing = await conn.fetchval(
+                "SELECT turn_no FROM turn WHERE task_id = $1 AND idempotency_key = $2", task_id, idempotency_key
+            )
+            if existing is not None:
+                return existing
+            closing = await conn.fetchval(
+                """SELECT close_reason IS NOT NULL FROM attempt WHERE task_id = $1
+                   ORDER BY attempt_no DESC LIMIT 1""",
+                task_id,
+            )
+            why = accepts_follow_up(_spec(task["spec"]), TaskPhase(task["phase"]), task["cancel_requested_at"] is not None,
+                                    task["close_requested_at"] is not None, bool(closing))
+            if why is not None:
+                raise Refused(why)
+            turn_no = await conn.fetchval(
+                """INSERT INTO turn (task_id, turn_no, instruction, actor, interrupt, idempotency_key)
+                   SELECT $1, coalesce(max(turn_no), 0) + 1, $2, $3, $4, $5 FROM turn WHERE task_id = $1
+                   RETURNING turn_no""",
+                task_id, instruction, actor, interrupt, idempotency_key,
+            )
+            await conn.execute("SELECT pg_notify('task_changed', $1), pg_notify('attempt_inbox', $1)", task_id)
+            return turn_no
+
     async def patch(self, tenant_id: str, task_id: str) -> str | None:
+        """The newest checkpoint's cumulative patch: the latest final report, else the latest turn report."""
         return await self.pool.fetchval(
-            """SELECT r.report->>'patch' FROM task t
-               JOIN attempt_report r ON r.task_id = t.id
-               WHERE t.id = $1 AND t.tenant_id = $2
-                 AND r.attempt_no = (SELECT max(attempt_no) FROM attempt WHERE task_id = t.id)""",
-            task_id,
-            tenant_id,
+            """SELECT p FROM (
+                 SELECT r.report->>'patch' AS p, r.received_at AS at FROM attempt_report r WHERE r.task_id = $1
+                 UNION ALL
+                 SELECT u.report->>'patch', u.received_at FROM turn_run u WHERE u.task_id = $1 AND u.report IS NOT NULL
+               ) c WHERE EXISTS (SELECT 1 FROM task WHERE id = $1 AND tenant_id = $2)
+               ORDER BY at DESC LIMIT 1""",
+            task_id, tenant_id,
         )
 
-    async def events_after(self, run_id: str, after_id: int, limit: int = 500) -> list[EventRecord]:
+    async def create_ticket(self, task_id: str, tenant_id: str, actor: str, mode: str, takeover: bool) -> str:
+        ticket = secrets.token_urlsafe(32)
+        await self.pool.execute(
+            """INSERT INTO attach_ticket (ticket_sha256, task_id, tenant_id, actor, mode, takeover, expires_at)
+               VALUES ($1, $2, $3, $4, $5, $6, now() + $7::interval)""",
+            ticket_sha256(ticket), task_id, tenant_id, actor, mode, takeover, TICKET_TTL,
+        )
+        return ticket
+
+    async def events_after(self, run_id: str, after_id: int, task_id: str | None = None, limit: int = 500) -> list[EventRecord]:
         rows = await self.pool.fetch(
-            """SELECT e.id, e.task_id, e.attempt_no, e.seq, e.ts, e.type, e.data
+            """SELECT e.id, e.task_id, e.attempt_no, e.seq, e.turn_no, e.ts, e.type, e.data
                FROM event e JOIN task t ON t.id = e.task_id
-               WHERE t.run_id = $1 AND e.id > $2 ORDER BY e.id LIMIT $3""",
-            run_id,
-            after_id,
-            limit,
+               WHERE t.run_id = $1 AND e.id > $2 AND ($3::text IS NULL OR e.task_id = $3) ORDER BY e.id LIMIT $4""",
+            run_id, after_id, task_id, limit,
         )
         return [EventRecord(**dict(r)) for r in rows]
 
-    async def append_events(self, task_id: str, attempt_no: int, events: list[tuple[int, datetime, str, dict]]) -> int:
-        """Insert (seq, ts, type, data) rows; duplicates by seq are ignored. Returns how many were new."""
+    # ------------------------------------------------------------------ ingest
+
+    async def check_live(self, task_id: str, attempt_no: int) -> None:
+        """Raise AttemptGone unless (task, attempt) is the task's latest attempt without an outcome."""
+        live = await self.pool.fetchval(
+            """SELECT a.outcome IS NULL AND a.attempt_no = (SELECT max(attempt_no) FROM attempt WHERE task_id = $1)
+               FROM attempt a WHERE a.task_id = $1 AND a.attempt_no = $2""",
+            task_id, attempt_no,
+        )
+        if live is None:
+            raise UnknownTask(task_id)
+        if not live:
+            raise AttemptGone(f"{task_id}/{attempt_no}")
+
+    async def runner_input(self, task_id: str, attempt_no: int) -> RunnerInput:
+        row = await self.pool.fetchrow(
+            "SELECT t.spec, a.start_sha FROM task t JOIN attempt a ON a.task_id = t.id WHERE t.id = $1 AND a.attempt_no = $2",
+            task_id, attempt_no,
+        )
+        if row is None:
+            raise UnknownTask(task_id)
+        spec = _spec(row["spec"])
+        return RunnerInput(task_id=task_id, attempt_no=attempt_no, repo=spec.repo, start_sha=row["start_sha"],
+                           context=spec.context, verify_commands=spec.verify_commands, agent=spec.agent)
+
+    async def poll(self, task_id: str, attempt_no: int, current: int | None, ready: bool) -> Directive:
+        """One inbox answer. Records the heartbeat, and the hand-out when the answer is a new turn."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            arow = await conn.fetchrow(
+                """UPDATE attempt SET runner_seen_at = now(),
+                     runner_ready_at = CASE WHEN $3 AND runner_ready_at IS NULL THEN now() ELSE runner_ready_at END
+                   WHERE task_id = $1 AND attempt_no = $2
+                   RETURNING *""",
+                task_id, attempt_no, ready,
+            )
+            if arow is None:
+                raise UnknownTask(task_id)
+            spec = _spec(await conn.fetchval("SELECT spec FROM task WHERE id = $1", task_id))
+            turns = tuple(_turn_row(r) for r in await conn.fetch("SELECT * FROM turn WHERE task_id = $1 ORDER BY turn_no", task_id))
+            runs = tuple(_run_row(r) for r in await conn.fetch(
+                "SELECT * FROM turn_run WHERE task_id = $1 ORDER BY attempt_no, turn_no", task_id))
+            directive, handed = directive_for(spec, _attempt_row(arow), turns, runs, current)
+            if handed is not None:
+                await conn.execute(
+                    "INSERT INTO turn_run (task_id, turn_no, attempt_no) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    task_id, handed.turn_no, attempt_no,
+                )
+                await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
+            elif ready and arow["runner_seen_at"] == arow["runner_ready_at"]:  # became ready on this poll
+                await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
+            return directive
+
+    async def put_turn_report(self, task_id: str, attempt_no: int, turn_no: int, report: TurnReport) -> None:
+        body = report.model_dump(mode="json")
+        async with self.pool.acquire() as conn, conn.transaction():
+            written = await conn.fetchval(
+                """UPDATE turn_run SET report = $4, received_at = now()
+                   WHERE task_id = $1 AND attempt_no = $2 AND turn_no = $3
+                     AND (report IS NULL OR NOT EXISTS (SELECT 1 FROM turn u WHERE u.task_id = $1 AND u.turn_no = $3
+                                                        AND u.published_sha IS NOT NULL))
+                   RETURNING 1""",
+                task_id, attempt_no, turn_no, body,
+            )
+            if written is None:
+                same = await conn.fetchval(
+                    "SELECT report = $4::jsonb FROM turn_run WHERE task_id = $1 AND attempt_no = $2 AND turn_no = $3",
+                    task_id, attempt_no, turn_no, body,
+                )
+                if same is None:
+                    raise UnknownTask(f"{task_id}/{attempt_no}/turn {turn_no} was never handed out")
+                if not same:
+                    raise ReportFrozen(f"{task_id}/{attempt_no}/{turn_no}")
+                return
+            await conn.execute("SELECT pg_notify('task_changed', $1), pg_notify('attempt_inbox', $1)", task_id)
+
+    async def put_final_report(self, task_id: str, attempt_no: int, report: FinalReport) -> None:
+        body = report.model_dump(mode="json")
+        async with self.pool.acquire() as conn, conn.transaction():
+            written = await conn.fetchval(
+                """INSERT INTO attempt_report (task_id, attempt_no, report) VALUES ($1, $2, $3)
+                   ON CONFLICT (task_id, attempt_no) DO UPDATE SET report = EXCLUDED.report, received_at = now()
+                   WHERE NOT EXISTS (SELECT 1 FROM attempt a WHERE a.task_id = $1 AND a.attempt_no = $2
+                                     AND a.outcome IS NOT NULL)
+                   RETURNING 1""",
+                task_id, attempt_no, body,
+            )
+            if written is None:
+                same = await conn.fetchval(
+                    "SELECT report = $3::jsonb FROM attempt_report WHERE task_id = $1 AND attempt_no = $2",
+                    task_id, attempt_no, body,
+                )
+                if not same:
+                    raise ReportFrozen(f"{task_id}/{attempt_no}")
+                return
+            await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
+
+    async def append_events(self, task_id: str, attempt_no: int, events: list[tuple[int, datetime, str, int | None, dict]]) -> int:
+        """Insert (seq, ts, type, turn_no, data) rows; duplicates by seq are ignored. Returns how many were new."""
         async with self.pool.acquire() as conn, conn.transaction():
             run_id = await conn.fetchval("SELECT run_id FROM task WHERE id = $1", task_id)
             if run_id is None:
@@ -256,67 +519,29 @@ class ApiStore:
             # per-run lock from nextval() to commit guarantees no smaller id commits later.
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", run_id)
             inserted = await conn.fetch(
-                """INSERT INTO event (task_id, attempt_no, seq, ts, type, data)
-                   SELECT $1, $2, e.seq, e.ts, e.type, e.data
-                   FROM unnest($3::int[], $4::timestamptz[], $5::text[], $6::jsonb[]) AS e(seq, ts, type, data)
+                """INSERT INTO event (task_id, attempt_no, seq, ts, type, turn_no, data)
+                   SELECT $1, $2, e.seq, e.ts, e.type, e.turn_no, e.data
+                   FROM unnest($3::int[], $4::timestamptz[], $5::text[], $6::int[], $7::jsonb[])
+                        AS e(seq, ts, type, turn_no, data)
                    ORDER BY e.seq
                    ON CONFLICT (task_id, attempt_no, seq) DO NOTHING RETURNING id""",
-                task_id,
-                attempt_no,
-                [e[0] for e in events],
-                [e[1] for e in events],
-                [e[2] for e in events],
-                [e[3] for e in events],
+                task_id, attempt_no,
+                [e[0] for e in events], [e[1] for e in events], [e[2] for e in events], [e[3] for e in events], [e[4] for e in events],
             )
             if inserted:
                 await conn.execute("SELECT pg_notify('task_events', $1)", task_id)
             return len(inserted)
-
-    async def put_report(self, task_id: str, attempt_no: int, report: RunnerReport) -> None:
-        body = report.model_dump(mode="json")
-        async with self.pool.acquire() as conn, conn.transaction():
-            if await conn.fetchval("SELECT 1 FROM task WHERE id = $1", task_id) is None:
-                raise UnknownTask(task_id)
-            written = await conn.fetchval(
-                """INSERT INTO attempt_report (task_id, attempt_no, report) VALUES ($1, $2, $3)
-                   ON CONFLICT (task_id, attempt_no) DO UPDATE SET report = EXCLUDED.report, received_at = now()
-                   WHERE NOT EXISTS (SELECT 1 FROM attempt a WHERE a.task_id = $1 AND a.attempt_no = $2
-                                     AND a.outcome IS NOT NULL)
-                   RETURNING 1""",
-                task_id,
-                attempt_no,
-                body,
-            )
-            if written is None:
-                same = await conn.fetchval(
-                    "SELECT report = $3::jsonb FROM attempt_report WHERE task_id = $1 AND attempt_no = $2",
-                    task_id,
-                    attempt_no,
-                    body,
-                )
-                if not same:
-                    raise ReportFrozen(f"{task_id}/{attempt_no}")
-                return
-            await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
 
 
 @dataclass(frozen=True)
 class LoadedTask:
     task: TaskRow
     attempts: tuple[AttemptRow, ...]
-    report: RunnerReport | None  # for the latest attempt
-    queue: str
-
-
-def _attempt_row(row: asyncpg.Record) -> AttemptRow:
-    return AttemptRow(
-        ref=AttemptRef(row["task_id"], row["attempt_no"]),
-        phase=SandboxPhase(row["phase"]) if row["phase"] else None,
-        terminate_reason=TerminateReason(row["terminate_reason"]) if row["terminate_reason"] else None,
-        outcome=Outcome.model_validate(row["outcome"]) if row["outcome"] else None,
-        published_sha=row["published_sha"],
-        created_at=row["created_at"],
-    )
+    turns: tuple[TurnRow, ...]
+    turn_runs: tuple[TurnRunRow, ...]
+    final_report: FinalReport | None  # for the latest attempt
+    tenant_quota: int
+    controller_until: datetime | None
 
 
 class ReconcilerStore:
@@ -327,49 +552,69 @@ class ReconcilerStore:
         """Every non-terminal task, plus `also_task_ids` (tasks that still have sandboxes) even if terminal."""
         async with self.pool.acquire() as conn:
             tasks = await conn.fetch(
-                """SELECT t.id, t.run_id, t.tenant_id, t.spec, t.cancel_requested_at, t.phase, t.phase_reason,
-                          tn.kueue_queue
+                """SELECT t.id, t.run_id, t.tenant_id, t.spec, t.cancel_requested_at, t.close_requested_at, t.phase,
+                          t.phase_reason, t.created_at, tn.max_concurrent, l.lease_until
                    FROM task t JOIN tenant tn ON tn.id = t.tenant_id
+                   LEFT JOIN terminal_lease l ON l.task_id = t.id
                    WHERE t.terminal_at IS NULL OR t.id = ANY($1::text[])""",
                 list(also_task_ids),
             )
             ids = [t["id"] for t in tasks]
             attempts: dict[str, list[AttemptRow]] = {}
-            for row in await conn.fetch(
-                "SELECT * FROM attempt WHERE task_id = ANY($1::text[]) ORDER BY task_id, attempt_no", ids
-            ):
+            for row in await conn.fetch("SELECT * FROM attempt WHERE task_id = ANY($1::text[]) ORDER BY task_id, attempt_no", ids):
                 attempts.setdefault(row["task_id"], []).append(_attempt_row(row))
+            turns: dict[str, list[TurnRow]] = {}
+            for row in await conn.fetch("SELECT * FROM turn WHERE task_id = ANY($1::text[]) ORDER BY task_id, turn_no", ids):
+                turns.setdefault(row["task_id"], []).append(_turn_row(row))
+            runs: dict[str, list[TurnRunRow]] = {}
+            for row in await conn.fetch(
+                "SELECT * FROM turn_run WHERE task_id = ANY($1::text[]) ORDER BY task_id, attempt_no, turn_no", ids
+            ):
+                runs.setdefault(row["task_id"], []).append(_run_row(row))
             latest = [(tid, rows[-1].ref.attempt_no) for tid, rows in attempts.items()]
-            reports = {
-                r["task_id"]: RunnerReport.model_validate(r["report"])
+            finals = {
+                r["task_id"]: FinalReport.model_validate(r["report"])
                 for r in await conn.fetch(
                     """SELECT r.task_id, r.report FROM attempt_report r
                        JOIN unnest($1::text[], $2::int[]) AS l(task_id, attempt_no) USING (task_id, attempt_no)""",
-                    [t for t, _ in latest],
-                    [n for _, n in latest],
+                    [t for t, _ in latest], [n for _, n in latest],
                 )
             }
         return [
             LoadedTask(
                 task=TaskRow(
-                    task_id=t["id"],
-                    run_id=t["run_id"],
-                    tenant=t["tenant_id"],
-                    spec=TaskSpec.model_validate(t["spec"]),
-                    cancel_requested_at=t["cancel_requested_at"],
-                    phase=TaskPhase(t["phase"]),
-                    phase_reason=t["phase_reason"],
+                    task_id=t["id"], run_id=t["run_id"], tenant=t["tenant_id"], spec=_spec(t["spec"]),
+                    cancel_requested_at=t["cancel_requested_at"], close_requested_at=t["close_requested_at"],
+                    phase=TaskPhase(t["phase"]), phase_reason=t["phase_reason"], created_at=t["created_at"],
                 ),
                 attempts=tuple(attempts.get(t["id"], ())),
-                report=reports.get(t["id"]),
-                queue=t["kueue_queue"],
+                turns=tuple(turns.get(t["id"], ())),
+                turn_runs=tuple(runs.get(t["id"], ())),
+                final_report=finals.get(t["id"]),
+                tenant_quota=t["max_concurrent"],
+                controller_until=t["lease_until"],
             )
             for t in tasks
         ]
 
-    async def insert_attempt(self, ref: AttemptRef) -> None:
+    async def insert_attempt(self, ref: AttemptRef, start_sha: str | None) -> None:
         await self.pool.execute(
-            "INSERT INTO attempt (task_id, attempt_no) VALUES ($1, $2) ON CONFLICT DO NOTHING", ref.task_id, ref.attempt_no
+            "INSERT INTO attempt (task_id, attempt_no, start_sha) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            ref.task_id, ref.attempt_no, start_sha,
+        )
+
+    async def bind(self, ref: AttemptRef, sandbox_id: str) -> bool:
+        """Set-once. False when another reconciler (or an earlier tick) bound a different sandbox."""
+        bound = await self.pool.fetchval(
+            """UPDATE attempt SET sandbox_id = $3, bound_at = now()
+               WHERE task_id = $1 AND attempt_no = $2 AND sandbox_id IS NULL RETURNING 1""",
+            ref.task_id, ref.attempt_no, sandbox_id,
+        )
+        return bound is not None
+
+    async def bound_sandbox(self, ref: AttemptRef) -> str | None:
+        return await self.pool.fetchval(
+            "SELECT sandbox_id FROM attempt WHERE task_id = $1 AND attempt_no = $2", ref.task_id, ref.attempt_no
         )
 
     async def record_phase(self, ref: AttemptRef, phase: SandboxPhase) -> None:
@@ -377,30 +622,66 @@ class ReconcilerStore:
             "UPDATE attempt SET phase = $3 WHERE task_id = $1 AND attempt_no = $2", ref.task_id, ref.attempt_no, phase.value
         )
 
+    async def set_runner_started(self, ref: AttemptRef) -> None:
+        await self.pool.execute(
+            "UPDATE attempt SET runner_started_at = now() WHERE task_id = $1 AND attempt_no = $2 AND runner_started_at IS NULL",
+            ref.task_id, ref.attempt_no,
+        )
+
+    async def set_runner_exit(self, ref: AttemptRef, code: int) -> None:
+        await self.pool.execute(
+            "UPDATE attempt SET runner_exit_code = $3 WHERE task_id = $1 AND attempt_no = $2 AND runner_exit_code IS NULL",
+            ref.task_id, ref.attempt_no, code,
+        )
+
+    async def request_close(self, ref: AttemptRef, reason: CloseReason) -> bool:
+        """Set close_reason once, under the task row lock that ApiStore.add_turn also takes.
+
+        An idle close is refused if a turn arrived that has no done report: the snapshot `decide` saw
+        was stale. Other reasons close regardless; the API stops accepting turns once they are set."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT 1 FROM task WHERE id = $1 FOR UPDATE", ref.task_id)
+            if reason is CloseReason.IDLE:
+                undone = await conn.fetchval(
+                    """SELECT count(*) FROM turn u WHERE u.task_id = $1 AND NOT EXISTS (
+                         SELECT 1 FROM turn_run r WHERE r.task_id = u.task_id AND r.turn_no = u.turn_no
+                           AND r.report IS NOT NULL AND r.report->>'status' <> 'infra')""",
+                    ref.task_id,
+                )
+                if undone:
+                    return False
+            closed = await conn.fetchval(
+                """UPDATE attempt SET close_reason = $3, closed_at = now()
+                   WHERE task_id = $1 AND attempt_no = $2 AND close_reason IS NULL RETURNING 1""",
+                ref.task_id, ref.attempt_no, reason.value,
+            )
+            if closed:
+                await conn.execute("SELECT pg_notify('attempt_inbox', $1)", ref.task_id)
+            return closed is not None
+
     async def set_terminate_reason(self, ref: AttemptRef, reason: TerminateReason) -> None:
         await self.pool.execute(
-            """UPDATE attempt SET terminate_reason = $3
-               WHERE task_id = $1 AND attempt_no = $2 AND terminate_reason IS NULL""",
-            ref.task_id,
-            ref.attempt_no,
-            reason.value,
+            "UPDATE attempt SET terminate_reason = $3 WHERE task_id = $1 AND attempt_no = $2 AND terminate_reason IS NULL",
+            ref.task_id, ref.attempt_no, reason.value,
         )
 
     async def finalize(self, ref: AttemptRef, outcome: Outcome) -> None:
         await self.pool.execute(
-            """UPDATE attempt SET outcome = $3, finished_at = now()
-               WHERE task_id = $1 AND attempt_no = $2 AND outcome IS NULL""",
-            ref.task_id,
-            ref.attempt_no,
-            outcome.model_dump(mode="json"),
+            "UPDATE attempt SET outcome = $3, finished_at = now() WHERE task_id = $1 AND attempt_no = $2 AND outcome IS NULL",
+            ref.task_id, ref.attempt_no, outcome.model_dump(mode="json"),
         )
 
-    async def set_published(self, ref: AttemptRef, sha: str) -> None:
+    async def set_turn_published(self, task_id: str, turn_no: int, sha: str) -> None:
         await self.pool.execute(
-            "UPDATE attempt SET published_sha = $3 WHERE task_id = $1 AND attempt_no = $2 AND published_sha IS NULL",
-            ref.task_id,
-            ref.attempt_no,
-            sha,
+            "UPDATE turn SET published_sha = $3 WHERE task_id = $1 AND turn_no = $2 AND published_sha IS NULL",
+            task_id, turn_no, sha,
+        )
+
+    async def set_final_published(self, ref: AttemptRef, sha: str) -> None:
+        await self.pool.execute(
+            """UPDATE attempt SET final_published_sha = $3
+               WHERE task_id = $1 AND attempt_no = $2 AND final_published_sha IS NULL""",
+            ref.task_id, ref.attempt_no, sha,
         )
 
     async def set_task_phase(self, task_id: str, phase: TaskPhase, reason: str) -> bool:
@@ -411,9 +692,97 @@ class ReconcilerStore:
                  WHERE id = $1 AND terminal_at IS NULL AND (phase, phase_reason) IS DISTINCT FROM ($2, $3)
                  RETURNING id)
                SELECT pg_notify('task_status', id) FROM u""",
-            task_id,
-            phase.value,
-            reason,
-            phase.terminal,
+            task_id, phase.value, reason, phase.terminal,
         )
         return bool(rows)
+
+
+@dataclass(frozen=True)
+class Ticket:
+    task_id: str
+    tenant_id: str
+    actor: str
+    mode: str  # control | view
+    takeover: bool
+
+
+class AttachStore:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self.pool = pool
+
+    async def redeem(self, ticket: str) -> Ticket | None:
+        """Single use: the first redemption wins, an expired or reused ticket gets None."""
+        row = await self.pool.fetchrow(
+            """UPDATE attach_ticket SET used_at = now()
+               WHERE ticket_sha256 = $1 AND used_at IS NULL AND expires_at > now()
+               RETURNING task_id, tenant_id, actor, mode, takeover""",
+            ticket_sha256(ticket),
+        )
+        return Ticket(**dict(row)) if row else None
+
+    async def live_attempt(self, task_id: str) -> tuple[int, str] | None:
+        """(attempt_no, sandbox_id) of the task's bound attempt without an outcome."""
+        row = await self.pool.fetchrow(
+            """SELECT attempt_no, sandbox_id FROM attempt
+               WHERE task_id = $1 AND sandbox_id IS NOT NULL AND outcome IS NULL""",
+            task_id,
+        )
+        return (row["attempt_no"], row["sandbox_id"]) if row else None
+
+    async def pty_session(self, task_id: str, attempt_no: int) -> str | None:
+        return await self.pool.fetchval(
+            "SELECT pty_session_id FROM terminal WHERE task_id = $1 AND attempt_no = $2", task_id, attempt_no
+        )
+
+    async def save_pty_session(self, task_id: str, attempt_no: int, pty_session_id: str) -> str:
+        """First writer wins; returns the session everyone shares. A loser's extra shell dies with the sandbox."""
+        await self.pool.execute(
+            "INSERT INTO terminal (task_id, attempt_no, pty_session_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            task_id, attempt_no, pty_session_id,
+        )
+        return await self.pty_session(task_id, attempt_no)  # type: ignore[return-value]
+
+    async def forget_pty_session(self, task_id: str, attempt_no: int, pty_session_id: str) -> None:
+        await self.pool.execute(
+            "DELETE FROM terminal WHERE task_id = $1 AND attempt_no = $2 AND pty_session_id = $3", task_id, attempt_no, pty_session_id
+        )
+
+    async def take_lease(self, task_id: str, conn_id: str, actor: str, takeover: bool) -> tuple[bool, str | None]:
+        """(ok, previous holder). Succeeds if the lease is free, expired, ours, or `takeover` is set."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            prev = await conn.fetchrow(
+                "SELECT conn_id, actor, lease_until > now() AS live FROM terminal_lease WHERE task_id = $1 FOR UPDATE",
+                task_id,
+            )
+            if prev is not None and prev["live"] and prev["conn_id"] != conn_id and not takeover:
+                return False, prev["actor"]
+            await conn.execute(
+                """INSERT INTO terminal_lease (task_id, conn_id, actor, lease_until) VALUES ($1, $2, $3, now() + $4::interval)
+                   ON CONFLICT (task_id) DO UPDATE SET conn_id = $2, actor = $3, lease_until = now() + $4::interval""",
+                task_id, conn_id, actor, LEASE_TTL,
+            )
+            if prev is not None and prev["live"] and prev["conn_id"] != conn_id:
+                await conn.execute("SELECT pg_notify('terminal_lease', $1)", f"{task_id}:{prev['conn_id']}")
+                return True, prev["actor"]
+            return True, None
+
+    async def renew_lease(self, task_id: str, conn_id: str) -> bool:
+        renewed = await self.pool.fetchval(
+            """UPDATE terminal_lease SET lease_until = now() + $3::interval
+               WHERE task_id = $1 AND conn_id = $2 RETURNING 1""",
+            task_id, conn_id, LEASE_TTL,
+        )
+        return renewed is not None
+
+    async def release_lease(self, task_id: str, conn_id: str) -> None:
+        await self.pool.execute("DELETE FROM terminal_lease WHERE task_id = $1 AND conn_id = $2", task_id, conn_id)
+
+    async def tenant_allows_control(self, tenant_id: str) -> bool:
+        return bool(await self.pool.fetchval("SELECT terminal_control FROM tenant WHERE id = $1", tenant_id))
+
+    async def audit(self, task_id: str, attempt_no: int, actor: str, mode: str, action: str, detail: dict | None = None) -> None:
+        await self.pool.execute(
+            """INSERT INTO terminal_audit (task_id, attempt_no, actor, mode, action, detail)
+               VALUES ($1, $2, $3, $4, $5, $6)""",
+            task_id, attempt_no, actor, mode, action, detail or {},
+        )

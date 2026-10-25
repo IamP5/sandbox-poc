@@ -1,40 +1,37 @@
-"""The provider seam: run one attempt of the runner image to completion and report what is observed.
+"""The provider seam: claim a sandbox for an attempt, start the runner in it, observe, delete.
 
-A backend knows nothing about tasks, retries, cancel policy or the database. Those live in
-`domain.decide` and the reconciler. Every method is idempotent on `AttemptRef.name`.
+A backend knows nothing about tasks, turns, retries or the database. Those live in `domain.decide`
+and the reconciler. Because the runner pulls its work, a backend only has to start one process with
+env and report what it sees; terminals are a separate capability (`aidlc.dispatch.attach`).
 """
 from __future__ import annotations
 
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
-
-from aidlc.contracts import RunnerInput
-from aidlc.dispatch.domain import AttemptRef, Observation
+from aidlc.dispatch.domain import AttemptRef, RunnerState, SandboxObservation
 
 
-class AttemptSpec(BaseModel):
-    """Everything a backend needs to launch one attempt. Built by the reconciler."""
+class BackendUnavailable(Exception):
+    """The provider did not answer. The tick stops: an empty answer is never read as 'everything is gone'."""
 
-    model_config = ConfigDict(frozen=True)
-    ref: AttemptRef
-    run_id: str
-    tenant: str
-    queue: str  # admission queue (k8s: Kueue LocalQueue name)
-    runner_input: RunnerInput
-    grant: str  # signed AttemptGrant, the only credential the sandbox receives
-    hard_deadline_s: int
+
+class PoolBusy(Exception):
+    """No warm sandbox and the pool is at its cap. The attempt stays queued."""
 
 
 class SandboxBackend(Protocol):
-    async def ensure(self, spec: AttemptSpec) -> None:
-        """Make the attempt exist (admission is the backend's). A second call never makes a second sandbox."""
+    async def observe_all(self) -> list[SandboxObservation]:
+        """Every sandbox carrying our labels, in one consistent read."""
 
-    async def terminate(self, ref: AttemptRef) -> None:
-        """Graceful stop. Returns before the sandbox is gone; that shows up as GONE or a terminal phase."""
+    async def ensure(self, ref: AttemptRef, pool: str, timeout_s: int) -> str:
+        """The oldest sandbox labelled `ref.name`, else a new one claimed from `pool`. Returns its id.
+        A lost response can leave a duplicate; the caller binds one id once and reaps the rest."""
 
-    async def delete(self, ref: AttemptRef) -> None:
-        """Forget the attempt and everything created for it. Called only after its outcome is recorded."""
+    async def start_runner(self, sandbox_id: str, env: dict[str, str]) -> None:
+        """Start `python -m aidlc.runner daemon` in the background with `env`. Safe to repeat: the runner's lock."""
 
-    async def observe_all(self) -> dict[str, Observation]:
-        """One consistent read of every attempt this backend holds, keyed by `AttemptRef.name`."""
+    async def runner_state(self, sandbox_id: str) -> RunnerState:
+        """Run `python -m aidlc.runner status` in the sandbox."""
+
+    async def delete(self, sandbox_id: str) -> None:
+        """Idempotent; an unknown id is success."""

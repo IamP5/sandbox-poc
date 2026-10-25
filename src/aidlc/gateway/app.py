@@ -19,7 +19,8 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from aidlc.grant import GrantError, verify
+from aidlc.contracts import AGENTS, WIRE_PATHS, AgentKind, Credential, GatewayHealth, Wire
+from aidlc.grant import AttemptGrant, GrantError, verify
 
 FORWARD_REQUEST_HEADERS = ("anthropic-version", "anthropic-beta", "content-type")
 FORWARD_RESPONSE_HEADERS = ("content-type", "request-id", "anthropic-ratelimit-requests-remaining", "retry-after")
@@ -116,14 +117,24 @@ def openai(api_key: str | None, upstream_url: str = "https://api.openai.com") ->
     return Provider(upstream_url, api_key, ("content-type", "openai-beta"), lambda key: {"authorization": f"Bearer {key}"})
 
 
+def route_allowed(grant: AttemptGrant, path: str) -> bool:
+    """A grant spends only through its own agent's wire API: a Codex grant cannot call /v1/messages."""
+    return path in WIRE_PATHS[AGENTS[grant.agent].wire]
+
+
 def create_app(
     verify_key_pem: bytes,
     api_key: str | None,
     upstream_url: str = "https://api.anthropic.com",
     transport: httpx.AsyncBaseTransport | None = None,
     openai_provider: Provider | None = None,
+    vendor_keys: dict[AgentKind, str] | None = None,
+    canned_counts_as_available: bool = False,
 ) -> FastAPI:
+    """`canned_counts_as_available`: a keyless test cluster reports its canned upstreams as available,
+    so the real agent CLIs can run end to end against canned answers."""
     providers = {"anthropic": anthropic(api_key, upstream_url), "openai": openai_provider or openai(None)}
+    vendor_keys = {k: v for k, v in (vendor_keys or {}).items() if v}
     upstreams = {
         name: httpx.AsyncClient(base_url=p.upstream_url, transport=transport, timeout=httpx.Timeout(600, connect=10))
         for name, p in providers.items() if p.api_key
@@ -139,7 +150,34 @@ def create_app(
 
     @app.get("/healthz")
     async def healthz() -> dict:
-        return {"ok": True, "claude": api_key is not None, "openai": providers["openai"].api_key is not None}
+        health = GatewayHealth(
+            ok=True,
+            upstreams={
+                Wire.ANTHROPIC_MESSAGES: api_key is not None or canned_counts_as_available,
+                Wire.OPENAI_RESPONSES: providers["openai"].api_key is not None or canned_counts_as_available,
+            },
+            vendor_keys={k: k in vendor_keys for k, p in AGENTS.items() if p.credential is Credential.VENDOR_KEY},
+        )
+        return health.model_dump(mode="json")
+
+    @app.get("/v1/vendor-credentials/{agent}")
+    async def vendor_credential(agent: str, request: Request) -> Response:
+        """The one path a vendor key leaves the gateway: to the runner of an opted-in attempt for that agent."""
+        grant = _grant(request)
+        if grant is None:
+            return _error(401, "authentication_error", "invalid or expired grant")
+        if grant.agent.value != agent or not grant.vendor_key or AGENTS[grant.agent].credential is not Credential.VENDOR_KEY:
+            return _error(403, "permission_error", "this grant may not fetch that vendor key")
+        if grant.agent not in vendor_keys:
+            return _error(404, "not_found_error", "no vendor key configured")
+        return JSONResponse({"api_key": vendor_keys[grant.agent]}, headers={"cache-control": "no-store"})
+
+    def _grant(request: Request) -> AttemptGrant | None:
+        token = _grant_token(request)
+        try:
+            return verify(token, verify_key_pem) if token else None
+        except (GrantError, ValueError):
+            return None
 
     @app.post("/v1/messages")
     async def messages(request: Request) -> Response:
@@ -154,13 +192,11 @@ def create_app(
         return await handle(request, "openai", "/v1/responses")
 
     async def handle(request: Request, provider: str, path: str) -> Response:
-        token = _grant_token(request)
-        try:
-            if token is None:
-                raise GrantError("missing grant")
-            verify(token, verify_key_pem)
-        except (GrantError, ValueError):
+        grant = _grant(request)
+        if grant is None:
             return _error(401, "authentication_error", "invalid or expired grant")
+        if not route_allowed(grant, path):
+            return _error(403, "permission_error", f"agent {grant.agent.value} may not call {path}")
         body = await request.body()
         if provider not in upstreams:
             return _canned(path, body)
@@ -207,6 +243,8 @@ def app_from_env() -> FastAPI:
         api_key=os.environ.get("ANTHROPIC_API_KEY") or None,
         upstream_url=os.environ.get("UPSTREAM_URL", "https://api.anthropic.com"),
         openai_provider=openai(os.environ.get("OPENAI_API_KEY") or None, os.environ.get("OPENAI_UPSTREAM_URL", "https://api.openai.com")),
+        vendor_keys={AgentKind.KIRO: os.environ.get("KIRO_API_KEY", "")},
+        canned_counts_as_available=os.environ.get("GATEWAY_CANNED_AVAILABLE") == "true",
     )
 
 

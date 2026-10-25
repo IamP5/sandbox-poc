@@ -1,21 +1,25 @@
+"""The control plane end to end on a real Postgres: API, ingest, reconciler and publisher, with an
+in-memory OpenSandbox and a fake runner that speaks the runner protocol over ingest and makes real
+git patches. Proves the session loop (turns, follow-ups, close, retry, cancel, quota, duplicates)
+before any cluster is involved.
+"""
 from __future__ import annotations
 
-import asyncio
 import os
 import subprocess
-from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import ExitCode, OutcomeDigest, RunnerInput, RunnerReport
+from aidlc.contracts import AgentKind, Checkpoint, ExitCode, FinalReport, GatewayHealth, OutcomeDigest, TurnReport
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
-from aidlc.dispatch.backend import AttemptSpec
-from aidlc.dispatch.domain import AttemptRef, Observation, SandboxPhase
+from aidlc.dispatch.backend import PoolBusy
+from aidlc.dispatch.domain import AttemptRef, RunnerState, SandboxObservation, SandboxPhase
 from aidlc.dispatch.publisher import Publisher
-from aidlc.dispatch.reconciler import Reconciler
+from aidlc.dispatch.reconciler import Reconciler, RunnerEnv
 from aidlc.dispatch.store import ApiStore, ReconcilerStore
 from aidlc.grant import new_keypair, verify
 
@@ -30,36 +34,114 @@ def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
 
 
-class FakeBackend:
+class FakeOpenSandbox:
+    """Sandboxes keyed by server-generated id, labelled with the attempt name, like OpenSandbox."""
+
     def __init__(self) -> None:
-        self.jobs: dict[str, Observation] = {}
-        self.terminating: set[str] = set()
-        self.specs: dict[str, AttemptSpec] = {}
-        self.creates: Counter[str] = Counter()
+        self.sandboxes: dict[str, SandboxObservation] = {}
+        self.envs: dict[str, dict[str, str]] = {}  # sandbox_id -> runner env (a started runner)
+        self.exit_codes: dict[str, int] = {}
+        self.lose_next_create_response = False
+        self.pool_capacity: int | None = None
+        self.n = 0
 
-    async def ensure(self, spec: AttemptSpec) -> None:
-        name = spec.ref.name
-        self.specs.setdefault(name, spec)
-        if name not in self.jobs:
-            self.creates[name] += 1
-            self.jobs[name] = Observation(ref_name=name, phase=SandboxPhase.PENDING_ADMISSION)
+    async def observe_all(self) -> list[SandboxObservation]:
+        return list(self.sandboxes.values())
 
-    async def terminate(self, ref: AttemptRef) -> None:
-        if ref.name in self.jobs:
-            self.terminating.add(ref.name)
+    async def ensure(self, ref: AttemptRef, pool: str, timeout_s: int) -> str:
+        mine = sorted((o for o in self.sandboxes.values() if o.ref == ref), key=lambda o: o.created_at)
+        if mine:
+            return mine[0].sandbox_id
+        if self.pool_capacity is not None and len(self.sandboxes) >= self.pool_capacity:
+            raise PoolBusy(pool)
+        self.n += 1
+        sid = f"sb-{self.n}"
+        self.sandboxes[sid] = SandboxObservation(sandbox_id=sid, ref=ref, phase=SandboxPhase.RUNNING,
+                                                 created_at=datetime.now(UTC))
+        if self.lose_next_create_response:
+            self.lose_next_create_response = False
+            raise ConnectionError("response lost after the sandbox was created")
+        return sid
 
-    async def delete(self, ref: AttemptRef) -> None:
-        self.jobs.pop(ref.name, None)
+    async def start_runner(self, sandbox_id: str, env: dict[str, str]) -> None:
+        self.envs.setdefault(sandbox_id, env)
 
-    async def observe_all(self) -> dict[str, Observation]:
-        return dict(self.jobs)
+    async def runner_state(self, sandbox_id: str) -> RunnerState:
+        code = self.exit_codes.get(sandbox_id)
+        return RunnerState(running=code is None, exit_code=code)
 
-    def set(self, name: str, phase: SandboxPhase, digest: OutcomeDigest | None = None) -> None:
-        self.jobs[name] = Observation(ref_name=name, phase=phase, digest=digest)
+    async def delete(self, sandbox_id: str) -> None:
+        self.sandboxes.pop(sandbox_id, None)
+        self.envs.pop(sandbox_id, None)
+
+    def vanish(self, sandbox_id: str) -> None:
+        self.sandboxes.pop(sandbox_id)
+        self.envs.pop(sandbox_id, None)
+
+
+class FakeRunner:
+    """One runner daemon per started sandbox, stepped by the test. Makes real cumulative git patches."""
+
+    def __init__(self, ingest: httpx.AsyncClient, env: dict[str, str], git_url: str, workdir: Path) -> None:
+        self.ingest = ingest
+        self.grant_token = env["AIDLC_GRANT"]
+        self.grant = verify(self.grant_token, PUBLIC)
+        self.base = f"/internal/v1/attempts/{self.grant.task_id}/{self.grant.attempt_no}"
+        self.h = {"Authorization": f"Bearer {self.grant_token}"}
+        self.git_url = git_url
+        self.workdir = workdir
+        self.current: int | None = None
+        self.base_sha: str | None = None
+        self.seq = 0
+        self.done = False
+        self.histories: list[int] = []
+
+    async def start(self) -> None:
+        inp = (await self.ingest.get(f"{self.base}/input", headers=self.h)).json()
+        git(self.workdir.parent, "clone", "-q", f"{self.git_url}/{inp['repo']['name']}.git", str(self.workdir))
+        if inp["start_sha"]:
+            git(self.workdir, "checkout", "-q", inp["start_sha"])
+        self.base_sha = git(self.workdir, "rev-parse", "HEAD")
+
+    async def poll(self) -> dict:
+        resp = await self.ingest.get(f"{self.base}/inbox", params={"current": self.current or 0, "ready": 1}, headers=self.h)
+        if resp.status_code == 410:
+            self.done = True
+            return {"kind": "gone"}
+        assert resp.status_code == 200, resp.text
+        d = resp.json()
+        if d["kind"] == "run":
+            self.current = d["turn_no"]
+            self.histories.append(len(d["history"]))
+        return d
+
+    def checkpoint(self) -> Checkpoint:
+        git(self.workdir, "add", "-A")
+        patch = git(self.workdir, "diff", "--binary", "--cached", self.base_sha)
+        return Checkpoint(base_sha=self.base_sha, patch=(patch + "\n") if patch else None)
+
+    async def finish_turn(self, status: str = "succeeded", write: str | None = None) -> None:
+        turn = self.current
+        assert turn is not None
+        (self.workdir / (write or f"turn{turn}.txt")).write_text(f"work of turn {turn}\n")
+        events = {"events": [{"seq": self.seq, "ts": "2026-10-25T12:00:00Z", "type": "turn.finished", "turn_no": turn}]}
+        self.seq += 1
+        assert (await self.ingest.post(f"{self.base}/events", json=events, headers=self.h)).status_code == 204
+        report = TurnReport(turn_no=turn, status=status, summary=f"did turn {turn}", **self.checkpoint().model_dump())
+        resp = await self.ingest.put(f"{self.base}/turns/{turn}/report", json=report.model_dump(mode="json"), headers=self.h)
+        assert resp.status_code == 204, resp.text
+        self.current = None
+
+    async def close(self, human_edit: str | None = None) -> None:
+        if human_edit:
+            (self.workdir / human_edit).write_text("typed by a person in the terminal\n")
+        final = FinalReport(digest=OutcomeDigest(exit_code=ExitCode.OK, status="closed"), **self.checkpoint().model_dump())
+        assert (await self.ingest.put(f"{self.base}/report", json=final.model_dump(mode="json"), headers=self.h)).status_code == 204
+        self.done = True
 
 
 @pytest.fixture
-def repo(tmp_path) -> tuple[str, Path, Path]:
+def repo(tmp_path) -> tuple[str, Path]:
     seed = tmp_path / "seed"
     seed.mkdir()
     git(seed, "init", "-q", "-b", "main")
@@ -69,186 +151,206 @@ def repo(tmp_path) -> tuple[str, Path, Path]:
     root = tmp_path / "repos"
     root.mkdir()
     git(tmp_path, "clone", "-q", "--bare", str(seed), str(root / "demo.git"))
-    return f"file://{root}", root / "demo.git", seed
+    return f"file://{root}", root / "demo.git"
+
+
+class World:
+    def __init__(self, api, ingest, backend, reconciler, git_url, bare, tmp_path) -> None:
+        self.api, self.ingest, self.backend, self.reconciler = api, ingest, backend, reconciler
+        self.git_url, self.bare, self.tmp = git_url, bare, tmp_path
+        self.runners: dict[str, FakeRunner] = {}
+
+    async def settle(self) -> None:
+        """Tick until two ticks in a row make no progress (a Terminate needs a second look)."""
+        quiet = 0
+        for _ in range(30):
+            quiet = 0 if await self.reconciler.tick() else quiet + 1
+            if quiet == 2:
+                return
+        raise AssertionError("reconciler kept making progress")
+
+    async def runner(self, sandbox_id: str | None = None) -> FakeRunner:
+        """The runner in the given (or the only) started sandbox, starting it on first use."""
+        await self.settle()
+        if sandbox_id is None:
+            live = [s for s in self.backend.envs if s not in self.runners or not self.runners[s].done]
+            assert len(live) == 1, f"expected one started runner, got {live}"
+            sandbox_id = live[0]
+        if sandbox_id not in self.runners:
+            r = FakeRunner(self.ingest, self.backend.envs[sandbox_id], self.git_url, self.tmp / f"work-{sandbox_id}")
+            await r.start()
+            self.runners[sandbox_id] = r
+        return self.runners[sandbox_id]
+
+    async def task(self, task_id: str) -> dict:
+        return (await self.api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()
+
+    async def post(self, *keys: str, interactive: bool = False, agent: str = "stub", idem: str | None = None) -> list[str]:
+        payload = {"tasks": [{"key": k, "repo": {"name": "demo"}, "instruction": f"build {k}", "interactive": interactive,
+                              "agent": {"kind": agent}, "limits": {"idle_timeout_s": 30}} for k in keys]}
+        resp = await self.api.post("/v1/runs", json=payload, headers={**ACME, "Idempotency-Key": idem or "-".join(keys)})
+        assert resp.status_code in (200, 201), resp.text
+        return [t["id"] for t in resp.json()["tasks"]]
+
+    def branch(self, task_id: str) -> list[str]:
+        return git(self.bare, "log", "--format=%s", f"aidlc/{task_id}").splitlines()
 
 
 @pytest.fixture
-async def world(api_pool, reconciler_pool, repo):
-    git_url, bare, seed = repo
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, lambda: asyncio.sleep(0, False))
-    backend = FakeBackend()
-    reconciler = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(git_url, "unused-for-file-urls"), PRIVATE)
+async def world(api_pool, reconciler_pool, repo, tmp_path):
+    git_url, bare = repo
+
+    async def health() -> GatewayHealth:
+        return GatewayHealth(ok=True, upstreams={"anthropic_messages": True}, vendor_keys={})
+
+    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, health, poll_wait_s=0.05)
+    backend = FakeOpenSandbox()
+    reconciler = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(git_url, "unused"), PRIVATE,
+                            RunnerEnv("http://ingest", "http://gw", git_url, "http://proxy:3128"))
     api = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_public_app(deps)), base_url="http://api")
     ingest = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest")
     async with api, ingest:
-        yield api, ingest, backend, reconciler, bare, seed
+        yield World(api, ingest, backend, reconciler, git_url, bare, tmp_path)
 
 
-async def settle(reconciler: Reconciler) -> None:
-    for _ in range(10):
-        if not await reconciler.tick():
-            return
-    raise AssertionError("reconciler kept making progress")
+async def test_batch_tasks_publish_one_commit_each_and_succeed(world) -> None:
+    a, b = await world.post("orders", "payments")
+    await world.settle()
+    assert len(world.backend.envs) == 2
+    for sid in list(world.backend.envs):
+        r = await world.runner(sid)
+        assert (await r.poll())["kind"] == "run"
+        await r.finish_turn()
+    await world.settle()
+    for sid, r in world.runners.items():
+        assert (await r.poll())["kind"] == "close"
+        await r.close()
+    await world.settle()
+    for tid in (a, b):
+        view = await world.task(tid)
+        assert view["state"] == "succeeded", view
+        assert view["result"]["head_sha"] == view["branch"]["head_sha"]
+        assert world.branch(tid)[0].endswith("(turn 1)")
+    assert world.backend.sandboxes == {}
 
 
-async def states(api, run_id: str) -> dict[str, str]:
-    run = (await api.get(f"/v1/runs/{run_id}", headers=ACME)).json()
-    return {t["key"]: t["state"] for t in run["tasks"]}
+async def test_interactive_session_follow_up_then_close_publishes_a_chain(world) -> None:
+    [tid] = await world.post("orders", interactive=True)
+    r = await world.runner()
+    await r.poll()
+    await r.finish_turn()
+    await world.settle()
+    assert (await world.task(tid))["state"] == "idle"
+    assert (await r.poll())["kind"] == "wait"
+
+    resp = await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "also refunds", "actor": "alice"},
+                                headers={**ACME, "Idempotency-Key": "m1"})
+    assert resp.status_code == 202 and resp.json()["turn_no"] == 2
+    d = await r.poll()
+    assert d["kind"] == "run" and d["turn_no"] == 2 and d["instruction"] == "also refunds"
+    await r.finish_turn()
+    await world.settle()
+    view = await world.task(tid)
+    assert [t["state"] for t in view["turns"]] == ["succeeded", "succeeded"]
+    assert world.branch(tid) == ["aidlc: orders (turn 2)", "aidlc: orders (turn 1)", "seed"]
+
+    assert (await world.api.post(f"/v1/tasks/{tid}/close", headers=ACME)).status_code == 202
+    await world.settle()
+    assert (await r.poll())["kind"] == "close"
+    await r.close(human_edit="HUMAN.md")
+    await world.settle()
+    view = await world.task(tid)
+    assert view["state"] == "succeeded" and view["reason"] == "closed: user"
+    assert world.branch(tid)[0] == "aidlc: orders (final)"
+    assert "HUMAN.md" in git(world.bare, "show", "--name-only", "--format=", f"aidlc/{tid}")
+    refused = await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "late", "actor": "alice"},
+                                   headers={**ACME, "Idempotency-Key": "m2"})
+    assert refused.status_code == 409
 
 
-def runner_report(seed: Path, filename: str) -> RunnerReport:
-    base = git(seed, "rev-parse", "HEAD")
-    (seed / filename).write_text(f"# {filename}\n")
-    git(seed, "add", "-A")
-    patch = git(seed, "diff", "--binary", "--cached", base) + "\n"
-    git(seed, "reset", "-q", "--hard", base)
-    return RunnerReport(
-        digest=OutcomeDigest(exit_code=ExitCode.OK, status="succeeded"), base_sha=base, patch=patch, summary=f"added {filename}"
-    )
+async def test_lost_sandbox_mid_turn_retries_from_the_published_head(world) -> None:
+    [tid] = await world.post("orders", interactive=True)
+    r1 = await world.runner()
+    await r1.poll()
+    await r1.finish_turn()
+    await world.settle()
+    await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "turn two", "actor": "a"}, headers={**ACME, "Idempotency-Key": "x"})
+    assert (await r1.poll())["turn_no"] == 2
+    first_sid = next(iter(world.backend.envs))
+    world.backend.vanish(first_sid)
+    await world.settle()
+    view = await world.task(tid)
+    assert view["attempt"] == 2 and view["branch"] is not None
+    head = view["branch"]["head_sha"]
+
+    r2 = await world.runner()
+    assert r2.base_sha == head, "attempt 2 must clone the published head"
+    d = await r2.poll()
+    assert d["kind"] == "run" and d["turn_no"] == 2 and len(d["history"]) == 1
+    await r2.finish_turn()
+    await world.settle()
+    assert (await r1.poll())["kind"] == "gone", "the old attempt's runner is refused with 410"
+    assert world.branch(tid)[:2] == ["aidlc: orders (turn 2)", "aidlc: orders (turn 1)"]
 
 
-async def runner_finishes(ingest, backend: FakeBackend, name: str, report: RunnerReport) -> None:
-    spec = backend.specs[name]
-    headers = {"Authorization": f"Bearer {spec.grant}"}
-    ref = spec.ref
-    events = {"events": [{"seq": 0, "ts": "2026-10-25T12:00:00Z", "type": "runner.finished"}]}
-    assert (await ingest.post(f"/internal/v1/attempts/{ref.task_id}/{ref.attempt_no}/events", json=events, headers=headers)).status_code == 204
-    response = await ingest.put(
-        f"/internal/v1/attempts/{ref.task_id}/{ref.attempt_no}/report", json=report.model_dump(mode="json"), headers=headers
-    )
-    assert response.status_code == 204
-    backend.set(name, SandboxPhase.EXITED_OK, report.digest)
+async def test_cancel_mid_turn_ends_cancelled_and_publishes_nothing_new(world) -> None:
+    [tid] = await world.post("orders", interactive=True)
+    r = await world.runner()
+    await r.poll()
+    assert (await world.api.post(f"/v1/tasks/{tid}/cancel", headers=ACME)).status_code == 202
+    await world.settle()
+    view = await world.task(tid)
+    assert view["state"] == "cancelled" and view["branch"] is None
+    assert world.backend.sandboxes == {}
+    assert (await r.poll())["kind"] == "gone"
 
 
-async def post_run(api, *keys: str, max_attempts: int = 2) -> dict:
-    payload = {"tasks": [{"key": k, "repo": {"name": "demo"}, "instruction": f"build {k}", "max_attempts": max_attempts} for k in keys]}
-    response = await api.post("/v1/runs", json=payload, headers={**ACME, "Idempotency-Key": "-".join(keys)})
-    assert response.status_code == 201
-    return response.json()
+async def test_lost_create_response_makes_a_duplicate_that_never_gets_a_grant(world) -> None:
+    world.backend.lose_next_create_response = True
+    [tid] = await world.post("orders")
+    await world.settle()
+    assert len(world.backend.sandboxes) == 1, "list-first adopts the sandbox whose create response was lost"
+    r = await world.runner()
+    sid = next(iter(world.backend.envs))
+    assert r.grant.sandbox_id == sid
+    stray = SandboxObservation(sandbox_id="sb-stray", ref=AttemptRef(tid, 1), phase=SandboxPhase.RUNNING,
+                               created_at=datetime.now(UTC))
+    world.backend.sandboxes["sb-stray"] = stray
+    await world.settle()
+    assert "sb-stray" not in world.backend.sandboxes and "sb-stray" not in world.backend.envs
 
 
-async def test_two_tasks_run_to_published_branches(world) -> None:
-    api, ingest, backend, reconciler, bare, seed = world
-    run = await post_run(api, "orders", "payments")
-    ids = {t["key"]: t["id"] for t in run["tasks"]}
-    names = {k: AttemptRef(i, 1).name for k, i in ids.items()}
-
-    await settle(reconciler)
-    assert set(backend.jobs) == set(names.values())
-    assert await states(api, run["id"]) == {"orders": "queued", "payments": "queued"}
-
-    spec = backend.specs[names["orders"]]
-    grant = verify(spec.grant, PUBLIC)
-    assert (grant.task_id, grant.attempt_no, grant.tenant) == (ids["orders"], 1, "acme")
-    assert spec.queue == "tenant-acme"
-    assert spec.runner_input == RunnerInput(
-        task_id=ids["orders"], attempt_no=1, repo=spec.runner_input.repo, instruction="build orders",
-        agent=spec.runner_input.agent, soft_deadline_s=1770,
-    )
-    assert spec.hard_deadline_s == 1800
-
-    for name in names.values():
-        backend.set(name, SandboxPhase.ADMITTED)
-    await settle(reconciler)
-    assert await states(api, run["id"]) == {"orders": "scheduled", "payments": "scheduled"}
-    for name in names.values():
-        backend.set(name, SandboxPhase.RUNNING)
-    await settle(reconciler)
-    assert await states(api, run["id"]) == {"orders": "running", "payments": "running"}
-
-    for key, name in names.items():
-        await runner_finishes(ingest, backend, name, runner_report(seed, f"{key}.py"))
-    await settle(reconciler)
-
-    run_view = (await api.get(f"/v1/runs/{run['id']}", headers=ACME)).json()
-    assert run_view["state"] == "succeeded"
-    for task in run_view["tasks"]:
-        result = task["result"]
-        assert result["branch"] == f"aidlc/{task['id']}"
-        assert git(bare, "rev-parse", f"refs/heads/aidlc/{task['id']}") == result["head_sha"]
-        assert git(bare, "show", f"{result['head_sha']}:{task['key']}.py") == f"# {task['key']}.py"
-    assert backend.jobs == {}
-    assert set(backend.creates.values()) == {1}
+async def test_tenant_quota_queues_the_third_task_until_a_slot_frees(world) -> None:
+    ids = await world.post("a", "b", "c")
+    await world.settle()
+    assert len(world.backend.envs) == 2  # acme max_concurrent = 2
+    states = sorted([(await world.task(t))["state"] for t in ids])
+    assert states.count("queued") == 1
+    first = next(iter(world.backend.envs))
+    r = await world.runner(first)
+    await r.poll()
+    await r.finish_turn()
+    await world.settle()
+    await r.poll()
+    await r.close()
+    await world.settle()
+    assert len(world.backend.envs) == 2 and first not in world.backend.envs
 
 
-async def test_cancel_while_running(world) -> None:
-    api, _, backend, reconciler, bare, _ = world
-    run = await post_run(api, "orders")
-    task_id = run["tasks"][0]["id"]
-    name = AttemptRef(task_id, 1).name
-    await settle(reconciler)
-    backend.set(name, SandboxPhase.RUNNING)
-    await settle(reconciler)
-
-    assert (await api.post(f"/v1/tasks/{task_id}/cancel", headers=ACME)).status_code == 202
-    await settle(reconciler)
-    assert name in backend.terminating
-    assert (await api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()["state"] == "running"
-
-    del backend.jobs[name]
-    await settle(reconciler)
-    view = (await api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()
-    assert (view["state"], view["cancelling"], view["result"]) == ("cancelled", False, None)
-    assert git(bare, "branch", "--list", "aidlc/*") == ""
+async def test_pool_busy_keeps_the_task_queued(world) -> None:
+    world.backend.pool_capacity = 0
+    [tid] = await world.post("orders")
+    await world.settle()
+    assert (await world.task(tid))["state"] == "queued"
+    world.backend.pool_capacity = None
+    await world.settle()
+    assert (await world.task(tid))["state"] == "working" and len(world.backend.envs) == 1
 
 
-async def test_infra_failure_retries_and_second_attempt_publishes(world) -> None:
-    api, ingest, backend, reconciler, bare, seed = world
-    run = await post_run(api, "orders")
-    task_id = run["tasks"][0]["id"]
-    first, second = AttemptRef(task_id, 1).name, AttemptRef(task_id, 2).name
-    await settle(reconciler)
-    backend.set(first, SandboxPhase.EXITED_ERROR, OutcomeDigest(exit_code=ExitCode.INFRA, status="infra", reason="clone failed"))
-    await settle(reconciler)
-
-    view = (await api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()
-    assert (view["state"], view["attempt"]) == ("queued", 2)
-    assert view["reason"] == "retrying after infra_failed: clone failed"
-    assert set(backend.jobs) == {second}
-
-    backend.set(second, SandboxPhase.RUNNING)
-    await runner_finishes(ingest, backend, second, runner_report(seed, "orders.py"))
-    await settle(reconciler)
-    view = (await api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()
-    assert (view["state"], view["attempt"]) == ("succeeded", 2)
-    assert "Aidlc-Attempt: 2" in git(bare, "log", "-1", "--format=%B", view["result"]["head_sha"])
-
-
-async def test_agent_failure_is_terminal_and_unpublished(world) -> None:
-    api, _, backend, reconciler, bare, _ = world
-    run = await post_run(api, "orders")
-    task_id = run["tasks"][0]["id"]
-    name = AttemptRef(task_id, 1).name
-    await settle(reconciler)
-    failed = OutcomeDigest(exit_code=ExitCode.AGENT_FAILED, status="agent_failed", reason="tests failed")
-    backend.set(name, SandboxPhase.EXITED_ERROR, failed)
-    await settle(reconciler)
-    view = (await api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()
-    assert (view["state"], view["reason"]) == ("failed", "agent_failed: tests failed")
-    assert backend.jobs == {}
-    assert git(bare, "branch", "--list", "aidlc/*") == ""
-
-
-async def test_concurrent_reconcilers_create_one_sandbox_per_attempt(world, reconciler_pool, repo) -> None:
-    api, _, backend, reconciler, _, _ = world
-    twin = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(repo[0], "x"), PRIVATE)
-    run = await post_run(api, "a", "b", "c")
-    await asyncio.gather(reconciler.tick(), twin.tick(), reconciler.tick())
-    await asyncio.gather(settle(reconciler), settle(twin))
-    assert sorted(backend.creates.values()) == [1, 1, 1]
-    assert {AttemptRef.parse(n).attempt_no for n in backend.jobs} == {1}
-    assert await states(api, run["id"]) == {"a": "queued", "b": "queued", "c": "queued"}
-
-
-async def test_publish_failure_fails_the_task(world) -> None:
-    api, ingest, backend, reconciler, _, seed = world
-    run = await post_run(api, "orders")
-    task_id = run["tasks"][0]["id"]
-    name = AttemptRef(task_id, 1).name
-    await settle(reconciler)
-    broken = runner_report(seed, "orders.py").model_copy(update={"base_sha": "1" * 40})
-    await runner_finishes(ingest, backend, name, broken)
-    await settle(reconciler)
-    view = (await api.get(f"/v1/tasks/{task_id}", headers=ACME)).json()
-    assert view["state"] == "failed"
-    assert view["reason"].startswith("publish_failed: base commit")
+async def test_runner_env_holds_only_the_grant_and_service_urls(world) -> None:
+    await world.post("orders")
+    await world.settle()
+    [env] = world.backend.envs.values()
+    assert set(env) == {"AIDLC_GRANT", "INGEST_URL", "GATEWAY_URL", "GIT_URL", "HOME", "WORKSPACE"}
+    grant = verify(env["AIDLC_GRANT"], PUBLIC)
+    assert grant.agent is AgentKind.STUB and not grant.vendor_key

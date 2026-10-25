@@ -1,0 +1,392 @@
+"""The per-attempt session daemon. See docs/design/RUNNER-PROTOCOL.md for the transport it speaks."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import signal
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from aidlc.contracts import (
+    GRANT_ENV,
+    Close,
+    DigestStatus,
+    Directive,
+    ExitCode,
+    FinalReport,
+    Interrupt,
+    OutcomeDigest,
+    RunnerInput,
+    RunTurn,
+    TurnReport,
+    TurnStatus,
+)
+from aidlc.grant import AttemptGrant
+
+from .adapters import TurnContext, adapter_class
+from .driver import drive, killpg
+from .events import EventSink, Gone, Ingest, IngestFailed
+from .state import DEFAULT_DIR, runner_state, take_lock, write_state
+
+log = logging.getLogger("aidlc.runner")
+
+VERIFY_TIMEOUT_S = 600
+CLONE_RETRY_DELAYS_S: tuple[float, ...] = (1, 2)
+MAX_PATCH_CHARS = 2_000_000
+MAX_SUMMARY = 20_000
+# Never part of a work product, and verification or the agent's own test runs create them.
+GIT_EXCLUDES = [".aidlc/", "__pycache__/", "*.pyc", ".pytest_cache/"]
+PATCH_PATHSPEC = [".", ":(exclude).aidlc"]
+
+
+@dataclass(frozen=True)
+class Config:
+    grant: str
+    ingest_url: str
+    gateway_url: str
+    git_url: str
+    egress_proxy_url: str | None
+    home: Path
+    workspace: Path
+    runner_dir: Path
+    path: str
+    lang: str
+    gateway_wait_s: float = 120
+    ingest_retry_s: float = 300
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> Config:
+        env = dict(os.environ if env is None else env)
+        return cls(
+            grant=env.get(GRANT_ENV, ""),
+            ingest_url=env["INGEST_URL"],
+            gateway_url=env["GATEWAY_URL"],
+            git_url=env["GIT_URL"],
+            egress_proxy_url=env.get("EGRESS_PROXY_URL") or None,
+            home=Path(env.get("HOME", "/workspace/home")),
+            workspace=Path(env.get("WORKSPACE", "/workspace/repo")),
+            runner_dir=Path(env.get("AIDLC_RUNNER_DIR", str(DEFAULT_DIR))),
+            path=env.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            lang=env.get("LANG", "C.UTF-8"),
+            gateway_wait_s=float(env.get("AIDLC_GATEWAY_WAIT_S", "120")),
+            ingest_retry_s=float(env.get("AIDLC_INGEST_RETRY_S", "300")),
+        )
+
+    def base_env(self) -> dict[str, str]:
+        """What git and the verify commands see. Never the runner's own env, which holds the grant."""
+        return {"PATH": self.path, "HOME": str(self.home), "LANG": self.lang, "GIT_TERMINAL_PROMPT": "0"}
+
+
+def grant_attempt(token: str) -> AttemptGrant:
+    """The grant body, unverified: the runner holds no key, and ingest checks the signature on every call."""
+    body = token.split(".", 1)[0]
+    return AttemptGrant.model_validate_json(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+
+
+class InfraError(Exception):
+    pass
+
+
+async def run_cmd(args: list[str], cwd: Path | None, env: dict[str, str], timeout: float | None = None) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *args, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except BaseException:
+        killpg(proc.pid, signal.SIGKILL)  # also on cancel: the whole group, not just the shell
+        await proc.wait()
+        raise
+    return proc.returncode or 0, out.decode(errors="replace")
+
+
+@dataclass
+class Patch:
+    text: str
+    files_changed: int
+
+
+@dataclass
+class Running:
+    turn: RunTurn
+    stop: asyncio.Event
+    task: asyncio.Task[TurnReport]
+
+
+class Session:
+    """One attempt: the clone, the inbox loop, at most one running turn, and the final report."""
+
+    def __init__(self, cfg: Config, ingest: Ingest, sink: EventSink) -> None:
+        self.cfg = cfg
+        self.ingest = ingest
+        self.sink = sink
+        self.inp: RunnerInput | None = None
+        self.base_sha: str | None = None
+        self.running: Running | None = None
+        self.reported: set[int] = set()
+        self.session_ref: str | None = None
+
+    # ------------------------------------------------------------------ workspace
+
+    async def git(self, *args: str) -> str:
+        code, out = await run_cmd(["git", *args], self.cfg.workspace, self.cfg.base_env())
+        if code != 0:
+            raise InfraError(f"git {args[0]} failed: {out.strip()[-500:]}")
+        return out
+
+    async def clone(self, inp: RunnerInput) -> None:
+        url = f"{self.cfg.git_url.rstrip('/')}/{inp.repo.name}.git"
+        ws = self.cfg.workspace
+        last = ""
+        for delay in (*CLONE_RETRY_DELAYS_S, None):
+            code, out = await run_cmd(["git", "clone", "--quiet", "--branch", inp.repo.base_ref, url, str(ws)],
+                                      None, self.cfg.base_env())
+            if code == 0:
+                break
+            last = out.strip()[-500:]
+            await run_cmd(["rm", "-rf", str(ws)], None, self.cfg.base_env())
+            if delay is None:
+                raise InfraError(f"clone failed: {last}")
+            await asyncio.sleep(delay)
+        if inp.start_sha:
+            await self.git("checkout", "--quiet", "--detach", inp.start_sha)
+        exclude = ws / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a") as fh:
+            fh.write("\n" + "\n".join(GIT_EXCLUDES) + "\n")
+        self.base_sha = (await self.git("rev-parse", "HEAD")).strip()
+        write_task_files(ws, inp)
+
+    async def snapshot(self) -> Patch | None:
+        if self.base_sha is None:
+            return None
+        await self.git("add", "-A")
+        text = await self.git("diff", "--binary", "--cached", self.base_sha, "--", *PATCH_PATHSPEC)
+        names = await self.git("diff", "--cached", "--name-only", self.base_sha, "--", *PATCH_PATHSPEC)
+        return Patch(text=text, files_changed=len(names.split()))
+
+    async def verify(self, turn_no: int) -> bool:
+        assert self.inp
+        for cmd in self.inp.verify_commands:
+            try:
+                code, out = await run_cmd(["sh", "-c", cmd], self.cfg.workspace, self.cfg.base_env(), VERIFY_TIMEOUT_S)
+            except TimeoutError:
+                code, out = -1, f"timed out after {VERIFY_TIMEOUT_S}s"
+            self.sink.emit("verify.finished", {"command": cmd, "exit_code": code, "output_tail": out[-2000:]}, turn_no)
+            if code != 0:
+                return False
+        return True
+
+    # ------------------------------------------------------------------ turns
+
+    async def run_turn(self, turn: RunTurn, stop: asyncio.Event) -> TurnReport:
+        assert self.inp
+        n = turn.turn_no
+        self.sink.emit("turn.started", {"instruction": turn.instruction, "resume": self.session_ref is not None}, n)
+        ctx = TurnContext(
+            inp=self.inp, turn=turn, workspace=self.cfg.workspace, home=self.cfg.home, grant=self.cfg.grant,
+            gateway_url=self.cfg.gateway_url, resume_ref=self.session_ref, egress_proxy_url=self.cfg.egress_proxy_url,
+            path=self.cfg.path, lang=self.cfg.lang, gateway_wait_s=self.cfg.gateway_wait_s,
+        )
+        adapter = adapter_class(self.inp.agent.kind)(ctx)
+        outcome = await drive(adapter, lambda type_, data: self.sink.emit(type_, data, n), turn.timeout_s, stop)
+        status, reason = outcome.status, outcome.reason
+        verified: bool | None = None
+        try:
+            patch = await self.snapshot()
+            if status == "succeeded" and self.inp.verify_commands:
+                verified = await self.verify(n)
+                if not verified:
+                    status, reason = "agent_failed", "verification failed"
+        except InfraError as exc:
+            patch, status, reason = None, "infra", str(exc)
+        patch, reason, status = clip_patch(patch, reason, status)
+        report = TurnReport(
+            base_sha=self.base_sha, patch=(patch.text or None) if patch else None,
+            files_changed=patch.files_changed if patch else 0, turn_no=n, status=status, reason=reason,
+            summary=outcome.summary[:MAX_SUMMARY], verification_passed=verified,
+            agent_session_ref=outcome.session_ref, num_turns=outcome.num_turns, cost_usd=outcome.cost_usd,
+        )
+        self.sink.emit("turn.finished", {"status": status, "reason": reason, "files_changed": report.files_changed,
+                                         "verification_passed": verified}, n)
+        await self.sink.flush(5)
+        await self.ingest.put_turn_report(report)
+        self.reported.add(n)
+        self.session_ref = outcome.session_ref
+        return report
+
+    def start(self, turn: RunTurn) -> None:
+        stop = asyncio.Event()
+        self.running = Running(turn, stop, asyncio.create_task(self.run_turn(turn, stop)))
+
+    async def apply(self, directive: Directive) -> int | None:
+        """Act on one directive. Returns the exit code when the session is over."""
+        running = self.running
+        if isinstance(directive, RunTurn):
+            if running is None and directive.turn_no not in self.reported:
+                self.start(directive)
+            elif running and running.turn.turn_no != directive.turn_no:
+                log.warning("ignoring run for turn %s while turn %s runs", directive.turn_no, running.turn.turn_no)
+        elif isinstance(directive, Interrupt):
+            if running and running.turn.turn_no == directive.turn_no:
+                running.stop.set()
+        elif isinstance(directive, Close):
+            if running:  # ingest sends close only between turns; stop a straggler rather than lose its report
+                running.stop.set()
+                await running.task
+                self.running = None
+            return await self.final(ExitCode.OK, "closed", directive.reason)
+        return None
+
+    async def serve(self) -> int:
+        try:
+            while True:
+                if self.running and self.running.task.done():
+                    report = self.running.task.result()
+                    self.running = None
+                    if report.status == "infra":
+                        return await self.final(ExitCode.INFRA, "infra", f"turn {report.turn_no}: {report.reason}")
+                current = self.running.turn.turn_no if self.running else 0
+                poll = asyncio.ensure_future(self.ingest.poll(current, ready=True))
+                waits: set[asyncio.Future] = {poll, *([self.running.task] if self.running else [])}
+                done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                if poll not in done:  # the turn ended: re-poll at once with current=0
+                    poll.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Gone, IngestFailed):
+                        await poll
+                    continue
+                if (code := await self.apply(poll.result())) is not None:
+                    return code
+        finally:
+            if self.running and not self.running.task.done():
+                self.running.task.cancel()
+                with contextlib.suppress(BaseException):
+                    await self.running.task
+
+    async def final(self, exit_code: ExitCode, status: DigestStatus, reason: str) -> int:
+        try:
+            patch = await self.snapshot()
+        except InfraError as exc:
+            patch, reason = None, f"{reason}; snapshot failed: {exc}"
+        patch, reason, _ = clip_patch(patch, reason, "infra")
+        digest = OutcomeDigest(exit_code=exit_code, status=status, reason=reason[: OutcomeDigest.MAX_REASON])
+        self.sink.emit("runner.finished", {"digest": digest.model_dump(mode="json")})
+        await self.sink.close(30)
+        await self.ingest.put_final_report(FinalReport(
+            base_sha=self.base_sha, patch=(patch.text or None) if patch else None,
+            files_changed=patch.files_changed if patch else 0, digest=digest,
+        ))
+        return int(exit_code)
+
+
+def clip_patch(patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Patch | None, str, TurnStatus]:
+    if patch and len(patch.text) > MAX_PATCH_CHARS:
+        return None, f"{reason}; patch exceeds {MAX_PATCH_CHARS} chars".lstrip("; "), "agent_failed"
+    return patch, reason, status
+
+
+def write_task_files(workspace: Path, inp: RunnerInput) -> None:
+    root = workspace / ".aidlc"
+    for f in inp.context:
+        path = root / "context" / f.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f.content)
+    context = "\n".join(f"- .aidlc/context/{f.path}" for f in inp.context) or "- (none)"
+    verify = "\n".join(f"- `{c}`" for c in inp.verify_commands) or "- (none)"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "TASK.md").write_text(
+        f"# Task {inp.task_id}\n\n"
+        f"## Context files (read on demand)\n\n{context}\n\n"
+        f"## Verify commands (all must pass)\n\n{verify}\n\n"
+        "## Rules\n\n"
+        "- You run unattended. Nobody will answer questions.\n"
+        "- Work only inside this repository. Do not modify `.aidlc/`.\n"
+        "- Do not push or change remotes. Your working tree is collected after each turn.\n"
+        "- Finish with a short summary of what you changed.\n"
+    )
+
+
+async def attempt(cfg: Config) -> int:
+    try:
+        grant = grant_attempt(cfg.grant)
+    except ValueError as exc:
+        log.error("%s is missing or malformed: %s", GRANT_ENV, type(exc).__name__)
+        return int(ExitCode.INFRA)
+    cfg.home.mkdir(parents=True, exist_ok=True)
+    async with httpx.AsyncClient(timeout=30) as http:
+        ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.ingest_retry_s)
+        sink = EventSink(ingest)
+        sink.start()
+        session = Session(cfg, ingest, sink)
+        try:
+            sink.emit("runner.started", {"pid": os.getpid(), "agent": grant.agent.value})
+            session.inp = await ingest.get_input()
+            try:
+                await session.clone(session.inp)
+            except InfraError as exc:
+                return await session.final(ExitCode.INFRA, "infra", str(exc))
+            sink.emit("repo.cloned", {"repo": session.inp.repo.name, "base_ref": session.inp.repo.base_ref,
+                                      "base_sha": session.base_sha})
+            return await session.serve()
+        except Gone:
+            log.warning("attempt superseded (410); exiting without a final report")
+            return int(ExitCode.OK)
+        except IngestFailed as exc:
+            log.error("%s", exc)
+            return int(ExitCode.INFRA)
+        finally:
+            sink.abort()
+
+
+async def daemon(cfg: Config) -> int:
+    lock = take_lock(cfg.runner_dir)
+    if lock is None:
+        return int(ExitCode.DUPLICATE)
+    pid = os.getpid()
+    write_state(cfg.runner_dir, pid, None)
+    loop = asyncio.get_running_loop()
+    main = asyncio.current_task()
+    assert main
+    terminated = False
+
+    def on_sigterm() -> None:
+        nonlocal terminated
+        terminated = True
+        main.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    code = int(ExitCode.INFRA)
+    try:
+        code = await attempt(cfg)
+    except asyncio.CancelledError:
+        if not terminated:
+            raise
+        code = int(ExitCode.SIGTERM)
+    except Exception:
+        log.exception("runner crashed")
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        write_state(cfg.runner_dir, pid, code)
+        os.close(lock)
+    return code
+
+
+def main(argv: list[str]) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
+    command = argv[0] if argv else ""
+    if command == "status":
+        print(json.dumps(runner_state(Path(os.environ.get("AIDLC_RUNNER_DIR", str(DEFAULT_DIR))))))
+        return 0
+    if command == "daemon":
+        return asyncio.run(daemon(Config.from_env()))
+    print("usage: python -m aidlc.runner {daemon|status}", file=sys.stderr)
+    return 2
+

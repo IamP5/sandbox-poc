@@ -1,8 +1,9 @@
 """Per-attempt credentials. The reconciler signs, the gateway and ingest verify.
 
 Only the reconciler holds the private key. Verifiers hold the public key, so a
-compromised gateway cannot mint grants. A grant is scoped to one attempt and
-expires shortly after the attempt's hard deadline.
+compromised gateway cannot mint grants. A grant is scoped to one attempt, names the
+sandbox it was minted for (only the bound sandbox ever gets one), and expires shortly
+after the session deadline.
 """
 from __future__ import annotations
 
@@ -21,12 +22,17 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from pydantic import BaseModel, ConfigDict
 
+from aidlc.contracts import AgentKind
+
 
 class AttemptGrant(BaseModel):
     model_config = ConfigDict(frozen=True)
     task_id: str
     attempt_no: int
+    sandbox_id: str
     tenant: str
+    agent: AgentKind  # the gateway allows only this agent's wire, and its vendor key only if vendor_key
+    vendor_key: bool = False  # the tenant opted in and the agent needs its vendor's own key
     max_budget_usd: float
     exp: int  # unix seconds
 

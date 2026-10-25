@@ -1,0 +1,250 @@
+"""dispatch-attach: relays a browser terminal to the sandbox's shared execd PTY, as role aidlc_attach.
+
+It is its own process because it holds the OpenSandbox server key, which can exec into any sandbox,
+and dispatch-api (which sandboxes can reach on :8081) must not. It accepts no traffic from sandboxes.
+
+  1. dispatch-api authorizes the person and mints a single-use 60 s ticket.
+  2. The browser connects to /v1/terminal and sends {"type": "auth", "ticket": ...} as its first frame.
+  3. One controller per task, held by a Postgres lease (the server proxy hides execd's own 409).
+     Viewers attach upstream with ?mode=viewer, and their frames are dropped here too.
+  4. Frames are execd's PTY protocol, unchanged: binary 0x01 stdout / 0x02 stderr / 0x03 replay out,
+     JSON stdin / resize / signal (or binary 0x00 stdin) in.
+
+Close codes: 4401 bad ticket, 4403 not allowed to control, 4404 no live sandbox, 4409 another
+controller holds the lease (reason = who), 4410 evicted by a takeover.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import uuid
+from dataclasses import dataclass
+
+import httpx
+import uvicorn
+import websockets
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+
+from aidlc.dispatch.opensandbox_backend import EXECD_PORT, OpenSandboxConfig
+from aidlc.dispatch.store import AttachStore, create_pool, listen_forever
+
+log = logging.getLogger(__name__)
+AUTH_TIMEOUT_S = 10
+LEASE_RENEW_S = 10
+PTY_CWD = "/workspace/repo"
+
+
+class Upstream:
+    """The execd PTY of one sandbox, through the OpenSandbox server proxy."""
+
+    def __init__(self, cfg: OpenSandboxConfig, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.cfg = cfg
+        self.headers = {"OPEN-SANDBOX-API-KEY": cfg.api_key}
+        self.http = httpx.AsyncClient(base_url=cfg.base_url.rstrip("/"), headers=self.headers, timeout=15, transport=transport)
+
+    def _proxy(self, sandbox_id: str) -> str:
+        return f"/sandboxes/{sandbox_id}/proxy/{EXECD_PORT}"
+
+    async def alive(self, sandbox_id: str, pty_id: str) -> bool:
+        resp = await self.http.get(f"{self._proxy(sandbox_id)}/pty/{pty_id}")
+        return resp.status_code == 200
+
+    async def create(self, sandbox_id: str) -> str:
+        for _ in range(50):
+            resp = await self.http.post(f"{self._proxy(sandbox_id)}/pty", json={"cwd": PTY_CWD})
+            if resp.status_code == 200:
+                return resp.json()["session_id"]
+            await asyncio.sleep(0.2)
+        raise RuntimeError(f"execd pty create failed: HTTP {resp.status_code}")
+
+    def ws_url(self, sandbox_id: str, pty_id: str, viewer: bool) -> str:
+        base = self.cfg.base_url.replace("http://", "ws://").replace("https://", "wss://").rstrip("/")
+        # Our lease is the authority on who controls; take execd's lock from any stale holder.
+        return f"{base}{self._proxy(sandbox_id)}/pty/{pty_id}/ws?" + ("mode=viewer" if viewer else "takeover=1")
+
+
+class Evictions:
+    """terminal_lease notifications ("<task_id>:<conn_id>") -> the evicted connection's event."""
+
+    def __init__(self) -> None:
+        self.waiting: dict[str, asyncio.Event] = {}
+
+    def notify(self, _channel: str, payload: str) -> None:
+        if event := self.waiting.get(payload):
+            event.set()
+
+    @contextlib.contextmanager
+    def watch(self, task_id: str, conn_id: str):
+        event = self.waiting.setdefault(f"{task_id}:{conn_id}", asyncio.Event())
+        try:
+            yield event
+        finally:
+            self.waiting.pop(f"{task_id}:{conn_id}", None)
+
+
+@dataclass
+class AttachDeps:
+    store: AttachStore
+    upstream: Upstream
+    evictions: Evictions
+
+
+def input_counts(frame: str | bytes) -> tuple[int, int]:
+    """(bytes, newlines) of stdin in one client frame, for the audit. Never the bytes themselves."""
+    if isinstance(frame, bytes):
+        data = frame[1:] if frame[:1] == b"\x00" else b""
+        return len(data), data.count(b"\n") + data.count(b"\r")
+    try:
+        msg = json.loads(frame)
+    except ValueError:
+        return 0, 0
+    if msg.get("type") != "stdin":
+        return 0, 0
+    data = str(msg.get("data", ""))
+    return len(data.encode()), data.count("\n") + data.count("\r")
+
+
+def build_attach_app(deps: AttachDeps) -> FastAPI:
+    app = FastAPI(title="aidlc attach")
+    store = deps.store
+
+    @app.get("/healthz")
+    async def healthz() -> dict:
+        return {"ok": True}
+
+    async def shared_pty(task_id: str, attempt_no: int, sandbox_id: str) -> str:
+        existing = await store.pty_session(task_id, attempt_no)
+        if existing and await deps.upstream.alive(sandbox_id, existing):
+            return existing
+        created = await deps.upstream.create(sandbox_id)
+        if existing:  # the old shell exited
+            await store.forget_pty_session(task_id, attempt_no, existing)
+        return await store.save_pty_session(task_id, attempt_no, created)
+
+    @app.websocket("/v1/terminal")
+    async def terminal(ws: WebSocket) -> None:
+        await ws.accept()
+        try:
+            first = json.loads(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_S))
+        except (TimeoutError, ValueError, WebSocketDisconnect):
+            await ws.close(4401, "send {type: auth, ticket} first")
+            return
+        ticket = await store.redeem(str(first.get("ticket", ""))) if first.get("type") == "auth" else None
+        if ticket is None:
+            await ws.close(4401, "invalid, expired or used ticket")
+            return
+        live = await store.live_attempt(ticket.task_id)
+        if live is None:
+            await ws.close(4404, "no live sandbox")
+            return
+        attempt_no, sandbox_id = live
+        audit = lambda action, detail=None: store.audit(ticket.task_id, attempt_no, ticket.actor, ticket.mode, action, detail)  # noqa: E731
+        conn_id = uuid.uuid4().hex
+        control = ticket.mode == "control"
+        if control:
+            if not await store.tenant_allows_control(ticket.tenant_id):
+                await audit("denied", {"why": "tenant is view-only"})
+                await ws.close(4403, "view only")
+                return
+            ok, holder = await store.take_lease(ticket.task_id, conn_id, ticket.actor, ticket.takeover)
+            if not ok:
+                await audit("denied", {"holder": holder})
+                await ws.close(4409, f"controlled by {holder}"[:120])
+                return
+            await audit("took_over" if holder else "attached", {"from": holder} if holder else {})
+        else:
+            await audit("attached")
+
+        counts = {"input_bytes": 0, "input_lines": 0, "dropped_frames": 0}
+        try:
+            pty_id = await shared_pty(ticket.task_id, attempt_no, sandbox_id)
+            url = deps.upstream.ws_url(sandbox_id, pty_id, viewer=not control)
+            with deps.evictions.watch(ticket.task_id, conn_id) as evicted:
+                async with websockets.connect(url, additional_headers=deps.upstream.headers, max_size=2**22) as up:
+                    await _relay(ws, up, control, counts, evicted, lambda: store.renew_lease(ticket.task_id, conn_id))
+        except _Evicted:
+            await audit("evicted")
+            with contextlib.suppress(Exception):
+                await ws.close(4410, "another person took control")
+        except (websockets.WebSocketException, OSError, RuntimeError) as exc:
+            log.warning("task %s: upstream terminal failed: %s", ticket.task_id, exc)
+            with contextlib.suppress(Exception):
+                await ws.close(1011, "terminal unavailable")
+        finally:
+            if control:
+                await store.release_lease(ticket.task_id, conn_id)
+            await audit("detached", counts)
+
+    return app
+
+
+class _Evicted(Exception):
+    pass
+
+
+async def _relay(ws: WebSocket, up, control: bool, counts: dict, evicted: asyncio.Event, renew) -> None:
+    async def down() -> None:
+        async for frame in up:
+            if isinstance(frame, bytes):
+                await ws.send_bytes(frame)
+            else:
+                await ws.send_text(frame)
+
+    async def upward() -> None:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                return
+            frame = msg.get("bytes") if msg.get("bytes") is not None else msg.get("text")
+            if frame is None:
+                continue
+            if not control:
+                counts["dropped_frames"] += 1
+                continue
+            n, lines = input_counts(frame)
+            counts["input_bytes"] += n
+            counts["input_lines"] += lines
+            await up.send(frame)
+
+    async def lease() -> None:
+        if not control:
+            await asyncio.Event().wait()  # viewers hold no lease; the relay ends with a socket
+        while True:
+            try:
+                await asyncio.wait_for(evicted.wait(), LEASE_RENEW_S)
+                raise _Evicted
+            except TimeoutError:
+                if not await renew():
+                    raise _Evicted from None
+
+    tasks = [asyncio.create_task(c) for c in (down(), upward(), lease())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in done:
+            if (exc := t.exception()) is not None and not isinstance(exc, WebSocketDisconnect):
+                raise exc
+    finally:
+        for t in tasks:
+            t.cancel()
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    dsn = os.environ["DATABASE_URL"]
+    pool = await create_pool(dsn, min_size=1, max_size=10)
+    evictions = Evictions()
+    deps = AttachDeps(AttachStore(pool), Upstream(OpenSandboxConfig.from_env()), evictions)
+    listener = asyncio.create_task(listen_forever(dsn, ["terminal_lease"], evictions.notify, lambda: None))
+    server = uvicorn.Server(uvicorn.Config(build_attach_app(deps), host="0.0.0.0", port=8082, proxy_headers=False, ws_ping_interval=20))
+    try:
+        await server.serve()
+    finally:
+        listener.cancel()
+        await pool.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

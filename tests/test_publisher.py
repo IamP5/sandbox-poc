@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from aidlc.contracts import ExitCode, OutcomeDigest, RepoRef, RunnerReport
+from aidlc.contracts import Checkpoint, RepoRef
 from aidlc.dispatch.publisher import Publisher, PublishError, ulid_seconds
 
 TOKEN = "push-secret"
@@ -54,7 +54,7 @@ def server(tmp_path, monkeypatch):
     httpd.shutdown()
 
 
-def make_report(seed: Path, edit) -> RunnerReport:
+def make_report(seed: Path, edit) -> Checkpoint:
     base = git(seed, "rev-parse", "HEAD")
     edit(seed)
     git(seed, "add", "-A")
@@ -62,13 +62,11 @@ def make_report(seed: Path, edit) -> RunnerReport:
         ["git", "diff", "--binary", "--cached", base], cwd=seed, env={**os.environ, **GIT_ENV}, capture_output=True, text=True, check=True
     ).stdout
     git(seed, "reset", "-q", "--hard", base)
-    return RunnerReport(
-        digest=OutcomeDigest(exit_code=ExitCode.OK, status="succeeded"),
-        base_sha=base,
-        patch=patch or None,
-        summary="Added orders module.",
-        files_changed=1,
-    )
+    return Checkpoint(base_sha=base, patch=patch or None, files_changed=1)
+
+
+def publish(url: str, report: Checkpoint, parent: str | None = None, token: str = TOKEN, label: str = "turn 1"):
+    return Publisher(url, token).publish(TASK, "orders", label, RepoRef(name="demo"), report, "Added orders module.", parent)
 
 
 def add_orders(repo: Path) -> None:
@@ -83,9 +81,7 @@ def remote_branch(bare: Path) -> str:
 async def test_publish_pushes_a_deterministic_commit(server) -> None:
     url, bare, seed = server
     report = make_report(seed, add_orders)
-    publisher = Publisher(url, TOKEN)
-
-    sha = await publisher.publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+    sha = await publish(url, report)
 
     assert remote_branch(bare) == sha
     assert git(bare, "rev-parse", f"{sha}^") == report.base_sha
@@ -97,7 +93,7 @@ async def test_publish_pushes_a_deterministic_commit(server) -> None:
     )
     assert f"Aidlc-Task: {TASK}" in git(bare, "log", "-1", "--format=%B", sha)
 
-    again = await Publisher(url, TOKEN).publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+    again = await publish(url, report)
     assert again == sha
     assert remote_branch(bare) == sha
 
@@ -110,19 +106,39 @@ async def test_publish_applies_onto_the_cloned_base_even_if_base_ref_moved(serve
     git(seed, "commit", "-qm", "later")
     git(seed, "push", "-q", str(bare), "main")
 
-    sha = await Publisher(url, TOKEN).publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+    sha = await publish(url, report)
 
     assert git(bare, "rev-parse", f"{sha}^") == report.base_sha
 
 
-async def test_empty_patch_publishes_the_base_tree(server) -> None:
+async def test_unchanged_tree_makes_no_commit_and_points_the_branch_at_the_parent(server) -> None:
     url, bare, seed = server
     report = make_report(seed, lambda repo: None)
     assert report.patch is None
 
-    sha = await Publisher(url, TOKEN).publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+    sha = await publish(url, report)
 
-    assert git(bare, "rev-parse", f"{sha}^{{tree}}") == git(bare, "rev-parse", f"{report.base_sha}^{{tree}}")
+    assert sha == report.base_sha
+    assert remote_branch(bare) == report.base_sha
+
+
+async def test_checkpoints_chain_one_commit_per_turn(server) -> None:
+    url, bare, seed = server
+    first = make_report(seed, add_orders)
+    sha1 = await publish(url, first)
+
+    def add_more(repo: Path) -> None:
+        add_orders(repo)
+        (repo / "payments.py").write_text("def pay():\n    return 1\n")
+
+    second = make_report(seed, add_more)  # cumulative: both files against the same base
+    sha2 = await publish(url, second, parent=sha1, label="turn 2")
+
+    assert git(bare, "rev-parse", f"{sha2}^") == sha1
+    assert git(bare, "show", f"{sha2}:payments.py").startswith("def pay")
+    assert git(bare, "diff", "--name-only", sha1, sha2) == "payments.py"
+    assert remote_branch(bare) == sha2
+    assert await publish(url, second, parent=sha1, label="turn 2") == sha2
 
 
 async def test_patch_that_does_not_apply_is_a_permanent_error(server) -> None:
@@ -130,7 +146,7 @@ async def test_patch_that_does_not_apply_is_a_permanent_error(server) -> None:
     report = make_report(seed, add_orders).model_copy(update={"patch": "diff --git a/nope b/nope\n--- a/nope\n+++ b/nope\n@@ -1 +1 @@\n-x\n+y\n"})
 
     with pytest.raises(PublishError):
-        await Publisher(url, TOKEN).publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+        await publish(url, report)
     assert git(bare, "branch", "--list", "aidlc/*") == ""
 
 
@@ -139,7 +155,7 @@ async def test_wrong_token_cannot_push(server) -> None:
     report = make_report(seed, add_orders)
 
     with pytest.raises(RuntimeError, match="push"):
-        await Publisher(url, "wrong").publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+        await publish(url, report, token="wrong")
     assert git(bare, "branch", "--list", "aidlc/*") == ""
 
 
@@ -148,7 +164,7 @@ async def test_unknown_base_sha_is_a_permanent_error(server) -> None:
     report = make_report(seed, add_orders).model_copy(update={"base_sha": "1" * 40})
 
     with pytest.raises(PublishError):
-        await Publisher(url, TOKEN).publish(TASK, "orders", 1, RepoRef(name="demo"), report)
+        await publish(url, report)
 
 
 def test_ulid_seconds() -> None:

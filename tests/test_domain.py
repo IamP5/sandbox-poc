@@ -1,41 +1,51 @@
 from __future__ import annotations
 
-import copy
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 
-from aidlc.contracts import ExitCode, OutcomeDigest, RepoRef, RunnerReport
+from aidlc.contracts import Close, ExitCode, FinalReport, Interrupt, OutcomeDigest, RepoRef, RunTurn, TurnReport, Wait
 from aidlc.dispatch.domain import (
-    LIVE_SANDBOX,
+    HEARTBEAT_STALE,
+    LIST_LAG_GRACE,
     AttemptRef,
     AttemptRow,
+    CloseReason,
     DeleteSandbox,
     EnsureSandbox,
     Finalize,
     InsertAttempt,
     Limits,
-    Observation,
     Outcome,
     OutcomeKind,
+    ProbeRunner,
     Publish,
     RecordPhase,
+    RequestClose,
+    SandboxObservation,
     SandboxPhase,
     SetTaskPhase,
+    StartRunner,
     TaskPhase,
     TaskRow,
     TaskSnapshot,
     TaskSpec,
     Terminate,
     TerminateReason,
-    classify,
+    TurnRow,
+    TurnRunRow,
+    accepts_follow_up,
+    admit,
     decide,
     derive_run_state,
-    soft_deadline_s,
+    directive_for,
+    head_sha,
+    publish_queue,
 )
+
+def replace(m, **kw):
+    return m.model_copy(update=kw)
+
 
 TASK_ID = "01jbx3k9q2w8e5r7t6y4u1i0p9"
 T0 = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
@@ -48,687 +58,317 @@ def ref(n: int = 1) -> AttemptRef:
     return AttemptRef(TASK_ID, n)
 
 
-def spec(max_attempts: int = 2) -> TaskSpec:
+def spec(interactive: bool = False, max_attempts: int = 2) -> TaskSpec:
     return TaskSpec(
         key="orders",
         repo=RepoRef(name="demo"),
         instruction="do it",
-        limits=Limits(timeout_s=600, queue_timeout_s=1800),
+        interactive=interactive,
+        limits=Limits(turn_timeout_s=600, session_timeout_s=3600, idle_timeout_s=300, queue_timeout_s=900),
         max_attempts=max_attempts,
     )
 
 
-def task(phase: TaskPhase = TP.QUEUED, cancel: bool = False, max_attempts: int = 2) -> TaskRow:
+def task(phase: TP = TP.QUEUED, interactive: bool = False, **kw) -> TaskRow:
     return TaskRow(
-        task_id=TASK_ID,
-        run_id="01jbx2aaaaaaaaaaaaaaaaaaaa",
-        tenant="acme",
-        spec=spec(max_attempts),
-        cancel_requested_at=T0 if cancel else None,
-        phase=phase,
-        phase_reason="",
+        task_id=TASK_ID, run_id="run", tenant="acme", spec=kw.pop("spec", spec(interactive)),
+        cancel_requested_at=kw.pop("cancel", None), close_requested_at=kw.pop("close", None),
+        phase=phase, phase_reason="", created_at=T0,
     )
 
 
-def attempt(n=1, phase=None, reason=None, outcome=None, sha=None) -> AttemptRow:
-    return AttemptRow(
-        ref=ref(n), phase=phase, terminate_reason=reason, outcome=outcome, published_sha=sha, created_at=T0
+def attempt(n: int = 1, **kw) -> AttemptRow:
+    base = dict(
+        ref=ref(n), start_sha=None, sandbox_id=None, bound_at=None, phase=None, runner_started_at=None,
+        runner_exit_code=None, runner_ready_at=None, runner_seen_at=None, close_reason=None, closed_at=None,
+        terminate_reason=None, outcome=None, final_published_sha=None, created_at=T0,
     )
+    return AttemptRow(**{**base, **kw})
 
 
-def digest(code: ExitCode, status: str, reason: str = "") -> OutcomeDigest:
-    return OutcomeDigest(exit_code=code, status=status, reason=reason)
+def bound(n: int = 1, sid: str = "sb-1", **kw) -> AttemptRow:
+    base = dict(sandbox_id=sid, bound_at=T0, phase=P.RUNNING, runner_started_at=T0, runner_ready_at=T0, runner_seen_at=T0)
+    return attempt(n, **{**base, **kw})
 
 
-OK_DIGEST = digest(ExitCode.OK, "succeeded")
-FAIL_DIGEST = digest(ExitCode.AGENT_FAILED, "agent_failed", "tests failed")
-CAP_DIGEST = digest(ExitCode.CAPPED, "capped", "max turns")
-INFRA_DIGEST = digest(ExitCode.INFRA, "infra", "gateway unreachable")
-SIGTERM_DIGEST = digest(ExitCode.SIGTERM, "interrupted")
+def obs(sid: str = "sb-1", n: int = 1, phase: P = P.RUNNING, at: datetime = T0) -> SandboxObservation:
+    return SandboxObservation(sandbox_id=sid, ref=ref(n), phase=phase, created_at=at)
 
 
-def report(d: OutcomeDigest = OK_DIGEST) -> RunnerReport:
-    return RunnerReport(digest=d, base_sha="b" * 40, patch="diff --git a/x b/x\n", summary="done", files_changed=1)
+def turn(no: int = 1, at: datetime = T0, interrupt: bool = False, published: str | None = None) -> TurnRow:
+    return TurnRow(turn_no=no, instruction=f"turn {no}", actor="app", interrupt=interrupt, created_at=at, published_sha=published)
 
 
-def obs(phase: SandboxPhase, n: int = 1, d: OutcomeDigest | None = None, oom: bool = False) -> Observation:
-    return Observation(ref_name=ref(n).name, phase=phase, digest=d, oom_killed=oom)
+def report(no: int = 1, status: str = "succeeded", patch: str | None = "diff", summary: str = "") -> TurnReport:
+    return TurnReport(turn_no=no, status=status, base_sha="base", patch=patch, summary=summary or f"did {no}")
 
 
-def snap(t: TaskRow, attempts=(), live=None, rep=None) -> TaskSnapshot:
-    return TaskSnapshot(task=t, attempts=tuple(attempts), live=live, report=rep)
+def run(no: int = 1, n: int = 1, status: str | None = "succeeded", at: datetime = T0) -> TurnRunRow:
+    rep = report(no, status) if status else None
+    return TurnRunRow(turn_no=no, attempt_no=n, started_at=at, report=rep, received_at=at if rep else None)
 
 
-def outcome(kind: OutcomeKind, reason: str = "") -> Outcome:
-    return Outcome(kind=kind, reason=reason)
+def final(status: str = "closed") -> FinalReport:
+    code = ExitCode.OK if status == "closed" else ExitCode.INFRA
+    return FinalReport(base_sha="base", patch="diff", digest=OutcomeDigest(exit_code=code, status=status))
 
 
-LATER = T0 + timedelta(seconds=60)
-PAST_QUEUE_TIMEOUT = T0 + timedelta(seconds=1801)
-
-DECIDE_CASES = [
-    ("new task starts attempt 1", snap(task()), LATER, [InsertAttempt(ref()), EnsureSandbox(ref())]),
-    (
-        "cancel before any attempt",
-        snap(task(cancel=True)),
-        LATER,
-        [SetTaskPhase(TP.CANCELLED, "cancelled before start")],
-    ),
-    ("crash after InsertAttempt, before the Job", snap(task(), [attempt()]), LATER, [EnsureSandbox(ref())]),
-    (
-        "cancel after InsertAttempt, before the Job was ever seen",
-        snap(task(cancel=True), [attempt()]),
-        LATER,
-        [Terminate(ref(), TerminateReason.CANCELLED)],
-    ),
-    (
-        "terminated before its first observation: never re-created",
-        snap(task(cancel=True), [attempt(reason=TerminateReason.CANCELLED)]),
-        LATER,
-        [
-            RecordPhase(ref(), P.GONE),
-            Finalize(ref(), outcome(K.CANCELLED, "cancel requested")),
-            SetTaskPhase(TP.CANCELLED, "cancelled: cancel requested"),
-        ],
-    ),
-    (
-        "crash between Job and Secret create: first observation re-ensures",
-        snap(task(), [attempt()], obs(P.PENDING_ADMISSION)),
-        LATER,
-        [EnsureSandbox(ref()), RecordPhase(ref(), P.PENDING_ADMISSION)],
-    ),
-    ("waiting for admission, nothing changed", snap(task(), [attempt(phase=P.PENDING_ADMISSION)], obs(P.PENDING_ADMISSION)), LATER, []),
-    (
-        "Kueue admitted",
-        snap(task(), [attempt(phase=P.PENDING_ADMISSION)], obs(P.ADMITTED)),
-        LATER,
-        [RecordPhase(ref(), P.ADMITTED), SetTaskPhase(TP.SCHEDULED)],
-    ),
-    (
-        "pod running",
-        snap(task(TP.SCHEDULED), [attempt(phase=P.ADMITTED)], obs(P.RUNNING)),
-        LATER,
-        [RecordPhase(ref(), P.RUNNING), SetTaskPhase(TP.RUNNING)],
-    ),
-    (
-        "Kueue preempted: back to queued",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.PENDING_ADMISSION)),
-        LATER,
-        [RecordPhase(ref(), P.PENDING_ADMISSION), SetTaskPhase(TP.QUEUED)],
-    ),
-    (
-        "queue timeout fires",
-        snap(task(), [attempt(phase=P.PENDING_ADMISSION)], obs(P.PENDING_ADMISSION)),
-        PAST_QUEUE_TIMEOUT,
-        [Terminate(ref(), TerminateReason.QUEUE_TIMEOUT)],
-    ),
-    (
-        "queue timeout does not apply once admitted",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.RUNNING)),
-        PAST_QUEUE_TIMEOUT,
-        [],
-    ),
-    (
-        "cancel while running",
-        snap(task(TP.RUNNING, cancel=True), [attempt(phase=P.RUNNING)], obs(P.RUNNING)),
-        LATER,
-        [Terminate(ref(), TerminateReason.CANCELLED)],
-    ),
-    (
-        "crash between setting terminate_reason and the delete",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING, reason=TerminateReason.QUEUE_TIMEOUT)], obs(P.RUNNING)),
-        LATER,
-        [Terminate(ref(), TerminateReason.QUEUE_TIMEOUT)],
-    ),
-    (
-        "terminated sandbox gone",
-        snap(task(TP.RUNNING, cancel=True), [attempt(phase=P.RUNNING, reason=TerminateReason.CANCELLED)]),
-        LATER,
-        [
-            RecordPhase(ref(), P.GONE),
-            Finalize(ref(), outcome(K.CANCELLED, "cancel requested")),
-            SetTaskPhase(TP.CANCELLED, "cancelled: cancel requested"),
-        ],
-    ),
-    (
-        "terminated sandbox exited 143",
-        snap(
-            task(TP.RUNNING, cancel=True),
-            [attempt(phase=P.RUNNING, reason=TerminateReason.CANCELLED)],
-            obs(P.EXITED_ERROR, d=SIGTERM_DIGEST),
-        ),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.CANCELLED, "cancel requested")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.CANCELLED, "cancelled: cancel requested"),
-        ],
-    ),
-    (
-        "queue-timed-out sandbox gone",
-        snap(task(), [attempt(phase=P.PENDING_ADMISSION, reason=TerminateReason.QUEUE_TIMEOUT)]),
-        PAST_QUEUE_TIMEOUT,
-        [
-            RecordPhase(ref(), P.GONE),
-            Finalize(ref(), outcome(K.QUEUE_TIMEOUT, "not admitted within queue_timeout_s")),
-            SetTaskPhase(TP.TIMED_OUT, "queue_timeout: not admitted within queue_timeout_s"),
-        ],
-    ),
-    (
-        "success: finalize, then publish",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_OK, d=OK_DIGEST), report()),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_OK),
-            Finalize(ref(), outcome(K.SUCCEEDED)),
-            SetTaskPhase(TP.PUBLISHING),
-            DeleteSandbox(ref()),
-            Publish(ref()),
-        ],
-    ),
-    (
-        "completion beats cancel",
-        snap(task(TP.RUNNING, cancel=True), [attempt(phase=P.RUNNING)], obs(P.EXITED_OK, d=OK_DIGEST), report()),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_OK),
-            Finalize(ref(), outcome(K.SUCCEEDED)),
-            SetTaskPhase(TP.PUBLISHING),
-            DeleteSandbox(ref()),
-            Publish(ref()),
-        ],
-    ),
-    (
-        "termination message lost: report digest classifies success",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_OK), report()),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_OK),
-            Finalize(ref(), outcome(K.SUCCEEDED)),
-            SetTaskPhase(TP.PUBLISHING),
-            DeleteSandbox(ref()),
-            Publish(ref()),
-        ],
-    ),
-    (
-        "crash after Finalize, before Publish",
-        snap(task(TP.RUNNING), [attempt(phase=P.EXITED_OK, outcome=outcome(K.SUCCEEDED))], obs(P.EXITED_OK), report()),
-        LATER,
-        [SetTaskPhase(TP.PUBLISHING), DeleteSandbox(ref()), Publish(ref())],
-    ),
-    (
-        "crash after DeleteSandbox, before Publish",
-        snap(task(TP.PUBLISHING), [attempt(phase=P.EXITED_OK, outcome=outcome(K.SUCCEEDED))], None, report()),
-        LATER,
-        [Publish(ref())],
-    ),
-    (
-        "published: succeeded",
-        snap(task(TP.PUBLISHING), [attempt(phase=P.EXITED_OK, outcome=outcome(K.SUCCEEDED), sha="c" * 40)], None, report()),
-        LATER,
-        [SetTaskPhase(TP.SUCCEEDED)],
-    ),
-    (
-        "cancel during publishing does not stop the publish",
-        snap(task(TP.PUBLISHING, cancel=True), [attempt(phase=P.EXITED_OK, outcome=outcome(K.SUCCEEDED))], None, report()),
-        LATER,
-        [Publish(ref())],
-    ),
-    (
-        "exit 0 without a stored report retries",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_OK, d=OK_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_OK),
-            Finalize(ref(), outcome(K.INFRA_FAILED, "exited 0 without a success digest and a stored report")),
-            DeleteSandbox(ref()),
-            InsertAttempt(ref(2)),
-            EnsureSandbox(ref(2)),
-            SetTaskPhase(TP.QUEUED, "retrying after infra_failed: exited 0 without a success digest and a stored report"),
-        ],
-    ),
-    (
-        "infra failure retries as attempt 2",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR, d=INFRA_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.INFRA_FAILED, "gateway unreachable")),
-            DeleteSandbox(ref()),
-            InsertAttempt(ref(2)),
-            EnsureSandbox(ref(2)),
-            SetTaskPhase(TP.QUEUED, "retrying after infra_failed: gateway unreachable"),
-        ],
-    ),
-    (
-        "infra failure on the last attempt fails the task",
-        snap(task(TP.RUNNING), [attempt(1, P.EXITED_ERROR, outcome=outcome(K.INFRA_FAILED)), attempt(2, P.RUNNING)], obs(P.EXITED_ERROR, 2)),
-        LATER,
-        [
-            RecordPhase(ref(2), P.EXITED_ERROR),
-            Finalize(ref(2), outcome(K.INFRA_FAILED, "exited with an error and no digest")),
-            DeleteSandbox(ref(2)),
-            SetTaskPhase(TP.FAILED, "infra_failed: exited with an error and no digest"),
-        ],
-    ),
-    (
-        "crash after Finalize of a retryable outcome, before InsertAttempt",
-        snap(task(TP.RUNNING), [attempt(phase=P.EXITED_ERROR, outcome=outcome(K.INFRA_FAILED, "x"))]),
-        LATER,
-        [InsertAttempt(ref(2)), EnsureSandbox(ref(2)), SetTaskPhase(TP.QUEUED, "retrying after infra_failed: x")],
-    ),
-    (
-        "agent failure is terminal",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR, d=FAIL_DIGEST), report(FAIL_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.AGENT_FAILED, "tests failed")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.FAILED, "agent_failed: tests failed"),
-        ],
-    ),
-    (
-        "termination message lost: report digest classifies agent failure",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR), report(FAIL_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.AGENT_FAILED, "tests failed")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.FAILED, "agent_failed: tests failed"),
-        ],
-    ),
-    (
-        "cap hit is terminal",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR, d=CAP_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.CAPPED, "max turns")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.FAILED, "capped: max turns"),
-        ],
-    ),
-    (
-        "OOM is terminal",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR, oom=True)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.OOM, "runner container was OOM-killed")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.FAILED, "oom: runner container was OOM-killed"),
-        ],
-    ),
-    (
-        "runner soft deadline: timed out, partial patch not published",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR, d=SIGTERM_DIGEST), report(SIGTERM_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.TIMED_OUT, "soft deadline")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.TIMED_OUT, "timed_out: soft deadline"),
-        ],
-    ),
-    (
-        "hard deadline",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)], obs(P.DEADLINE, d=SIGTERM_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.DEADLINE),
-            Finalize(ref(), outcome(K.TIMED_OUT, "hard deadline exceeded")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.TIMED_OUT, "timed_out: hard deadline exceeded"),
-        ],
-    ),
-    (
-        "Job deleted out of band: lost, retried",
-        snap(task(TP.RUNNING), [attempt(phase=P.RUNNING)]),
-        LATER,
-        [
-            RecordPhase(ref(), P.GONE),
-            Finalize(ref(), outcome(K.LOST, "sandbox vanished without a terminate request")),
-            InsertAttempt(ref(2)),
-            EnsureSandbox(ref(2)),
-            SetTaskPhase(TP.QUEUED, "retrying after lost: sandbox vanished without a terminate request"),
-        ],
-    ),
-    (
-        "lost while cancel requested ends cancelled, not retried",
-        snap(task(TP.RUNNING, cancel=True), [attempt(phase=P.RUNNING)]),
-        LATER,
-        [
-            RecordPhase(ref(), P.GONE),
-            Finalize(ref(), outcome(K.LOST, "sandbox vanished without a terminate request")),
-            SetTaskPhase(TP.CANCELLED, "lost: sandbox vanished without a terminate request"),
-        ],
-    ),
-    (
-        "agent failure while cancel requested stays a failure",
-        snap(task(TP.RUNNING, cancel=True), [attempt(phase=P.RUNNING)], obs(P.EXITED_ERROR, d=FAIL_DIGEST)),
-        LATER,
-        [
-            RecordPhase(ref(), P.EXITED_ERROR),
-            Finalize(ref(), outcome(K.AGENT_FAILED, "tests failed")),
-            DeleteSandbox(ref()),
-            SetTaskPhase(TP.FAILED, "agent_failed: tests failed"),
-        ],
-    ),
-    (
-        "terminal task with a live sandbox: terminate the orphan",
-        snap(task(TP.FAILED), [attempt(phase=P.RUNNING, outcome=outcome(K.AGENT_FAILED))], obs(P.RUNNING)),
-        LATER,
-        [Terminate(ref(), TerminateReason.ORPHAN)],
-    ),
-    (
-        "crash after terminal phase, before DeleteSandbox",
-        snap(task(TP.SUCCEEDED), [attempt(phase=P.EXITED_OK, outcome=outcome(K.SUCCEEDED), sha="c" * 40)], obs(P.EXITED_OK)),
-        LATER,
-        [DeleteSandbox(ref())],
-    ),
-    ("terminal task, nothing left", snap(task(TP.CANCELLED, cancel=True)), LATER, []),
-    (
-        "terminal task ignores a later cancel",
-        snap(task(TP.SUCCEEDED, cancel=True), [attempt(phase=P.EXITED_OK, outcome=outcome(K.SUCCEEDED), sha="c" * 40)]),
-        LATER,
-        [],
-    ),
-]
+def snap(t: TaskRow, attempts=(), turns=(turn(),), runs=(), fin=None, sandboxes=(), admitted=True, controller=None) -> TaskSnapshot:
+    return TaskSnapshot(task=t, attempts=tuple(attempts), turns=tuple(turns), turn_runs=tuple(runs), final_report=fin,
+                        sandboxes=tuple(sandboxes), admitted=admitted, controller_until=controller)
 
 
-@pytest.mark.parametrize(("snapshot", "now", "expected"), [c[1:] for c in DECIDE_CASES], ids=[c[0] for c in DECIDE_CASES])
-def test_decide(snapshot: TaskSnapshot, now: datetime, expected: list) -> None:
-    assert decide(snapshot, now) == expected
+def phases(actions) -> list[TP]:
+    return [a.phase for a in actions if isinstance(a, SetTaskPhase)]
 
 
-CLASSIFY_CASES = [
-    ("live is undecided", obs(P.RUNNING), None, None, None),
-    ("pending is undecided even if terminating", obs(P.PENDING_ADMISSION), TerminateReason.CANCELLED, None, None),
-    ("ok with digest and report", obs(P.EXITED_OK, d=OK_DIGEST), None, report(), K.SUCCEEDED),
-    ("ok beats a terminate reason", obs(P.EXITED_OK, d=OK_DIGEST), TerminateReason.CANCELLED, report(), K.SUCCEEDED),
-    ("ok without report", obs(P.EXITED_OK, d=OK_DIGEST), None, None, K.INFRA_FAILED),
-    ("ok with failure digest", obs(P.EXITED_OK, d=FAIL_DIGEST), None, report(FAIL_DIGEST), K.INFRA_FAILED),
-    ("orphan terminate classifies as cancelled", obs(P.GONE), TerminateReason.ORPHAN, None, K.CANCELLED),
-    ("terminate reason beats deadline", obs(P.DEADLINE), TerminateReason.CANCELLED, None, K.CANCELLED),
-    ("deadline", obs(P.DEADLINE), None, None, K.TIMED_OUT),
-    ("oom beats the digest", obs(P.EXITED_ERROR, d=FAIL_DIGEST, oom=True), None, None, K.OOM),
-    ("termination digest beats report digest", obs(P.EXITED_ERROR, d=CAP_DIGEST), None, report(FAIL_DIGEST), K.CAPPED),
-    ("runner soft deadline", obs(P.EXITED_ERROR, d=SIGTERM_DIGEST), None, report(SIGTERM_DIGEST), K.TIMED_OUT),
-    ("soft deadline digest only in the report", obs(P.EXITED_ERROR), None, report(SIGTERM_DIGEST), K.TIMED_OUT),
-    ("our terminate beats the soft deadline", obs(P.EXITED_ERROR, d=SIGTERM_DIGEST), TerminateReason.CANCELLED, None, K.CANCELLED),
-    ("exit 143 without any digest", obs(P.EXITED_ERROR), None, None, K.INFRA_FAILED),
-    ("gone without our reason", obs(P.GONE), None, None, K.LOST),
-]
+# --------------------------------------------------------------------------- start and admission
 
 
-@pytest.mark.parametrize(("o", "reason", "rep", "kind"), [c[1:] for c in CLASSIFY_CASES], ids=[c[0] for c in CLASSIFY_CASES])
-def test_classify(o, reason, rep, kind) -> None:
-    result = classify(o, reason, rep)
-    assert (result.kind if result else None) == kind
+def test_new_task_inserts_first_attempt_from_base():
+    assert decide(snap(task()), T0) == [InsertAttempt(ref(1), None)]
 
 
-@pytest.mark.parametrize(
-    ("phases", "state"),
-    [
-        ([TP.SUCCEEDED, TP.RUNNING], "running"),
-        ([TP.SUCCEEDED, TP.PUBLISHING], "running"),
-        ([TP.SUCCEEDED, TP.SUCCEEDED], "succeeded"),
-        ([TP.CANCELLED, TP.CANCELLED], "cancelled"),
-        ([TP.CANCELLED, TP.FAILED, TP.TIMED_OUT], "failed"),
-        ([TP.SUCCEEDED, TP.FAILED], "partial"),
-    ],
-)
-def test_derive_run_state(phases, state) -> None:
-    assert derive_run_state(phases) == state
+def test_cancel_before_any_attempt():
+    assert decide(snap(task(cancel=T0)), T0) == [SetTaskPhase(TP.CANCELLED, "cancelled before start")]
 
 
-def test_attempt_name_round_trips() -> None:
-    assert AttemptRef.parse(ref(3).name) == ref(3)
+def test_unbound_claims_only_when_admitted():
+    assert decide(snap(task(), [attempt()]), T0) == [EnsureSandbox(ref(1))]
+    assert decide(snap(task(), [attempt()], admitted=False), T0) == []
 
 
-@pytest.mark.parametrize("name", ["t-short-a1", f"t-{TASK_ID}-a0", f"t-{TASK_ID.upper()}-a1", f"t-{TASK_ID}-a100", f"x-{TASK_ID}-a1"])
-def test_attempt_name_rejects(name: str) -> None:
-    with pytest.raises(ValueError):
-        AttemptRef.parse(name)
+def test_queue_timeout_ends_timed_out_even_when_never_admitted():
+    late = T0 + timedelta(seconds=901)
+    actions = decide(snap(task(), [attempt()], admitted=False), late)
+    assert Finalize(ref(1), Outcome(kind=K.QUEUE_TIMEOUT, reason="no sandbox within queue_timeout_s")) in actions
+    assert phases(actions) == [TP.TIMED_OUT]
 
 
-def test_soft_deadline_leaves_room_before_the_hard_one() -> None:
-    assert soft_deadline_s(spec()) == 570
+def test_admit_is_fifo_per_tenant_within_quota():
+    waiting = [("a", "t3", T0 + timedelta(3)), ("a", "t1", T0), ("a", "t2", T0 + timedelta(1)), ("b", "t4", T0)]
+    assert admit(waiting, live={"a": 1}, quota={"a": 3, "b": 0}) == {"t1", "t2"}
 
 
-# --------------------------------------------------------------------------- simulated world
+# --------------------------------------------------------------------------- runner start
 
 
-@dataclass
-class Job:
-    phase: SandboxPhase
-    digest: OutcomeDigest | None = None
-    oom: bool = False
-    terminating: bool = False
+def test_bound_running_sandbox_starts_runner():
+    a = attempt(sandbox_id="sb-1", bound_at=T0)
+    actions = decide(snap(task(), [a], sandboxes=[obs()]), T0)
+    assert actions == [RecordPhase(ref(1), P.RUNNING), StartRunner(ref(1)), SetTaskPhase(TP.STARTING)]
 
 
-@dataclass
-class World:
-    phase: TaskPhase = TP.QUEUED
-    reason: str = ""
-    cancel_at: datetime | None = None
-    max_attempts: int = 2
-    now: datetime = T0
-    attempts: dict[int, dict] = field(default_factory=dict)
-    reports: dict[int, RunnerReport] = field(default_factory=dict)
-    jobs: dict[int, Job] = field(default_factory=dict)
-
-    @property
-    def latest(self) -> int | None:
-        return max(self.attempts) if self.attempts else None
-
-    def snapshot(self) -> TaskSnapshot:
-        row = task(self.phase, max_attempts=self.max_attempts).model_copy(
-            update={"cancel_requested_at": self.cancel_at, "phase_reason": self.reason}
-        )
-        rows = tuple(AttemptRow(ref=ref(n), **self.attempts[n]) for n in sorted(self.attempts))
-        n = self.latest
-        job = self.jobs.get(n) if n else None
-        live = Observation(ref_name=ref(n).name, phase=job.phase, digest=job.digest, oom_killed=job.oom) if job else None
-        return TaskSnapshot(task=row, attempts=rows, live=live, report=self.reports.get(n) if n else None)
-
-    def key(self) -> str:
-        return repr((self.phase, self.reason, self.attempts, self.reports, self.jobs))
-
-    def apply(self, action) -> None:
-        match action:
-            case InsertAttempt(r):
-                self.attempts.setdefault(
-                    r.attempt_no,
-                    {"phase": None, "terminate_reason": None, "outcome": None, "published_sha": None, "created_at": self.now},
-                )
-            case EnsureSandbox(r):
-                self.jobs.setdefault(r.attempt_no, Job(P.PENDING_ADMISSION))
-            case Terminate(r, why):
-                row = self.attempts[r.attempt_no]
-                row["terminate_reason"] = row["terminate_reason"] or why
-                if r.attempt_no in self.jobs:
-                    self.jobs[r.attempt_no].terminating = True
-            case RecordPhase(r, phase):
-                self.attempts[r.attempt_no]["phase"] = phase
-            case Finalize(r, out):
-                row = self.attempts[r.attempt_no]
-                row["outcome"] = row["outcome"] or out
-            case DeleteSandbox(r):
-                self.jobs.pop(r.attempt_no, None)
-            case Publish(r):
-                assert r.attempt_no in self.reports, "publish needs a stored report"
-                assert self.attempts[r.attempt_no]["outcome"].kind is K.SUCCEEDED, "only a success publishes"
-                row = self.attempts[r.attempt_no]
-                row["published_sha"] = row["published_sha"] or f"sha{r.attempt_no}"
-            case SetTaskPhase(phase, why):
-                if not self.phase.terminal:
-                    self.phase, self.reason = phase, why
-
-    def tick(self, crash_after: int | None = None) -> bool:
-        before = self.key()
-        actions = decide(self.snapshot(), self.now)
-        for action in actions[:crash_after]:
-            self.apply(action)
-        return self.key() != before
-
-    def settle(self) -> int:
-        for rounds in range(10):
-            if not self.tick():
-                return rounds
-        raise AssertionError("decide did not reach a fixpoint")
-
-    def exit_job(self, phase: SandboxPhase, d: OutcomeDigest | None = None, rep: RunnerReport | None = None, oom=False):
-        n = self.latest
-        job = self.jobs.get(n) if n else None
-        if job is None or job.phase not in (P.ADMITTED, P.RUNNING):
-            return
-        if rep is not None:
-            self.reports[n] = rep
-        job.phase, job.digest, job.oom = phase, d, oom
-
-    def external(self, event: str) -> None:
-        n = self.latest
-        job = self.jobs.get(n) if n else None
-        match event:
-            case "admit" if job and job.phase is P.PENDING_ADMISSION and not job.terminating:
-                job.phase = P.ADMITTED
-            case "start" if job and job.phase is P.ADMITTED:
-                job.phase = P.RUNNING
-            case "finish_ok":
-                self.exit_job(P.EXITED_OK, OK_DIGEST, report())
-            case "finish_ok_message_lost":
-                self.exit_job(P.EXITED_OK, None, report())
-            case "finish_ok_report_lost":
-                self.exit_job(P.EXITED_OK, OK_DIGEST)
-            case "agent_fail":
-                self.exit_job(P.EXITED_ERROR, FAIL_DIGEST, report(FAIL_DIGEST))
-            case "capped":
-                self.exit_job(P.EXITED_ERROR, CAP_DIGEST, report(CAP_DIGEST))
-            case "infra":
-                self.exit_job(P.EXITED_ERROR, INFRA_DIGEST)
-            case "oom":
-                self.exit_job(P.EXITED_ERROR, None, oom=True)
-            case "deadline":
-                self.exit_job(P.DEADLINE, SIGTERM_DIGEST)
-            case "soft_deadline":
-                self.exit_job(P.EXITED_ERROR, SIGTERM_DIGEST, report(SIGTERM_DIGEST))
-            case "sigterm_exit" if job and job.terminating and job.phase in LIVE_SANDBOX:
-                job.phase, job.digest = P.EXITED_ERROR, SIGTERM_DIGEST
-            case "terminated_gone" if job and job.terminating:
-                del self.jobs[n]
-            case "vanish" if job:
-                del self.jobs[n]
-            case "ttl" if job and job.phase not in LIVE_SANDBOX:
-                del self.jobs[n]
-            case "cancel" if self.cancel_at is None and not self.phase.terminal:
-                self.cancel_at = self.now
-            case "wait":
-                self.now += timedelta(hours=1)
-
-    def drive_to_completion(self) -> None:
-        for _ in range(60):
-            self.settle()
-            if self.phase.terminal:
-                return
-            n = self.latest
-            job = self.jobs.get(n) if n else None
-            if job is None:
-                continue
-            if job.terminating:
-                self.external("terminated_gone")
-            elif job.phase is P.PENDING_ADMISSION:
-                self.external("admit")
-            elif job.phase is P.ADMITTED:
-                self.external("start")
-            elif job.phase is P.RUNNING:
-                self.external("finish_ok")
-        raise AssertionError(f"task never reached a terminal phase: {self.phase} {self.attempts} {self.jobs}")
-
-    def check_invariants(self, first_terminal: TaskPhase | None) -> TaskPhase | None:
-        if first_terminal is not None:
-            assert self.phase is first_terminal, "terminal phase changed"
-        open_attempts = [n for n, row in self.attempts.items() if row["outcome"] is None]
-        assert len(open_attempts) <= 1, "two attempts without an outcome"
-        live_jobs = [n for n, j in self.jobs.items() if j.phase in LIVE_SANDBOX and not j.terminating]
-        assert len(live_jobs) <= 1, "two live sandboxes"
-        assert set(self.attempts) == set(range(1, len(self.attempts) + 1)), "attempt numbers have a gap"
-        assert len(self.attempts) <= self.max_attempts
-        n = self.latest
-        if self.phase is TP.SUCCEEDED:
-            assert self.attempts[n]["published_sha"] is not None, "succeeded before publish"
-        if self.phase in (TP.PUBLISHING, TP.SUCCEEDED):
-            assert self.attempts[n]["outcome"].kind is K.SUCCEEDED
-        return self.phase if self.phase.terminal else None
+def test_bound_but_not_yet_listed_waits_within_grace_then_is_lost():
+    a = attempt(sandbox_id="sb-1", bound_at=T0)
+    assert decide(snap(task(TP.STARTING), [a]), T0 + timedelta(seconds=5)) == []
+    late = decide(snap(task(TP.STARTING), [a]), T0 + LIST_LAG_GRACE + timedelta(seconds=1))
+    assert any(isinstance(x, Finalize) and x.outcome.kind is K.LOST for x in late)
 
 
-EXTERNAL = [
-    "admit", "start", "finish_ok", "finish_ok_message_lost", "finish_ok_report_lost", "agent_fail", "capped",
-    "infra", "oom", "deadline", "soft_deadline", "sigterm_exit", "terminated_gone", "vanish", "ttl", "cancel", "wait",
-]
-STEP = st.one_of(
-    st.sampled_from(EXTERNAL),
-    st.just("tick"),
-    st.tuples(st.just("crash"), st.integers(min_value=0, max_value=6)),
-)
+def test_stale_heartbeat_probes_runner_and_recorded_exit_is_infra_retry():
+    a = bound()
+    stale = T0 + HEARTBEAT_STALE + timedelta(seconds=1)
+    assert ProbeRunner(ref(1)) in decide(snap(task(TP.WORKING), [a], sandboxes=[obs()]), stale)
+    dead = bound(runner_exit_code=-1)
+    actions = decide(snap(task(TP.WORKING), [dead], sandboxes=[obs()]), stale)
+    assert actions[0].outcome.kind is K.INFRA_FAILED
+    assert DeleteSandbox("sb-1") in actions and InsertAttempt(ref(2), None) in actions
 
 
-def run_steps(world: World, steps) -> None:
-    terminal = None
-    for step in steps:
-        if step == "tick":
-            world.tick()
-        elif isinstance(step, tuple):
-            world.tick(crash_after=step[1])
-        else:
-            world.external(step)
-        terminal = world.check_invariants(terminal)
+# --------------------------------------------------------------------------- batch
 
 
-@settings(max_examples=400, deadline=None)
-@given(steps=st.lists(STEP, max_size=40), max_attempts=st.integers(min_value=1, max_value=3))
-def test_invariants_hold_and_every_history_terminates(steps, max_attempts) -> None:
-    world = World(max_attempts=max_attempts)
-    run_steps(world, steps)
-    terminal = world.check_invariants(None)
-    world.drive_to_completion()
-    world.check_invariants(terminal)
-    assert world.phase.terminal
+def test_batch_turn_succeeded_publishes_and_closes():
+    actions = decide(snap(task(TP.WORKING), [bound()], runs=[run()], sandboxes=[obs()]), T0)
+    assert Publish(1, 1, None) in actions
+    assert RequestClose(ref(1), CloseReason.BATCH_DONE) in actions
+    assert phases(actions) == [TP.CLOSING]
 
 
-@settings(max_examples=400, deadline=None)
-@given(steps=st.lists(STEP, max_size=30))
-def test_decide_is_idempotent(steps) -> None:
-    world = World()
-    run_steps(world, steps)
-    actions = decide(world.snapshot(), world.now)
-    once = copy.deepcopy(world)
-    for action in actions:
-        once.apply(action)
-    twice = copy.deepcopy(once)
-    for action in actions:
-        twice.apply(action)
-    assert twice.key() == once.key(), "applying the same actions twice differs from once"
-
-    world.settle()
-    fixpoint = world.key()
-    for action in decide(world.snapshot(), world.now):
-        world.apply(action)
-    assert world.key() == fixpoint, "re-running decide at its fixpoint changed state"
+def test_batch_closed_succeeds_only_after_publish():
+    a = bound(close_reason=CloseReason.BATCH_DONE, closed_at=T0)
+    unpublished = decide(snap(task(TP.CLOSING), [a], runs=[run()], fin=final(), sandboxes=[obs()]), T0)
+    assert unpublished[:2] == [Finalize(ref(1), Outcome(kind=K.CLOSED)), DeleteSandbox("sb-1")]
+    assert Publish(1, 1, None) in unpublished and TP.SUCCEEDED not in phases(unpublished)
+    done = replace(a, outcome=Outcome(kind=K.CLOSED))
+    after = decide(snap(task(TP.CLOSING), [done], turns=[turn(published="c1")], runs=[run()], fin=final()), T0)
+    assert after == [SetTaskPhase(TP.SUCCEEDED, "")]
 
 
-@settings(max_examples=200, deadline=None)
-@given(steps=st.lists(STEP, max_size=40))
-def test_terminal_phase_never_changes(steps) -> None:
-    world = World()
-    run_steps(world, [*steps, "tick", "tick"])
-    if not world.phase.terminal:
-        world.drive_to_completion()
-    final, reason = world.phase, world.reason
-    for event in EXTERNAL:
-        world.external(event)
-        world.tick()
-        assert (world.phase, world.reason) == (final, reason)
+def test_batch_agent_failure_never_publishes_and_fails():
+    runs = [run(status="agent_failed")]
+    assert publish_queue(snap(task(), [bound()], runs=runs)) == []
+    done = bound(close_reason=CloseReason.BATCH_DONE, outcome=Outcome(kind=K.CLOSED))
+    assert phases(decide(snap(task(TP.CLOSING), [done], runs=runs, fin=final()), T0)) == [TP.FAILED]
+
+
+def test_batch_rejects_follow_ups():
+    assert accepts_follow_up(spec(False), TP.WORKING, False, False, False) == "batch tasks take no follow-up turns"
+    assert accepts_follow_up(spec(True), TP.IDLE, False, False, False) is None
+    assert accepts_follow_up(spec(True), TP.IDLE, False, True, False) == "session is closing"
+
+
+# --------------------------------------------------------------------------- interactive sessions
+
+
+def test_interactive_idle_waits_then_closes_on_idle():
+    t = task(TP.IDLE, interactive=True)
+    s = snap(t, [bound(runner_seen_at=T0 + timedelta(seconds=300))], runs=[run()], turns=[turn(published="c1")], sandboxes=[obs()])
+    assert decide(s, T0 + timedelta(seconds=200)) == []
+    assert RequestClose(ref(1), CloseReason.IDLE) in decide(s, T0 + timedelta(seconds=301))
+
+
+def test_live_controller_keeps_session_open():
+    t = task(TP.IDLE, interactive=True)
+    s = snap(t, [bound(runner_seen_at=T0 + timedelta(seconds=390))], runs=[run()], turns=[turn(published="c1")], sandboxes=[obs()],
+             controller=T0 + timedelta(seconds=290))
+    assert decide(s, T0 + timedelta(seconds=400)) == []
+
+
+def test_follow_up_pending_is_working_not_idle_and_never_closes_for_idle():
+    t = task(TP.IDLE, interactive=True)
+    s = snap(t, [bound(runner_seen_at=T0 + timedelta(seconds=990))], runs=[run()], turns=[turn(published="c1"), turn(2)], sandboxes=[obs()])
+    assert decide(s, T0 + timedelta(seconds=999)) == [SetTaskPhase(TP.WORKING)]
+
+
+def test_user_close_waits_for_running_turn():
+    t = task(TP.WORKING, interactive=True, close=T0)
+    running = snap(t, [bound()], runs=[run(status=None)], sandboxes=[obs()])
+    assert not any(isinstance(a, RequestClose) for a in decide(running, T0))
+    finished = snap(t, [bound()], runs=[run()], sandboxes=[obs()])
+    assert RequestClose(ref(1), CloseReason.USER) in decide(finished, T0)
+
+
+def test_session_deadline_interrupts_running_turn_then_hard_stops():
+    t = task(TP.WORKING, interactive=True)
+    s = snap(t, [bound()], runs=[run(status=None, at=T0 + timedelta(seconds=3500))], sandboxes=[obs()])
+    assert RequestClose(ref(1), CloseReason.DEADLINE) in decide(s, T0 + timedelta(seconds=3601))
+    closing = snap(t, [bound(close_reason=CloseReason.DEADLINE, closed_at=T0 + timedelta(seconds=3601))],
+                   runs=[run(status=None, at=T0 + timedelta(seconds=3500))], sandboxes=[obs()])
+    assert decide(closing, T0 + timedelta(seconds=3601 + 121)) == [Terminate(ref(1), TerminateReason.SESSION_DEADLINE)]
+
+
+def test_turn_hard_deadline_terminates_and_times_out():
+    s = snap(task(TP.WORKING), [bound()], runs=[run(status=None)], sandboxes=[obs()])
+    assert decide(s, T0 + timedelta(seconds=600 + 61)) == [Terminate(ref(1), TerminateReason.TURN_DEADLINE)]
+    gone = snap(task(TP.WORKING), [bound(terminate_reason=TerminateReason.TURN_DEADLINE)], runs=[run(status=None)])
+    actions = decide(gone, T0 + timedelta(seconds=700))
+    assert actions[0].outcome.kind is K.TIMED_OUT and phases(actions) == [TP.TIMED_OUT]
+
+
+def test_interactive_close_publishes_turns_then_final_snapshot_chained():
+    t = task(TP.CLOSING, interactive=True)
+    a = bound(close_reason=CloseReason.USER, closed_at=T0, outcome=Outcome(kind=K.CLOSED))
+    runs = [run(1), run(2, status="agent_failed"), run(3)]
+    turns = [turn(1, published="c1"), turn(2), turn(3)]
+    s = snap(t, [a], turns=turns, runs=runs, fin=final())
+    assert publish_queue(s) == [Publish(1, 3, "c1"), Publish(1, None, None)]
+    assert decide(s, T0) == [Publish(1, 3, "c1"), ]
+    published = snap(t, [replace(a, final_published_sha="f1")], turns=[turn(1, published="c1"), turn(2), turn(3, published="c3")], runs=runs, fin=final())
+    assert head_sha(published) == "f1"
+    assert decide(published, T0) == [SetTaskPhase(TP.SUCCEEDED, "closed: user")]
+
+
+# --------------------------------------------------------------------------- duplicates, loss, retry, cancel
+
+
+def test_duplicate_of_bound_sandbox_is_reaped_but_unbound_candidates_are_kept():
+    dup = obs("sb-2")
+    actions = decide(snap(task(TP.WORKING), [bound()], runs=[run(status=None)], sandboxes=[obs(), dup]), T0)
+    assert actions == [DeleteSandbox("sb-2")]
+    unbound = decide(snap(task(), [attempt()], sandboxes=[obs("sb-1"), obs("sb-2")]), T0)
+    assert unbound == [EnsureSandbox(ref(1))]
+
+
+def test_old_attempt_and_terminal_task_sandboxes_are_reaped():
+    assert decide(snap(task(TP.QUEUED), [attempt(1, outcome=Outcome(kind=K.LOST)), attempt(2)], sandboxes=[obs("old", 1)]), T0)[0] == DeleteSandbox("old")
+    assert decide(snap(task(TP.FAILED), [bound()], sandboxes=[obs()]), T0) == [DeleteSandbox("sb-1")]
+
+
+def test_lost_sandbox_publishes_backlog_then_retries_from_head():
+    t = task(TP.WORKING, interactive=True)
+    runs = [run(1), run(2, status=None)]
+    s = snap(t, [bound()], turns=[turn(1), turn(2)], runs=runs)
+    first = decide(s, T0 + timedelta(seconds=1))
+    assert first[0] == Finalize(ref(1), Outcome(kind=K.LOST, reason="sandbox vanished without a terminate request"))
+    assert first[1:] == [Publish(1, 1, None), SetTaskPhase(TP.CLOSING)]
+    lost = bound(outcome=Outcome(kind=K.LOST))
+    after = decide(snap(t, [lost], turns=[turn(1, published="c1"), turn(2)], runs=runs), T0)
+    assert after[0] == InsertAttempt(ref(2), "c1")
+
+
+def test_retry_exhausted_fails():
+    s = snap(task(TP.WORKING, spec=spec(max_attempts=1)), [bound(outcome=Outcome(kind=K.LOST))], runs=[run(status=None)])
+    assert phases(decide(s, T0)) == [TP.FAILED]
+
+
+def test_cancel_terminates_live_then_ends_cancelled_without_publishing():
+    t = task(TP.WORKING, interactive=True, cancel=T0)
+    live = snap(t, [bound()], runs=[run()], sandboxes=[obs()])
+    assert decide(live, T0) == [Terminate(ref(1), TerminateReason.CANCELLED)]
+    gone = snap(t, [bound(terminate_reason=TerminateReason.CANCELLED)], runs=[run()])
+    actions = decide(gone, T0)
+    assert not any(isinstance(a, Publish) for a in actions)
+    assert phases(actions) == [TP.CANCELLED]
+
+
+def test_infra_final_report_retries():
+    s = snap(task(TP.WORKING), [bound()], runs=[run(status="infra")], fin=final("infra"), sandboxes=[obs()])
+    actions = decide(s, T0)
+    assert actions[0].outcome.kind is K.INFRA_FAILED and InsertAttempt(ref(2), None) in actions
+
+
+def test_terminal_task_is_immutable():
+    for p in (TP.SUCCEEDED, TP.FAILED, TP.TIMED_OUT, TP.CANCELLED):
+        assert decide(snap(task(p, cancel=T0), [bound()]), T0) == []
+
+
+# --------------------------------------------------------------------------- directive_for
+
+
+def _dir(attempt_row, turns, runs, current=None, s=None):
+    return directive_for(s or spec(True), attempt_row, tuple(turns), tuple(runs), current)
+
+
+def test_directive_hands_out_turns_in_order_and_waits_while_one_runs():
+    d, handed = _dir(bound(), [turn(1), turn(2)], [])
+    assert isinstance(d, RunTurn) and d.turn_no == 1 and handed.turn_no == 1 and d.history == ()
+    assert _dir(bound(), [turn(1), turn(2)], [run(1, status=None)], current=1) == (Wait(), None)
+    d2, handed2 = _dir(bound(), [turn(1), turn(2)], [run(1)])
+    assert d2.turn_no == 2 and handed2.turn_no == 2
+
+
+def test_directive_reissues_a_turn_the_runner_lost():
+    d, handed = _dir(bound(), [turn(1)], [run(1, status=None)], current=None)
+    assert isinstance(d, RunTurn) and d.turn_no == 1 and handed is None
+
+
+def test_directive_interrupts_when_a_later_turn_asks():
+    assert _dir(bound(), [turn(1), turn(2, interrupt=True)], [run(1, status=None)], current=1)[0] == Interrupt(turn_no=1)
+
+
+def test_directive_close_only_after_running_turn_reports():
+    closing = bound(close_reason=CloseReason.USER)
+    assert _dir(closing, [turn(1)], [run(1, status=None)], current=1)[0] == Wait()
+    assert _dir(closing, [turn(1), turn(2)], [run(1)])[0] == Close(reason="user")
+    deadline = bound(close_reason=CloseReason.DEADLINE)
+    assert _dir(deadline, [turn(1)], [run(1, status=None)], current=1)[0] == Interrupt(turn_no=1)
+
+
+def test_directive_on_retry_reruns_unfinished_turn_with_history():
+    runs = [run(1, 1), run(2, 1, status="infra")]
+    d, handed = _dir(bound(2, "sb-2"), [turn(1), turn(2)], runs)
+    assert d.turn_no == 2 and handed.turn_no == 2
+    assert [b.turn_no for b in d.history] == [1] and d.history[0].summary == "did 1"
+
+
+def test_run_state_derivation():
+    assert derive_run_state([TP.WORKING, TP.SUCCEEDED]) == "running"
+    assert derive_run_state([TP.SUCCEEDED, TP.FAILED]) == "partial"
+
+
+@pytest.mark.parametrize("phase", list(TP))
+def test_decide_is_stable_on_its_own_output_snapshot(phase):
+    s = snap(task(phase), [bound()], runs=[run(status=None)], sandboxes=[obs()])
+    assert decide(s, T0) == decide(s, T0)

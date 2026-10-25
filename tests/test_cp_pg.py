@@ -30,11 +30,12 @@ async def _setup(name: str) -> None:
     db = await asyncpg.connect(ADMIN_DSN.rsplit("/", 1)[0] + f"/{name}")
     try:
         await db.execute(SCHEMA.read_text())
-        for role in ("aidlc_api", "aidlc_reconciler", "aidlc_keda"):
+        for role in ("aidlc_api", "aidlc_reconciler", "aidlc_keda", "aidlc_attach"):
             await db.execute(f"ALTER ROLE {role} PASSWORD 'pw'")
         await db.executemany(
-            "INSERT INTO tenant (id, token_sha256, kueue_queue, max_timeout_s) VALUES ($1, $2, $3, 3600)",
-            [(t, hashlib.sha256(tok.encode()).hexdigest(), f"tenant-{t}") for t, tok in TOKENS.items()],
+            """INSERT INTO tenant (id, token_sha256, max_concurrent, max_timeout_s, allow_vendor_keys, terminal_control)
+               VALUES ($1, $2, 2, 14400, $3, $3)""",
+            [(t, hashlib.sha256(tok.encode()).hexdigest(), t == "acme") for t, tok in TOKENS.items()],
         )
     finally:
         await db.close()
@@ -53,6 +54,7 @@ def database() -> dict[str, str]:
         "api": f"postgresql://aidlc_api:pw@{base}/{name}",
         "reconciler": f"postgresql://aidlc_reconciler:pw@{base}/{name}",
         "keda": f"postgresql://aidlc_keda:pw@{base}/{name}",
+        "attach": f"postgresql://aidlc_attach:pw@{base}/{name}",
     }
 
 
@@ -60,7 +62,10 @@ def database() -> dict[str, str]:
 async def clean(database):
     conn = await asyncpg.connect(database["admin"])
     try:
-        await conn.execute("TRUNCATE run, task, attempt, attempt_report, event RESTART IDENTITY CASCADE")
+        await conn.execute(
+            """TRUNCATE run, task, attempt, attempt_report, turn, turn_run, event, attach_ticket, terminal,
+                        terminal_lease, terminal_audit RESTART IDENTITY CASCADE"""
+        )
     finally:
         await conn.close()
     return database
@@ -76,5 +81,12 @@ async def api_pool(clean):
 @pytest.fixture
 async def reconciler_pool(clean):
     pool = await create_pool(clean["reconciler"], min_size=1, max_size=5)
+    yield pool
+    await pool.close()
+
+
+@pytest.fixture
+async def attach_pool(clean):
+    pool = await create_pool(clean["attach"], min_size=1, max_size=5)
     yield pool
     await pool.close()

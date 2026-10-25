@@ -1,9 +1,10 @@
-"""Publishes a succeeded attempt: apply the reported patch onto its base and push aidlc/<task_id>.
+"""Publishes one checkpoint: apply its cumulative patch onto the base it was cut from, commit it on
+the previous checkpoint, and push aidlc/<task_id>.
 
 The commit's tree, parent, message, author, committer and dates all derive from the task and the
-stored report, so the same report always yields the same sha and re-publishing is a no-op push.
-The base is the commit the runner cloned (`report.base_sha`), not the branch tip, so a moved
-`base_ref` cannot change the result or break the patch.
+stored report, so the same checkpoint always yields the same sha and re-publishing is a no-op push.
+The tree is the commit the runner cloned (`base_sha`) plus the patch, not the branch tip, so a moved
+`base_ref` cannot change the result. A checkpoint whose tree equals its parent's makes no commit.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from aidlc.contracts import RepoRef, RunnerReport
+from aidlc.contracts import Checkpoint, RepoRef
 from aidlc.dispatch.domain import work_branch
 
 AUTHOR_NAME = "aidlc-agent"
@@ -35,9 +36,9 @@ def ulid_seconds(ulid: str) -> int:
     return ms // 1000
 
 
-def commit_message(task_key: str, task_id: str, attempt_no: int, summary: str) -> str:
+def commit_message(task_key: str, task_id: str, label: str, summary: str) -> str:
     body = summary.strip() or "No summary reported."
-    return f"aidlc: {task_key}\n\n{body}\n\nAidlc-Task: {task_id}\nAidlc-Attempt: {attempt_no}\n"
+    return f"aidlc: {task_key} ({label})\n\n{body}\n\nAidlc-Task: {task_id}\nAidlc-Checkpoint: {label}\n"
 
 
 @dataclass(frozen=True)
@@ -45,20 +46,27 @@ class Publisher:
     git_url: str
     push_token: str
 
-    async def publish(self, task_id: str, task_key: str, attempt_no: int, repo: RepoRef, report: RunnerReport) -> str:
-        return await asyncio.to_thread(self._publish, task_id, task_key, attempt_no, repo, report)
+    async def publish(
+        self, task_id: str, task_key: str, label: str, repo: RepoRef, report: Checkpoint, summary: str, parent: str | None
+    ) -> str:
+        """`label` names the checkpoint ("turn 2", "final"). `parent` None = the checkpoint's own base."""
+        return await asyncio.to_thread(self._publish, task_id, task_key, label, repo, report, summary, parent)
 
-    def _publish(self, task_id: str, task_key: str, attempt_no: int, repo: RepoRef, report: RunnerReport) -> str:
+    def _publish(
+        self, task_id: str, task_key: str, label: str, repo: RepoRef, report: Checkpoint, summary: str, parent: str | None
+    ) -> str:
         url = f"{self.git_url.rstrip('/')}/{repo.name}.git"
         with tempfile.TemporaryDirectory(prefix="aidlc-publish-") as tmp:
             git = _Git(Path(tmp), self.push_token)
             git("init", "-q", "--bare", ".")
             git("fetch", "-q", url, f"+refs/heads/{repo.base_ref}:refs/aidlc/base")
             base = report.base_sha or git("rev-parse", "refs/aidlc/base").strip()
-            if not git.has_commit(base):
+            parent = parent or base
+            if not (git.has_commit(base) and git.has_commit(parent)):
                 git("fetch", "-q", url, "+refs/heads/*:refs/aidlc/all/*")
-                if not git.has_commit(base):
-                    raise PublishError(f"base commit {base} is not on {url}")
+                for rev in (base, parent):
+                    if not git.has_commit(rev):
+                        raise PublishError(f"commit {rev} is not on {url}")
 
             index = {"GIT_INDEX_FILE": str(Path(tmp) / "publish.index")}
             git("read-tree", base, env=index)
@@ -69,6 +77,9 @@ class Publisher:
                 if applied.returncode != 0:
                     raise PublishError(f"patch does not apply onto {base}: {applied.stderr.strip()[-500:]}")
             tree = git("write-tree", env=index).strip()
+            if tree == git("rev-parse", f"{parent}^{{tree}}").strip():
+                git("push", "-q", "--force", url, f"{parent}:refs/heads/{work_branch(task_id)}")
+                return parent
 
             date = f"{ulid_seconds(task_id)} +0000"
             identity = {
@@ -79,8 +90,8 @@ class Publisher:
                 "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
                 "GIT_COMMITTER_DATE": date,
             }
-            message = commit_message(task_key, task_id, attempt_no, report.summary)
-            sha = git("commit-tree", tree, "-p", base, env=identity, stdin=message).strip()
+            message = commit_message(task_key, task_id, label, summary)
+            sha = git("commit-tree", tree, "-p", parent, env=identity, stdin=message).strip()
             # The publisher is the only writer of aidlc/* branches, so forcing is safe and makes a
             # stray ref converge to the reported work.
             git("push", "-q", "--force", url, f"{sha}:refs/heads/{work_branch(task_id)}")
