@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -466,3 +468,35 @@ async def test_drive_reports_a_vendor_refusal_as_blocked_only_on_a_plan(tmp_path
     assert blocked.blocker.resets_at is not None
     company = await turn(ctx(workspace=tmp_path, home=tmp_path))
     assert (company.status, company.blocker) == ("agent_failed", None)
+
+
+def _stub_run(tmp_path: Path, mode: str, profile: str, credential: Path) -> dict:
+    out = subprocess.run([sys.executable, "-m", "aidlc.runner.stub_cli", "-p", "go", "--stub-mode", mode, "--slug", "s",
+                          "--turn", "1", "--subscription", profile, "--credential", str(credential)],
+                         cwd=tmp_path, capture_output=True, text=True, check=False)
+    return [json.loads(line) for line in out.stdout.splitlines()][-1]
+
+
+def test_the_stub_vendor_clears_a_limit_after_it_resets_and_a_401_after_a_new_sign_in(tmp_path):
+    from aidlc.runner import stub_cli
+
+    home = tmp_path / "home"
+    cred = home / ".stub" / "credentials.json"
+    stub_cli.write_private(cred, json.dumps({"token": "sk-ant-oat-FAKE-1"}))
+    first = _stub_run(tmp_path, "401", "none", cred)
+    assert first["api_error_status"] == 401
+    assert _stub_run(tmp_path, "401", "none", cred)["api_error_status"] == 401, "the same refused sign-in"
+    stub_cli.write_private(cred, json.dumps({"token": "sk-ant-oat-FAKE-2"}))
+    assert _stub_run(tmp_path, "401", "none", cred)["is_error"] is False, "a new sign-in clears it"
+    assert "sk-ant-oat-FAKE" not in (cred.parent / "vendor.json").read_text()
+
+    limited = _stub_run(tmp_path, "limit", "none", cred)
+    resets = limited["result"].rsplit(" ", 1)[1]
+    assert limited["api_error_status"] == 429
+    again = _stub_run(tmp_path, "limit", "none", cred)
+    if again["is_error"]:
+        assert again["result"].endswith(resets), "the same window until it resets"
+    deadline = datetime.fromisoformat(resets).timestamp() + 1
+    while time.time() < deadline:
+        time.sleep(0.2)
+    assert _stub_run(tmp_path, "limit", "none", cred)["is_error"] is False, "the turn runs once the limit reset"

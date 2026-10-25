@@ -12,6 +12,7 @@ in-session, never-stored one (a Claude stand-in) that the owner signs in to at t
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -86,16 +87,48 @@ def rotate(credential: Path) -> None:
 
 
 def vendor_refusal(args: argparse.Namespace, session_id: str) -> dict | None:
-    """Claude's own shapes for a refused sign-in and a spent plan (docs/research/subscriptions/claude-code.md)."""
-    expired = args.stub_mode == "401" or (args.subscription and not signed_in(Path(args.credential), args.subscription))
-    if expired:
-        return result(session_id, is_error=True, text="Failed to authenticate. API Error: 401 OAuth token has expired",
-                      api_error_status=401)
+    """Claude's own shapes for a refused sign-in and a spent plan (docs/research/subscriptions/claude-code.md).
+
+    On a subscription the stub's vendor remembers each turn it refused, next to the credential, so a re-handed turn
+    meets the vendor as it is now: a limit that has reset, or a sign-in other than the one it refused."""
+    credential = Path(args.credential) if args.credential else None
+    if args.subscription and not signed_in(credential, args.subscription):
+        return expired_result(session_id)
+    memory = credential.with_name("vendor.json") if credential is not None else None
+    seen = _recall(memory)
+    key = f"{args.slug}:{args.turn}"
+    if args.stub_mode == "401":
+        login = hashlib.sha256(credential.read_bytes()).hexdigest() if credential is not None else None
+        if memory is None or seen.get(key, {}).get("refused", login) == login:
+            _remember(memory, seen, key, {"refused": login})
+            return expired_result(session_id)
     if args.stub_mode == "limit":
-        resets = (datetime.now(UTC) + timedelta(seconds=LIMIT_RESET_S)).isoformat(timespec="seconds")
-        return result(session_id, is_error=True, text=f"You've hit your session limit · resets {resets}",
-                      api_error_status=429)
+        now = datetime.now(UTC)
+        resets = datetime.fromisoformat(seen[key]["resets_at"]) if "resets_at" in seen.get(key, {}) else None
+        if resets is None:
+            resets = now + timedelta(seconds=LIMIT_RESET_S)
+            _remember(memory, seen, key, {"resets_at": resets.isoformat(timespec="seconds")})
+        if memory is None or now < resets:
+            return result(session_id, is_error=True, api_error_status=429,
+                          text=f"You've hit your session limit · resets {resets.isoformat(timespec='seconds')}")
     return None
+
+
+def expired_result(session_id: str) -> dict:
+    return result(session_id, is_error=True, text="Failed to authenticate. API Error: 401 OAuth token has expired",
+                  api_error_status=401)
+
+
+def _recall(memory: Path | None) -> dict:
+    try:
+        return json.loads(memory.read_text()) if memory is not None else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _remember(memory: Path | None, seen: dict, key: str, fact: dict) -> None:
+    if memory is not None:
+        write_private(memory, json.dumps({**seen, key: fact}))
 
 
 def files_for(slug: str, turn: int) -> dict[str, str]:
