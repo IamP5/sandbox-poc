@@ -1,0 +1,49 @@
+# Two namespaces. Control plane and sandboxes never share one.
+# PoC: one sandbox namespace, one Kueue LocalQueue per tenant.
+# Prod: one sandbox namespace per tenant (aidlc-sbx-<tenant>), same manifests templated.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidlc-system
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidlc-sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    aidlc.io/role: sandboxes
+---
+# Zero-RBAC identity for every sandbox pod. No RoleBinding references it, token never mounted.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-runner
+  namespace: aidlc-sandboxes
+automountServiceAccountToken: false
+---
+# Backstop independent of Kueue: even a buggy reconciler cannot flood the namespace.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sandbox-ceiling
+  namespace: aidlc-sandboxes
+spec:
+  hard:
+    count/jobs.batch: "200"
+    count/secrets: "250"
+    requests.cpu: "6"
+    requests.memory: 12Gi
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: sandbox-defaults
+  namespace: aidlc-sandboxes
+spec:
+  limits:
+    - type: Container
+      max: { cpu: "4", memory: 8Gi, ephemeral-storage: 10Gi }

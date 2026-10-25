@@ -1,0 +1,65 @@
+# Exactly what JobBackend.render_job() emits for the task above. No field here is caller-controllable except via profile.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: run-k3q9x2m7p4ab-orders          # deterministic: duplicate create => 409 => success
+  namespace: tenant-demo
+  labels: &labels
+    aidlc.io/managed: "true"
+    aidlc.io/role: sandbox
+    aidlc.io/task-uid: 7b1c0f52-0000-0000-0000-000000000000   # CR uid; observe_all() keys on this, not the name
+    aidlc.io/egress: none
+  ownerReferences:                        # CR delete (retention GC) cascades to Job and input Secret
+  - {apiVersion: agents.aidlc.io/v1alpha1, kind: AgentTask, name: run-k3q9x2m7p4ab-orders, uid: 7b1c0f52-0000-0000-0000-000000000000, controller: true, blockOwnerDeletion: true}
+spec:
+  backoffLimit: 2                         # profile.infra_retries: pod crash / OOM / node loss
+  activeDeadlineSeconds: 360              # BACKSTOP = startup 120 + timeout 120 + grace 120. Precise timeout is the reconciler's.
+  ttlSecondsAfterFinished: 3600           # reconciler copies the result into the CR long before this
+  podFailurePolicy:
+    rules:
+    - action: FailJob                     # agent-level outcomes are not infra: never re-run (and re-bill) them
+      onExitCodes: {containerName: runner, operator: In, values: [64, 65]}
+    - action: Ignore                      # eviction/preemption does not burn backoffLimit
+      onPodConditions: [{type: DisruptionTarget}]
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      restartPolicy: Never
+      serviceAccountName: sandbox-noop
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # runtimeClassName: gvisor           # iff profile.runtime_class (prod; optional PoC unit U10)
+      nodeSelector: {sandbox.aidlc.io/pool: agents}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+        # hostUsers: false                 # prod where kernel >= 6.3; Docker Desktop 5.15 likely rejects it
+      containers:
+      - name: runner
+        image: aidlc-agent-runner:poc
+        command: [python, -m, runner.runner]
+        resources:
+          requests: {cpu: 250m, memory: 512Mi}
+          limits: {cpu: "1", memory: 2Gi, ephemeral-storage: 4Gi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        terminationMessagePath: /dev/termination-log     # result channel: ResultEnvelope, <= 4096 bytes
+        terminationMessagePolicy: File
+        env:
+        - {name: HOME, value: /home/agent}
+        volumeMounts:
+        - {name: input, mountPath: /input, readOnly: true}
+        - {name: workspace, mountPath: /workspace}
+        - {name: tmp, mountPath: /tmp}
+        - {name: home, mountPath: /home/agent}
+      volumes:
+      - {name: input, secret: {secretName: run-k3q9x2m7p4ab-orders-input, defaultMode: 0440}}   # TaskInput json incl. task token
+      - {name: workspace, emptyDir: {sizeLimit: 4Gi}}
+      - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 256Mi}}
+      - {name: home, emptyDir: {sizeLimit: 512Mi}}

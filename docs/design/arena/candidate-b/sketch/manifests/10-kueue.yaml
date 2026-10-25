@@ -1,0 +1,64 @@
+# Kueue 0.20.x owns the waiting line: which suspended attempt Job runs next.
+# One ClusterQueue per tenant (its concurrency + resource quota), all in one cohort so an
+# idle tenant's quota can be borrowed. The `pods` resource gives a plain "max concurrent
+# tasks" count per tenant (1 pod per Job). VERIFY on kind in build unit 0, together with the
+# served apiVersion (v1beta1 shown; if 0.20 serves v1beta2, `cohort` becomes `cohortName`).
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: agents-pool
+spec:
+  nodeLabels:
+    sandbox.aidlc.io/pool: agents   # Kueue injects this nodeSelector at admission
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: cq-acme
+spec:
+  cohort: aidlc-agents
+  namespaceSelector:
+    matchLabels: { aidlc.io/role: sandboxes }
+  queueingStrategy: BestEffortFIFO
+  preemption:
+    reclaimWithinCohort: Any          # a tenant gets its nominal quota back from borrowers
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, pods]
+      flavors:
+        - name: agents-pool
+          resources:
+            - { name: cpu,    nominalQuota: "2",   borrowingLimit: "2" }
+            - { name: memory, nominalQuota: 4Gi,   borrowingLimit: 4Gi }
+            - { name: pods,   nominalQuota: 2,     borrowingLimit: 2 }    # max concurrent tasks
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: cq-globex
+spec:
+  cohort: aidlc-agents
+  namespaceSelector:
+    matchLabels: { aidlc.io/role: sandboxes }
+  preemption: { reclaimWithinCohort: Any, withinClusterQueue: Never }
+  resourceGroups:
+    - coveredResources: [cpu, memory, pods]
+      flavors:
+        - name: agents-pool
+          resources:
+            - { name: cpu,    nominalQuota: "1" }
+            - { name: memory, nominalQuota: 2Gi }
+            - { name: pods,   nominalQuota: 1 }
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata: { name: tenant-acme, namespace: aidlc-sandboxes }
+spec: { clusterQueue: cq-acme }
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata: { name: tenant-globex, namespace: aidlc-sandboxes }
+spec: { clusterQueue: cq-globex }
+# Note on preemption: a preempted attempt is re-suspended by Kueue (phase goes back to
+# PENDING_ADMISSION), its pod is killed, and activeDeadlineSeconds restarts on resume. The
+# runner restarts from base on the same branch; push is force-with-lease. No DB-side handling.

@@ -1,0 +1,56 @@
+# Sandbox egress: DNS + gateway + ingest. Nothing else (no internet, no apiserver, no
+# metadata, no other pods). Ingress: none. kindnet enforces this (verified in decisions.tsv).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: sandbox-lockdown, namespace: aidlc-sandboxes }
+spec:
+  podSelector: {}                 # every pod in the namespace
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: aidlc-system } }
+          podSelector: { matchLabels: { app: agent-gateway } }
+      ports: [{ protocol: TCP, port: 8080 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: aidlc-system } }
+          podSelector: { matchLabels: { app: dispatch-api } }
+      ports: [{ protocol: TCP, port: 8081 }]
+---
+# Ingest port reachable only from sandboxes; public port from anywhere (NodePort).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: dispatch-api-ingress, namespace: aidlc-system }
+spec:
+  podSelector: { matchLabels: { app: dispatch-api } }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ protocol: TCP, port: 8080 }]
+    - from: [{ namespaceSelector: { matchLabels: { aidlc.io/role: sandboxes } } }]
+      ports: [{ protocol: TCP, port: 8081 }]
+---
+# Gateway: ingress only from sandboxes; egress to git-server, DNS, and the public internet
+# minus RFC1918/link-local (L3/L4 only on kindnet; FQDN pinning is a prod item).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: agent-gateway, namespace: aidlc-system }
+spec:
+  podSelector: { matchLabels: { app: agent-gateway } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ namespaceSelector: { matchLabels: { aidlc.io/role: sandboxes } } }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: git-server } } }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+      ports: [{ protocol: TCP, port: 443 }]

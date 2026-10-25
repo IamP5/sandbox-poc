@@ -1,0 +1,32 @@
+# Single source of truth for sandbox lanes.
+#   - dispatch-api loads it (ConfigMap) to validate tasks and pick the ticket stream.
+#   - deploy/render_profiles.py renders one ScaledJob per entry (k8s/30-scaledjob-standard.yaml
+#     is the rendered output for `standard`). Never hand-edit a rendered ScaledJob.
+# Everything here is per-lane because a KEDA Job is built from a static template before any
+# task is known: per-task values (resources, runtime, max deadline) cannot reach the pod spec.
+
+profiles:
+  standard:
+    image: aidlc/agent-runner:dev
+    max_timeout_s: 1800        # task limits.timeout_s must be <= this
+    claim_slack_s: 120         # Job activeDeadlineSeconds = max_timeout_s + claim_slack_s
+    max_concurrency: 4         # ScaledJob maxReplicaCount; sized for 2 kind workers
+    queue_ttl_s: 3600
+    agent_kinds: [stub, claude]
+    runtime_class: null        # U9 sets "gvisor"; prod: required, enforced by admission
+    host_users: true           # false needs kernel >= 6.3 + idmap mounts; Docker Desktop is 5.15
+    resources:
+      requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 1Gi}
+      limits:   {cpu: "2",  memory: 2Gi,   ephemeral-storage: 4Gi}
+
+  # Example of a second lane (not in the PoC): heavier builds, gVisor, longer deadline.
+  # large-gvisor:
+  #   image: aidlc/agent-runner:dev
+  #   max_timeout_s: 7200
+  #   claim_slack_s: 120
+  #   max_concurrency: 2
+  #   queue_ttl_s: 7200
+  #   agent_kinds: [claude]
+  #   runtime_class: gvisor
+  #   host_users: true
+  #   resources: {requests: {cpu: "1", memory: 2Gi}, limits: {cpu: "4", memory: 8Gi, ephemeral-storage: 20Gi}}

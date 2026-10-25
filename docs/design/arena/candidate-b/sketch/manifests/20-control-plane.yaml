@@ -1,0 +1,117 @@
+# Postgres (PoC: single pod, emptyDir is NOT acceptable because crash-recovery tests restart
+# pods; use a 1Gi PVC from kind's local-path provisioner). Prod: managed Postgres.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: postgres, namespace: aidlc-system }
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17.6
+          envFrom: [{ secretRef: { name: postgres-superuser } }]
+          ports: [{ containerPort: 5432 }]
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: aidlc-system }
+spec: { selector: { app: postgres }, ports: [{ port: 5432 }] }
+---
+# dispatch-api: public :8080 + ingest :8081. Stateless, 2 replicas. Never talks to k8s
+# (automountServiceAccountToken: false is the proof).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: dispatch-api, namespace: aidlc-system }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: dispatch-api } }
+  template:
+    metadata: { labels: { app: dispatch-api } }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: api
+          image: aidlc/dispatch:poc
+          args: [api]
+          ports: [{ name: public, containerPort: 8080 }, { name: ingest, containerPort: 8081 }]
+          env:
+            - { name: DB_URL_API,    valueFrom: { secretKeyRef: { name: db-roles, key: api } } }
+            - { name: DB_URL_INGEST, valueFrom: { secretKeyRef: { name: db-roles, key: ingest } } }
+            - name: LLM_ENABLED                  # "is the real-agent mode available?"
+              valueFrom: { secretKeyRef: { name: llm-provider, key: enabled, optional: true } }
+          volumeMounts: [{ name: grant-pub, mountPath: /etc/aidlc/grant-pub, readOnly: true }]
+      volumes:
+        - { name: grant-pub, secret: { secretName: grant-signing-key, items: [{ key: public.pem, path: public.pem }] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: dispatch-api, namespace: aidlc-system }
+spec:
+  type: NodePort
+  selector: { app: dispatch-api }
+  ports: [{ name: public, port: 8080, nodePort: 30080 }]   # kind maps 30080 -> host :8080
+---
+apiVersion: v1
+kind: Service
+metadata: { name: dispatch-ingest, namespace: aidlc-system }
+spec:
+  selector: { app: dispatch-api }
+  ports: [{ name: ingest, port: 8081 }]
+---
+# dispatch-reconciler: the only k8s writer. replicas 1 + Postgres advisory lock (a 2nd
+# replica would idle as hot standby; duplicates would be harmless anyway).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: dispatch-reconciler, namespace: aidlc-system }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: dispatch-reconciler } }
+  template:
+    metadata: { labels: { app: dispatch-reconciler } }
+    spec:
+      serviceAccountName: dispatch-reconciler
+      containers:
+        - name: reconciler
+          image: aidlc/dispatch:poc
+          args: [reconciler]
+          env:
+            - { name: DB_URL, valueFrom: { secretKeyRef: { name: db-roles, key: reconciler } } }
+            - { name: SANDBOX_NAMESPACE, value: aidlc-sandboxes }
+            - { name: GATEWAY_URL, value: "http://agent-gateway.aidlc-system.svc:8080" }
+            - { name: INGEST_URL,  value: "http://dispatch-ingest.aidlc-system.svc:8081" }
+          volumeMounts: [{ name: grant-key, mountPath: /etc/aidlc/grant-key, readOnly: true }]
+      volumes:
+        - { name: grant-key, secret: { secretName: grant-signing-key, items: [{ key: private.pem, path: private.pem }] } }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: dispatch-reconciler, namespace: aidlc-system }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: dispatch-reconciler, namespace: aidlc-sandboxes }
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, get, list, watch, delete, patch]   # patch: finalizer removal only
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, get, delete]                       # no list/watch: cannot read other secrets in bulk
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list]                                 # termination message on terminal transitions
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: dispatch-reconciler, namespace: aidlc-sandboxes }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: dispatch-reconciler }
+subjects: [{ kind: ServiceAccount, name: dispatch-reconciler, namespace: aidlc-system }]

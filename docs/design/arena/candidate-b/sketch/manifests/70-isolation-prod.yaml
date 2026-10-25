@@ -1,0 +1,32 @@
+# Isolation layers that are profile-gated. PoC applies the RuntimeClass only if the gVisor
+# spike (build unit 9) passes on kind arm64. Prod applies all of it.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: { name: gvisor }
+handler: runsc
+scheduling:
+  nodeSelector: { sandbox.aidlc.io/pool: agents }
+  tolerations: [{ key: sandbox.aidlc.io/pool, operator: Equal, value: agents, effect: NoSchedule }]
+---
+# Prod: no pod in a sandbox namespace runs without gVisor/Kata, whoever created it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: sandbox-requires-sandboxed-runtime }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector: { matchLabels: { aidlc.io/role: sandboxes } }
+    resourceRules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods] }
+  validations:
+    - expression: "has(object.spec.runtimeClassName) && object.spec.runtimeClassName in ['gvisor', 'kata-clh', 'kata-fc']"
+      message: "sandbox pods must use a sandboxed RuntimeClass"
+    - expression: "!has(object.spec.automountServiceAccountToken) || object.spec.automountServiceAccountToken == false"
+      message: "sandbox pods must not mount a service account token"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: sandbox-requires-sandboxed-runtime }
+spec:
+  policyName: sandbox-requires-sandboxed-runtime
+  validationActions: [Deny]

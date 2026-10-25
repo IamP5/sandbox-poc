@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: profiles, namespace: aidlc-system}
+data:
+  profiles.yaml: |
+    by_name:
+      default:                       # PoC: stub only, no egress beyond git
+        name: default
+        image: aidlc-agent-runner:poc
+        egress: none
+        allowed_agents: [stub]
+        max_timeout_seconds: 600
+        startup_timeout_seconds: 120
+        infra_retries: 2
+      claude:                        # enabled when the llm gateway has a key; trusted egress
+        name: claude
+        image: aidlc-agent-runner:poc
+        egress: trusted
+        allowed_agents: [claude]
+        max_timeout_seconds: 3600
+        resources: {cpu_limit: "2", memory_limit: 4Gi}
+      # sandboxed:                   # prod / optional PoC unit: same profile + runtime_class: gvisor
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dispatch-api, namespace: aidlc-system}
+spec:
+  replicas: 2                        # stateless; HPA on CPU. No leader election, no local state.
+  selector: {matchLabels: {app: dispatch-api}}
+  template:
+    metadata: {labels: {app: dispatch-api}}
+    spec:
+      serviceAccountName: dispatch-api
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: api
+        image: aidlc-dispatch:poc
+        command: [uvicorn, "aidlc_dispatch.api:create_app", --factory, --host, 0.0.0.0, --port, "8080"]
+        ports: [{containerPort: 8080}]
+        env:
+        - {name: PROFILES_PATH, value: /etc/aidlc/profiles.yaml}
+        - {name: API_TOKENS_FILE, value: /etc/aidlc-auth/tokens.yaml}   # PoC: bearer token -> tenant. Prod: OIDC.
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+        volumeMounts:
+        - {name: profiles, mountPath: /etc/aidlc}
+        - {name: auth, mountPath: /etc/aidlc-auth, readOnly: true}
+        readinessProbe: {httpGet: {path: /healthz, port: 8080}}
+      volumes:
+      - {name: profiles, configMap: {name: profiles}}
+      - {name: auth, secret: {secretName: api-tokens}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dispatch-api, namespace: aidlc-system}
+spec:
+  selector: {app: dispatch-api}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dispatch-reconciler, namespace: aidlc-system}
+spec:
+  replicas: 1                        # 2 is safe (idempotent writes), 1 is enough. Soft cap may overshoot by a tick with 2.
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: dispatch-reconciler}}
+  template:
+    metadata: {labels: {app: dispatch-reconciler}}
+    spec:
+      serviceAccountName: dispatch-reconciler
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: reconciler
+        image: aidlc-dispatch:poc
+        command: [python, -m, aidlc_dispatch.reconciler]
+        env:
+        - {name: PROFILES_PATH, value: /etc/aidlc/profiles.yaml}
+        - {name: MAX_RUNNING_GLOBAL, value: "6"}
+        - {name: MAX_RUNNING_PER_TENANT, value: "4"}
+        - name: TASK_TOKEN_SIGNING_KEY
+          valueFrom: {secretKeyRef: {name: task-token-signing-key, key: key}}
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true}
+        volumeMounts:
+        - {name: profiles, mountPath: /etc/aidlc}
+      volumes:
+      - {name: profiles, configMap: {name: profiles}}

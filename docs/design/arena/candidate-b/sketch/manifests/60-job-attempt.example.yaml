@@ -1,0 +1,86 @@
+# Rendered output of k8s_job.render_job() + render_secret() for task 01jbx3k9q2w8e5r7t6y4u1i0p9,
+# attempt 1, tenant acme, profile poc-runc. Review artifact: the code is the source of truth.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: t-01jbx3k9q2w8e5r7t6y4u1i0p9-a1          # AttemptRef.name: THE dedup key
+  namespace: aidlc-sandboxes
+  labels:
+    aidlc.io/managed: "true"
+    aidlc.io/task-id: 01jbx3k9q2w8e5r7t6y4u1i0p9
+    aidlc.io/attempt: "1"
+    aidlc.io/tenant: acme
+    kueue.x-k8s.io/queue-name: tenant-acme       # Kueue admits by flipping suspend
+  finalizers: [aidlc.io/outcome-recorded]        # k8s cannot GC this Job before the DB has the outcome
+spec:
+  suspend: true
+  backoffLimit: 0                                # retries are new attempts (new names), owned by the reconciler
+  podFailurePolicy:
+    rules:
+      - action: Ignore                           # node drain / preemption: re-run the pod, same attempt
+        onPodConditions: [{ type: DisruptionTarget }]
+  activeDeadlineSeconds: 3600                    # hard timeout; clock starts at admission (resets on resume)
+  ttlSecondsAfterFinished: 3600                  # debuggability window; finalizer still guards the outcome
+  template:
+    metadata:
+      labels:
+        aidlc.io/sandbox: "true"
+        aidlc.io/task-id: 01jbx3k9q2w8e5r7t6y4u1i0p9
+    spec:
+      restartPolicy: Never
+      serviceAccountName: sandbox-runner
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # runtimeClassName: gvisor                 # profile poc-gvisor / prod-gvisor
+      terminationGracePeriodSeconds: 30
+      tolerations:
+        - { key: sandbox.aidlc.io/pool, operator: Equal, value: agents, effect: NoSchedule }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+        # hostUsers: false                       # prod (kernel >= 6.3); the kind VM runs 5.15
+      containers:
+        - name: runner
+          image: aidlc/agent-runner:poc
+          imagePullPolicy: IfNotPresent           # kind: `kind load docker-image`
+          env:
+            - { name: GATEWAY_URL, value: "http://agent-gateway.aidlc-system.svc:8080" }
+            - { name: INGEST_URL,  value: "http://dispatch-ingest.aidlc-system.svc:8081" }
+            - { name: AIDLC_DIGEST_PATH, value: /dev/termination-log }
+            - { name: HOME, value: /home/agent }
+          resources:
+            requests: { cpu: 500m, memory: 1Gi, ephemeral-storage: 1Gi }
+            limits:   { cpu: "2",  memory: 2Gi, ephemeral-storage: 4Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File          # NOT FallbackToLogsOnError: logs are untrusted agent output
+          volumeMounts:
+            - { name: input, mountPath: /etc/aidlc, readOnly: true }
+            - { name: workspace, mountPath: /workspace }
+            - { name: home, mountPath: /home/agent }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: input
+          secret: { secretName: t-01jbx3k9q2w8e5r7t6y4u1i0p9-a1, defaultMode: 0440 }
+        - { name: workspace, emptyDir: { sizeLimit: 4Gi } }
+        - { name: home, emptyDir: { sizeLimit: 512Mi } }
+        - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 256Mi } }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: t-01jbx3k9q2w8e5r7t6y4u1i0p9-a1
+  namespace: aidlc-sandboxes
+  labels: { aidlc.io/managed: "true", aidlc.io/task-id: 01jbx3k9q2w8e5r7t6y4u1i0p9 }
+  ownerReferences:
+    - { apiVersion: batch/v1, kind: Job, name: t-01jbx3k9q2w8e5r7t6y4u1i0p9-a1, uid: "<job uid>", blockOwnerDeletion: false }
+type: Opaque
+stringData:
+  task.json: '{"v":1,"task_id":"01jbx3k9q2w8e5r7t6y4u1i0p9","attempt_no":1,"repo":{"url":"demo","base_ref":"main"},"work_branch":"aidlc/01jbx3k9q2w8e5r7t6y4u1i0p9","instruction":"Implement unit orders [stub:sleep=20]","agent":{"kind":"stub"},"soft_deadline_s":3540}'
+  grant: "<ed25519-signed AttemptGrant>"

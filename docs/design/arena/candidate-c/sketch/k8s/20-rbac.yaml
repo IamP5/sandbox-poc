@@ -1,0 +1,54 @@
+# Two identities, split by what they may do to the world. API compromise must not yield sandbox creation or Secret access.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: dispatch-api, namespace: aidlc-system}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: dispatch-reconciler, namespace: aidlc-system}
+---
+# API: create/read/cancel tasks, read logs. Bound per tenant namespace (RoleBinding), never cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: dispatch-api}
+rules:
+- {apiGroups: [agents.aidlc.io], resources: [agenttasks], verbs: [get, list, watch, create, patch]}   # patch = spec.cancel only (CEL)
+- {apiGroups: [""], resources: [pods], verbs: [get, list]}
+- {apiGroups: [""], resources: [pods/log], verbs: [get]}
+---
+# Reconciler read side: whole-cluster list/watch so one tick is three calls total.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: dispatch-reconciler-read}
+rules:
+- {apiGroups: [agents.aidlc.io], resources: [agenttasks], verbs: [get, list, watch]}
+- {apiGroups: [batch], resources: [jobs], verbs: [get, list, watch]}
+- {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+---
+# Reconciler write side: per tenant namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: dispatch-reconciler-write}
+rules:
+- {apiGroups: [agents.aidlc.io], resources: [agenttasks/status], verbs: [update, patch]}
+- {apiGroups: [agents.aidlc.io], resources: [agenttasks], verbs: [delete]}
+- {apiGroups: [batch], resources: [jobs], verbs: [create, delete]}
+- {apiGroups: [""], resources: [secrets], verbs: [create]}      # create-only: it can mint inputs, not read any Secret back
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: dispatch-reconciler-read}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dispatch-reconciler-read}
+subjects: [{kind: ServiceAccount, name: dispatch-reconciler, namespace: aidlc-system}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: dispatch-reconciler-write, namespace: tenant-demo}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dispatch-reconciler-write}
+subjects: [{kind: ServiceAccount, name: dispatch-reconciler, namespace: aidlc-system}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: dispatch-api, namespace: tenant-demo}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: dispatch-api}
+subjects: [{kind: ServiceAccount, name: dispatch-api, namespace: aidlc-system}]

@@ -1,0 +1,26 @@
+# Control plane and sandboxes live in separate namespaces so RBAC, PSS, and NetworkPolicy
+# can be asymmetric. aidlc-sandboxes holds NO Secrets at all (checked in build unit U7).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidlc-system
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidlc-sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# Zero-RBAC identity for sandbox pods. Its token is never automounted; the only token a pod
+# ever sees is a projected one with audience dispatch.aidlc.io, mounted into the claim
+# init container only. kube-apiserver rejects that audience, and the SA has no bindings anyway.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-runner
+  namespace: aidlc-sandboxes
+automountServiceAccountToken: false

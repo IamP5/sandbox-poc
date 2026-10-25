@@ -1,0 +1,34 @@
+# PROD hardening (and optional PoC unit U10 if the kind cluster is rebuilt with runsc mounted). Not applied in the day-one PoC.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: gvisor}
+handler: runsc
+scheduling:
+  nodeSelector: {sandbox.aidlc.io/pool: agents}
+  tolerations: [{key: sandbox.aidlc.io/pool, operator: Equal, value: agents, effect: NoSchedule}]   # prod: dedicated tainted pool
+---
+# Make "no sandboxed runtime" unrepresentable even if render_job() or a human gets it wrong.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: sandbox-pods-need-sandboxed-runtime}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules: [{apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods]}]
+  matchConditions:
+  - name: is-sandbox
+    expression: "has(object.metadata.labels) && 'aidlc.io/role' in object.metadata.labels && object.metadata.labels['aidlc.io/role'] == 'sandbox'"
+  validations:
+  - expression: "has(object.spec.runtimeClassName) && object.spec.runtimeClassName in ['gvisor', 'kata-qemu', 'kata-clh']"
+    message: "sandbox pods must use a sandboxed RuntimeClass"
+  - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+    message: "hostNetwork is forbidden"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: sandbox-pods-need-sandboxed-runtime}
+spec:
+  policyName: sandbox-pods-need-sandboxed-runtime
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchExpressions: [{key: aidlc.io/tenant, operator: Exists}]}

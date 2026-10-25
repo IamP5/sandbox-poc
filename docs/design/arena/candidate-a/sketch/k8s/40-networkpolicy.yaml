@@ -1,0 +1,70 @@
+# kindnet enforces these (verified on this cluster: a deny-egress policy blocked a labeled pod).
+# Sandboxes: no ingress at all; egress only to DNS, dispatch-api :8081, llm-gateway, git-daemon.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: aidlc-sandboxes}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-egress-allow, namespace: aidlc-sandboxes}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: agent-sandbox}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}
+          podSelector: {matchLabels: {app: dispatch-api}}
+      ports: [{protocol: TCP, port: 8081}]          # internal port only; never the public one
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}
+          podSelector: {matchLabels: {app: llm-gateway}}
+      ports: [{protocol: TCP, port: 8080}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}
+          podSelector: {matchLabels: {app: git-daemon}}
+      ports: [{protocol: TCP, port: 9418}]
+    # prod: + egress-proxy (FQDN allowlist: package registries, git host) instead of git-daemon
+---
+# Control plane side: Redis reachable only from dispatch-api and the KEDA operator.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: redis-ingress, namespace: aidlc-system}
+spec:
+  podSelector: {matchLabels: {app: redis}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: dispatch-api}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}
+      ports: [{protocol: TCP, port: 6379}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: postgres-ingress, namespace: aidlc-system}
+spec:
+  podSelector: {matchLabels: {app: postgres}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: dispatch-api}}}]
+      ports: [{protocol: TCP, port: 5432}]
+---
+# dispatch-api :8081 accepts sandboxes and the gateway; :8080 accepts anyone (NodePort).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: dispatch-api-ingress, namespace: aidlc-system}
+spec:
+  podSelector: {matchLabels: {app: dispatch-api}}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: 8080}]
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-sandboxes}}
+        - podSelector: {matchLabels: {app: llm-gateway}}
+      ports: [{protocol: TCP, port: 8081}]

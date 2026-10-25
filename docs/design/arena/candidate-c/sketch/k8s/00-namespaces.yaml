@@ -1,0 +1,45 @@
+# Control plane lives in aidlc-system. Each tenant gets one namespace holding its AgentTasks, input Secrets, Jobs and pods.
+# PSS "restricted" is enforced by the built-in admission controller, so it works on kind and cannot be bypassed by a bad render_job().
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidlc-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-demo
+  labels:
+    aidlc.io/tenant: demo
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# Hard backstop under the planner's soft cap. Counts non-terminal pods only. NOT the concurrency policy (see DESIGN: quota is
+# enforced at pod creation, after the Job's activeDeadline clock has started; Kueue replaces the soft cap in prod).
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: sandbox-quota, namespace: tenant-demo}
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: "6"
+    requests.memory: 12Gi
+    limits.memory: 24Gi
+    secrets: "100"
+---
+apiVersion: v1
+kind: LimitRange
+metadata: {name: sandbox-defaults, namespace: tenant-demo}
+spec:
+  limits:
+  - type: Container
+    default: {cpu: "1", memory: 2Gi, ephemeral-storage: 4Gi}
+    defaultRequest: {cpu: 250m, memory: 512Mi}
+---
+# A ServiceAccount with zero RBAC; sandboxes use it so there is never an accidental binding target.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sandbox-noop, namespace: tenant-demo}
+automountServiceAccountToken: false

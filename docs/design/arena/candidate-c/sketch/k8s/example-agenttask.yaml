@@ -1,0 +1,39 @@
+# What the API writes for POST /v1/runs {tasks:[{client_ref: orders, ...}]} with Idempotency-Key "cons-261025-3.5".
+# Name is deterministic: run_id + client_ref. A replayed POST gets 409 on create and reads this back.
+apiVersion: agents.aidlc.io/v1alpha1
+kind: AgentTask
+metadata:
+  name: run-k3q9x2m7p4ab-orders
+  namespace: tenant-demo
+  labels:
+    aidlc.io/managed: "true"
+    aidlc.io/tenant: demo
+    aidlc.io/run-id: run-k3q9x2m7p4ab
+spec:
+  cancel: false
+  task:
+    task_id: run-k3q9x2m7p4ab-orders
+    run_id: run-k3q9x2m7p4ab
+    tenant: demo
+    client_ref: orders
+    request_hash: "9f2c...e1"
+    run_size: 3
+    profile: default
+    repo: {url: "git://git-server.aidlc-system.svc/demo.git", base_branch: main}
+    work_branch: aidlc/run-k3q9x2m7p4ab/orders
+    instruction: "Implement Unit 'orders' per functional-spec.md"
+    context: [{path: construction/orders/functional-spec.md, content: "..."}]
+    verify: []
+    agent: stub
+    stub: {mode: ok, sleep_seconds: 5}
+    limits: {timeout_seconds: 120, max_turns: 80, max_budget_usd: 15}
+# status is written by the reconciler, e.g. after success:
+# status:
+#   phase: succeeded
+#   reason: Completed
+#   seq: 4
+#   sandbox_ref: run-k3q9x2m7p4ab-orders
+#   started_at: "2026-10-25T12:00:05Z"
+#   finished_at: "2026-10-25T12:00:16Z"
+#   attempts: 1
+#   result: {status: succeeded, branch: aidlc/run-k3q9x2m7p4ab/orders, head_sha: 3fa1..., files_changed: 2, summary: "stub: wrote 2 files"}

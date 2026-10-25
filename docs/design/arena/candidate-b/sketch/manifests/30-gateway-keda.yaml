@@ -1,0 +1,77 @@
+# agent-gateway + the ONE KEDA ScaledObject of the PoC.
+#
+# Why KEDA here and nowhere else in the PoC:
+#   - The gateway's load is "number of live agents" (long-lived streaming LLM calls, git
+#     clone/push). CPU is a lagging, poor signal for an I/O-bound streaming proxy; the DB
+#     count is a LEADING signal: it rises when an attempt is created, before its pod exists.
+#   - Scale to zero when no attempt is live: no process holding the LLM key or git token is
+#     reachable from the sandbox network while nothing runs. HPA cannot go to zero.
+#   - The trigger reads a VIEW (keda_active_attempts) through a SELECT-only role, so KEDA
+#     depends on one named contract, not on table layout.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: agent-gateway, namespace: aidlc-system }
+spec:
+  replicas: 0                     # KEDA owns replicas
+  selector: { matchLabels: { app: agent-gateway } }
+  template:
+    metadata: { labels: { app: agent-gateway } }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: gateway
+          image: aidlc/dispatch:poc
+          args: [gateway]
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 2 }
+          env:
+            - { name: GIT_UPSTREAM_demo, value: "http://git-server.aidlc-system.svc:8080/demo.git" }
+          volumeMounts:
+            - { name: grant-pub, mountPath: /etc/aidlc/grant-pub, readOnly: true }
+            - { name: llm, mountPath: /etc/aidlc/llm, readOnly: true }      # api-key; optional
+            - { name: git, mountPath: /etc/aidlc/git, readOnly: true }      # upstream token
+      volumes:
+        - { name: grant-pub, secret: { secretName: grant-signing-key, items: [{ key: public.pem, path: public.pem }] } }
+        - { name: llm, secret: { secretName: llm-provider, optional: true } }
+        - { name: git, secret: { secretName: git-upstream } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: agent-gateway, namespace: aidlc-system }
+spec: { selector: { app: agent-gateway }, ports: [{ port: 8080 }] }
+---
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata: { name: keda-pg, namespace: aidlc-system }
+spec:
+  secretTargetRef:
+    - { parameter: connection, name: db-roles, key: keda }   # role with SELECT on keda_active_attempts only
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: { name: agent-gateway, namespace: aidlc-system }
+spec:
+  scaleTargetRef: { name: agent-gateway }
+  minReplicaCount: 0              # prod: 2 (HA beats scale-to-zero once traffic is steady)
+  maxReplicaCount: 6
+  pollingInterval: 5
+  cooldownPeriod: 120
+  fallback:                       # Postgres unreachable -> do NOT strand running agents at 0
+    failureThreshold: 3
+    replicas: 2
+  triggers:
+    - type: postgresql
+      authenticationRef: { name: keda-pg }
+      metadata:
+        query: "SELECT n FROM keda_active_attempts"
+        targetQueryValue: "20"            # live agents per gateway replica (tune by load test)
+        activationTargetQueryValue: "0"   # any live attempt wakes the gateway
+# Startup race (attempt admitted, gateway still 0): the runner's first gateway call retries
+# with backoff for up to 120 s. Attempts are counted from creation (incl. queued), so in
+# practice the gateway is warming while Kueue admits and the image starts.
+#
+# KEDA placements considered and rejected - see DESIGN.md "Alternatives":
+#   ScaledJob as the dispatcher, scaling the reconciler, scaling dispatch-api.
+# Prod addition (optional): a second ScaledObject on a low-priority "capacity balloon"
+# Deployment driven by SELECT count(*) of PENDING_ADMISSION attempts, so the node
+# autoscaler adds sandbox nodes before Kueue admits.

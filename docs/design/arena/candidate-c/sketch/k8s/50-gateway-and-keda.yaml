@@ -1,0 +1,73 @@
+# In-cluster git remote for the PoC. Pre-receive hook (not shown) rejects any ref outside refs/heads/aidlc/*.
+# git:// has no auth, so PoC isolation here is NetworkPolicy + ref-prefix hook. Prod: HTTP smart proxy that verifies the task token.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: git-server, namespace: aidlc-system}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: git-server}}
+  template:
+    metadata: {labels: {app: git-server}}
+    spec:
+      containers:
+      - name: git
+        image: aidlc-git:poc          # alpine + git; seeds /repos/demo.git on start
+        command: [git, daemon, --reuseaddr, --base-path=/repos, --export-all, --enable=receive-pack, --verbose, /repos]
+        ports: [{containerPort: 9418}]
+        volumeMounts: [{name: repos, mountPath: /repos}]
+      volumes: [{name: repos, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: git-server, namespace: aidlc-system}
+spec:
+  selector: {app: git-server}
+  ports: [{port: 9418, targetPort: 9418}]
+---
+# Egress/LLM gateway: verifies the task token, holds the real ANTHROPIC_API_KEY (Secret optional => stub-only PoC),
+# swaps the token for the key, enforces the host allowlist. Stateless, so safe to scale on demand.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: egress-gateway, namespace: aidlc-system}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: egress-gateway}}
+  template:
+    metadata: {labels: {app: egress-gateway}}
+    spec:
+      containers:
+      - name: gateway
+        image: aidlc-gateway:poc
+        ports: [{containerPort: 8080}]
+        env:
+        - name: ANTHROPIC_API_KEY
+          valueFrom: {secretKeyRef: {name: anthropic-api-key, key: key, optional: true}}
+        - name: TASK_TOKEN_SIGNING_KEY
+          valueFrom: {secretKeyRef: {name: task-token-signing-key, key: key}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: egress-gateway, namespace: aidlc-system}
+spec:
+  selector: {app: egress-gateway}
+  ports: [{port: 8080, targetPort: 8080}]
+---
+# KEDA's job in this design: keep the shared, stateless gateway tier proportional to LIVE SANDBOXES.
+# It is an optimisation. Delete this object and every correctness property in DESIGN.md still holds.
+# (It does not scale sandboxes: see DESIGN "What KEDA scales and why".)
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: egress-gateway, namespace: aidlc-system}
+spec:
+  scaleTargetRef: {name: egress-gateway}
+  minReplicaCount: 1                 # never zero: a sandbox that starts into a missing gateway just fails its first call
+  maxReplicaCount: 6
+  pollingInterval: 10
+  cooldownPeriod: 60
+  triggers:
+  - type: metrics-api
+    metadata:
+      url: http://dispatch-api.aidlc-system.svc:8080/internal/load
+      valueLocation: live_sandboxes
+      targetValue: "5"               # one gateway replica per 5 running sandboxes
+# Prod add-on, same file: a `cron` trigger (office-hours floor) on a SandboxWarmPool IF the CRD serves /scale. Unverified; not relied on.

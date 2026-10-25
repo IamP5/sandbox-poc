@@ -1,0 +1,121 @@
+# RENDERED from profiles.yaml (profile: standard) by deploy/render_profiles.py. Do not hand-edit.
+#
+# Redis password lives in the KEDA namespace only (ClusterTriggerAuthentication), so the
+# sandbox namespace holds no Secret that a compromised pod could even try to read.
+apiVersion: keda.sh/v1alpha1
+kind: ClusterTriggerAuthentication
+metadata:
+  name: redis-tickets
+spec:
+  secretTargetRef:
+    - {parameter: password, name: redis-auth, key: password}   # Secret in namespace "keda"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata:
+  name: agent-standard                 # KedaSettings.scaledjob_prefix + profile
+  namespace: aidlc-sandboxes
+spec:
+  pollingInterval: 5                   # cold-start floor; KEDA has no push activation for ScaledJob
+  minReplicaCount: 0
+  maxReplicaCount: 4                   # profile.max_concurrency: the concurrency cap for the lane
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 20
+  rollout:
+    strategy: gradual                  # re-applying this ScaledJob must NOT delete running agents
+  scalingStrategy:
+    # lagCount excludes in-flight work (popped tickets), so `default` would subtract running Jobs
+    # twice and under-scale. `accurate`: new = lag - pendingJobs, capped by max - running.
+    strategy: accurate
+    # A Job is "pending" until its pod is Initialized, i.e. until the claim init container has
+    # finished. That is exactly "launched but has not consumed a ticket yet", which is what
+    # `accurate` must subtract from lag to avoid over-creating.
+    pendingPodConditions: ["Initialized"]
+  triggers:
+    - type: redis-streams
+      metadata:
+        address: redis.aidlc-system.svc.cluster.local:6379
+        stream: "tickets:standard"     # KedaSettings.stream_prefix + profile
+        consumerGroup: claimers        # created by dispatch-api at startup (XGROUP CREATE ... MKSTREAM)
+        lagCount: "1"                  # one Job per undelivered ticket
+        activationLagCount: "0"
+      authenticationRef:
+        name: redis-tickets
+        kind: ClusterTriggerAuthentication
+  jobTargetRef:
+    parallelism: 1
+    completions: 1
+    backoffLimit: 0                    # k8s must NOT retry the pod: a retried pod would claim a
+                                       # different ticket. Retries are ledger attempts.
+    activeDeadlineSeconds: 1920        # max_timeout_s + claim_slack_s; backstop only
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/name: agent-sandbox
+          sandbox.aidlc.io/profile: standard
+      spec:
+        serviceAccountName: sandbox-runner
+        automountServiceAccountToken: false
+        enableServiceLinks: false
+        restartPolicy: Never
+        terminationGracePeriodSeconds: 30
+        nodeSelector:
+          sandbox.aidlc.io/pool: agents
+        # runtimeClassName: gvisor      # profile.runtime_class (U9 on kind; mandatory in prod)
+        # hostUsers: false              # profile.host_users (prod nodes with kernel >= 6.3)
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          fsGroup: 1000
+          seccompProfile: {type: RuntimeDefault}
+        initContainers:
+          - name: claim
+            image: aidlc/agent-runner:dev
+            args: ["claim"]
+            env:
+              - {name: DISPATCH_URL, value: "http://dispatch-api-internal.aidlc-system.svc:8081"}
+            securityContext: &restricted
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities: {drop: [ALL]}
+            resources:
+              requests: {cpu: 50m, memory: 64Mi}
+              limits: {cpu: 200m, memory: 128Mi}
+            volumeMounts:
+              - {name: identity, mountPath: /var/run/secrets/dispatch, readOnly: true}  # ONLY here
+              - {name: run-task, mountPath: /run/task}
+        containers:
+          - name: agent
+            image: aidlc/agent-runner:dev
+            args: ["run"]
+            env:
+              - {name: DISPATCH_URL, value: "http://dispatch-api-internal.aidlc-system.svc:8081"}
+              - {name: HOME, value: /home/agent}
+              - name: POD_NAME
+                valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            securityContext: *restricted
+            resources:                    # profile.resources
+              requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 1Gi}
+              limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 4Gi}
+            volumeMounts:
+              - {name: run-task, mountPath: /run/task, readOnly: true}
+              - {name: workspace, mountPath: /workspace}
+              - {name: home, mountPath: /home/agent}
+              - {name: tmp, mountPath: /tmp}
+        volumes:
+          - name: identity
+            projected:
+              sources:
+                - serviceAccountToken:
+                    audience: dispatch.aidlc.io
+                    expirationSeconds: 600
+                    path: token
+          - name: run-task
+            emptyDir: {medium: Memory, sizeLimit: 1Mi}
+          - name: workspace
+            emptyDir: {sizeLimit: 4Gi}
+          - name: home
+            emptyDir: {sizeLimit: 512Mi}
+          - name: tmp
+            emptyDir: {sizeLimit: 1Gi}
