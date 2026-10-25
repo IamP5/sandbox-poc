@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: dispatch-api, namespace: aidlc-system}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dispatch-api, namespace: aidlc-system, labels: {app: dispatch-api}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: dispatch-api}}
+  template:
+    metadata: {labels: {app: dispatch-api}}
+    spec:
+      serviceAccountName: dispatch-api
+      securityContext: {runAsNonRoot: true, runAsUser: 10003, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: api
+          image: aidlc/dispatch:dev
+          imagePullPolicy: Never
+          command: [python, -m, aidlc.dispatch.api]
+          env:
+            - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: api}}}
+            - {name: DATABASE_URL, value: "postgresql://aidlc_api:$(DB_PASSWORD)@postgres:5432/aidlc"}
+            - {name: GRANT_VERIFY_KEY_FILE, value: /etc/grant/grant-verify.pem}
+            - {name: CLAUDE_AVAILABLE_URL, value: "http://llm-gateway:8080/healthz"}
+          ports: [{containerPort: 8080, name: public}, {containerPort: 8081, name: ingest}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 3}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: grant, mountPath: /etc/grant, readOnly: true}, {name: tmp, mountPath: /tmp}]
+      volumes:
+        - {name: grant, secret: {secretName: grant-verify}}
+        - {name: tmp, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dispatch-api, namespace: aidlc-system}
+spec:
+  type: NodePort
+  selector: {app: dispatch-api}
+  ports:
+    - {name: public, port: 8080, targetPort: 8080, nodePort: 30080}
+    - {name: ingest, port: 8081, targetPort: 8081}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: dispatch-reconciler, namespace: aidlc-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: sandbox-manager, namespace: aidlc-sandboxes}
+rules:
+  - {apiGroups: [batch], resources: [jobs], verbs: [create, get, list, watch, delete]}
+  - {apiGroups: [""], resources: [secrets], verbs: [create, get, delete]}
+  - {apiGroups: [""], resources: [pods], verbs: [get, list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: dispatch-reconciler, namespace: aidlc-sandboxes}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: sandbox-manager}
+subjects: [{kind: ServiceAccount, name: dispatch-reconciler, namespace: aidlc-system}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dispatch-reconciler, namespace: aidlc-system, labels: {app: dispatch-reconciler}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: dispatch-reconciler}}
+  template:
+    metadata: {labels: {app: dispatch-reconciler}}
+    spec:
+      serviceAccountName: dispatch-reconciler
+      securityContext: {runAsNonRoot: true, runAsUser: 10003, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: reconciler
+          image: aidlc/dispatch:dev
+          imagePullPolicy: Never
+          command: [python, -m, aidlc.dispatch.reconciler]
+          env:
+            - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: reconciler}}}
+            - {name: DATABASE_URL, value: "postgresql://aidlc_reconciler:$(DB_PASSWORD)@postgres:5432/aidlc"}
+            - {name: GRANT_SIGNING_KEY_FILE, value: /etc/grant/grant-signing.pem}
+            - {name: SANDBOX_NAMESPACE, value: aidlc-sandboxes}
+            - {name: RUNNER_IMAGE, value: "aidlc/runner:dev"}
+            - {name: SANDBOX_RUNTIME_CLASS, value: gvisor}
+            - {name: GATEWAY_URL, value: "http://llm-gateway.aidlc-system:8080"}
+            - {name: INGEST_URL, value: "http://dispatch-api.aidlc-system:8081"}
+            - {name: GIT_URL, value: "http://git-server.aidlc-system:8080"}
+            - {name: GIT_PUSH_TOKEN, valueFrom: {secretKeyRef: {name: git-push, key: token}}}
+            - {name: TICK_SECONDS, value: "2"}
+            - {name: HOME, value: /tmp}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: grant, mountPath: /etc/grant, readOnly: true}, {name: tmp, mountPath: /tmp}]
+      volumes:
+        - {name: grant, secret: {secretName: grant-signing}}
+        - {name: tmp, emptyDir: {}}
