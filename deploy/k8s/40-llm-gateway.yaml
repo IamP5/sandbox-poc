@@ -2,7 +2,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: llm-gateway, namespace: aidlc-system, labels: {app: llm-gateway}}
 spec:
-  replicas: 0
   selector: {matchLabels: {app: llm-gateway}}
   template:
     metadata: {labels: {app: llm-gateway}}

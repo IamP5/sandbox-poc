@@ -28,9 +28,9 @@ kubectl apply -f deploy/k8s/00-namespaces.yaml >/dev/null
 # Secrets are generated once and kept in .local/ so re-runs do not rotate them under running pods.
 [[ -f $STATE/grant-signing.pem ]] || uv run python -m aidlc.grant "$STATE"
 for name in superuser api reconciler keda git-push; do
-  [[ -f $STATE/$name.pw ]] || openssl rand -hex 16 > "$STATE/$name.pw"
+  [[ -f $STATE/$name.pw ]] || openssl rand -hex 16 | tr -d "\n" > "$STATE/$name.pw"
 done
-[[ -f $STATE/demo-token ]] || echo "demo-$(openssl rand -hex 8)" > "$STATE/demo-token"
+[[ -f $STATE/demo-token ]] || printf "demo-%s" "$(openssl rand -hex 8)" > "$STATE/demo-token"
 demo_sha=$(tr -d '\n' < "$STATE/demo-token" | shasum -a 256 | cut -d' ' -f1)
 
 apply_secret() { kubectl -n aidlc-system create secret generic "$@" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; }
@@ -48,6 +48,12 @@ kubectl -n aidlc-system create configmap postgres-schema --from-file=schema.sql=
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 kubectl apply -f deploy/k8s/ >/dev/null
+# A pod reads its Secrets only at start, so tie each consumer's pod template to the secret contents.
+secrets_hash=$(cat "$STATE"/*.pw "$STATE"/*.pem | shasum -a 256 | cut -c1-16)
+for d in git-server dispatch-api dispatch-reconciler llm-gateway; do
+  kubectl -n aidlc-system patch deploy "$d" --type merge >/dev/null \
+    -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"aidlc.io/secrets-hash\":\"$secrets_hash\"}}}}}"
+done
 kubectl -n aidlc-system rollout restart deploy/dispatch-api deploy/dispatch-reconciler >/dev/null
 kubectl -n aidlc-system rollout status deploy/postgres --timeout=180s >/dev/null
 kubectl -n aidlc-system rollout status deploy/git-server deploy/dispatch-api deploy/dispatch-reconciler --timeout=180s >/dev/null

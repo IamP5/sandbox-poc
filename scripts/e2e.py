@@ -169,7 +169,9 @@ def s_idempotency() -> None:
     d = httpx.post(f"{API}/v1/runs", headers=HEADERS, json={"tasks": body}, timeout=10)
     check(d.status_code == 400, "idempotency: missing Idempotency-Key -> 400", d.status_code)
     tid = a.json()["tasks"][0]["id"]
-    wait_tasks([tid], 300)
+    v = wait_tasks([tid], 300)[tid]
+    check(v["state"] == "succeeded" and v.get("attempt") == 1, "idempotency: the one task ran once and succeeded",
+          (v["state"], v.get("attempt"), v.get("reason")))
     check(len(jobs_for(tid)) <= 1, "idempotency: replays created no extra Job")
 
 
