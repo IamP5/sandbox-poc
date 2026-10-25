@@ -6,13 +6,16 @@ already handles, so running it again converges.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from aidlc.contracts import AgentSpec, ContextFile, OutcomeDigest, RepoRef, RunnerReport
+from aidlc.contracts import AgentSpec, ContextFile, ExitCode, OutcomeDigest, RepoRef, RunnerReport
+
+_ATTEMPT_NAME = re.compile(r"^t-([0-9a-z]{26})-a([1-9][0-9]?)$")
 
 # --------------------------------------------------------------------------- identity
 
@@ -34,7 +37,10 @@ class AttemptRef:
 
     @classmethod
     def parse(cls, name: str) -> AttemptRef:
-        raise NotImplementedError  # ^t-([0-9a-z]{26})-a([1-9][0-9]?)$
+        match = _ATTEMPT_NAME.match(name)
+        if match is None:
+            raise ValueError(f"not an attempt name: {name!r}")
+        return cls(match.group(1), int(match.group(2)))
 
 
 def work_branch(task_id: str) -> str:
@@ -243,12 +249,45 @@ def classify(obs: Observation, terminate_reason: TerminateReason | None, report:
       terminate_reason set, phase in {EXITED_ERROR, DEADLINE, GONE} -> CANCELLED / QUEUE_TIMEOUT / (ORPHAN: CANCELLED)
       DEADLINE                                                      -> TIMED_OUT
       EXITED_ERROR and oom_killed                                   -> OOM
+      EXITED_ERROR and digest.status interrupted (runner soft deadline) -> TIMED_OUT
       EXITED_ERROR and digest AGENT_FAILED / CAPPED                 -> AGENT_FAILED / CAPPED
       EXITED_ERROR otherwise                                        -> INFRA_FAILED
       GONE                                                          -> LOST
       live phases                                                   -> None
     """
-    raise NotImplementedError
+    if obs.phase in LIVE_SANDBOX:
+        return None
+    digest = obs.digest or (report.digest if report else None)
+    if obs.phase is SandboxPhase.EXITED_OK:
+        if digest is not None and digest.status == "succeeded" and report is not None:
+            return Outcome(kind=OutcomeKind.SUCCEEDED)
+        return Outcome(kind=OutcomeKind.INFRA_FAILED, reason="exited 0 without a success digest and a stored report")
+    if terminate_reason is not None:
+        return Outcome(kind=_TERMINATED_AS[terminate_reason][0], reason=_TERMINATED_AS[terminate_reason][1])
+    if obs.phase is SandboxPhase.DEADLINE:
+        return Outcome(kind=OutcomeKind.TIMED_OUT, reason="hard deadline exceeded")
+    if obs.phase is SandboxPhase.EXITED_ERROR:
+        if obs.oom_killed:
+            return Outcome(kind=OutcomeKind.OOM, reason="runner container was OOM-killed")
+        if digest is not None and digest.status == "interrupted":
+            return Outcome(kind=OutcomeKind.TIMED_OUT, reason="soft deadline")
+        if digest is not None and digest.exit_code in _AGENT_EXITS:
+            return Outcome(kind=_AGENT_EXITS[digest.exit_code], reason=digest.reason)
+        return Outcome(kind=OutcomeKind.INFRA_FAILED, reason=digest.reason if digest else "exited with an error and no digest")
+    return Outcome(kind=OutcomeKind.LOST, reason="sandbox vanished without a terminate request")
+
+
+_TERMINATED_AS = {
+    TerminateReason.CANCELLED: (OutcomeKind.CANCELLED, "cancel requested"),
+    TerminateReason.QUEUE_TIMEOUT: (OutcomeKind.QUEUE_TIMEOUT, "not admitted within queue_timeout_s"),
+    TerminateReason.ORPHAN: (OutcomeKind.CANCELLED, "sandbox outlived its terminal task"),
+}
+_AGENT_EXITS = {ExitCode.AGENT_FAILED: OutcomeKind.AGENT_FAILED, ExitCode.CAPPED: OutcomeKind.CAPPED}
+_MIRRORED_PHASE = {
+    SandboxPhase.PENDING_ADMISSION: TaskPhase.QUEUED,
+    SandboxPhase.ADMITTED: TaskPhase.SCHEDULED,
+    SandboxPhase.RUNNING: TaskPhase.RUNNING,
+}
 
 
 def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
@@ -267,10 +306,11 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
           cancel requested -> [SetTaskPhase(CANCELLED)]
           else -> [InsertAttempt(a1), EnsureSandbox(a1), SetTaskPhase(QUEUED)]
       if latest.outcome:
-          SUCCEEDED and published_sha is None -> [Publish(ref), DeleteSandbox if live not GONE]
-          SUCCEEDED and published_sha        -> [SetTaskPhase(SUCCEEDED)]
+          SUCCEEDED and published_sha is None -> [SetTaskPhase(PUBLISHING) if changed, DeleteSandbox if live not GONE, Publish(ref)]
+          SUCCEEDED and published_sha        -> [DeleteSandbox if live not GONE, SetTaskPhase(SUCCEEDED)]
           otherwise                          -> [DeleteSandbox if not GONE, *next_attempt_or_terminal]
-      live = s.live or (GONE if latest.phase is not None else -> [EnsureSandbox(ref)])
+      live = s.live or (GONE if latest.phase or latest.terminate_reason is set
+                        else -> [Terminate(ref, CANCELLED)] if cancel requested else [EnsureSandbox(ref)])
       want = latest.terminate_reason or CANCELLED if cancel requested
              or QUEUE_TIMEOUT if PENDING_ADMISSION and now - created_at > queue_timeout_s
       if want and live in LIVE_SANDBOX -> [Terminate(ref, want)]   (apply sets reason once, then deletes)
@@ -279,8 +319,76 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
       else -> [Finalize(ref, outcome), *(Publish path or DeleteSandbox + next)]
       next: retryable and attempt_no < max_attempts and no cancel -> InsertAttempt(n+1), EnsureSandbox(n+1), SetTaskPhase(QUEUED)
             else SetTaskPhase(outcome.kind.task_phase, outcome.reason)
+      A first observation of a live sandbox (latest.phase is None) re-issues EnsureSandbox, because a crash
+      between creating the Job and its Secret leaves a Job that would wait for the Secret forever.
+      A retryable outcome with cancel requested ends CANCELLED: the cancel is what stopped the retry.
     """
-    raise NotImplementedError
+    task = s.task
+    latest = s.attempts[-1] if s.attempts else None
+    if task.phase.terminal:
+        return _tidy_terminal(latest, s.live)
+    if latest is None:
+        if task.cancel_requested_at is not None:
+            return [SetTaskPhase(TaskPhase.CANCELLED, "cancelled before start")]
+        first = AttemptRef(task.task_id, 1)
+        return [InsertAttempt(first), EnsureSandbox(first), *_mirror(task, TaskPhase.QUEUED)]
+    if latest.outcome is not None:
+        return _after_outcome(s, latest, latest.outcome)
+
+    live = s.live
+    if live is None and latest.phase is None and latest.terminate_reason is None:
+        if task.cancel_requested_at is None:
+            return [EnsureSandbox(latest.ref)]
+        return [Terminate(latest.ref, TerminateReason.CANCELLED)]
+    if live is None:
+        live = Observation(ref_name=latest.ref.name, phase=SandboxPhase.GONE)
+
+    want = latest.terminate_reason
+    if want is None and task.cancel_requested_at is not None:
+        want = TerminateReason.CANCELLED
+    if (
+        want is None
+        and live.phase is SandboxPhase.PENDING_ADMISSION
+        and now - latest.created_at > timedelta(seconds=task.spec.limits.queue_timeout_s)
+    ):
+        want = TerminateReason.QUEUE_TIMEOUT
+    if want is not None and live.phase in LIVE_SANDBOX:
+        return [Terminate(latest.ref, want)]
+
+    record: list[Action] = [RecordPhase(latest.ref, live.phase)] if live.phase != latest.phase else []
+    outcome = classify(live, latest.terminate_reason, s.report)
+    if outcome is None:
+        heal: list[Action] = [EnsureSandbox(latest.ref)] if latest.phase is None else []
+        return [*heal, *record, *_mirror(task, _MIRRORED_PHASE[live.phase])]
+    return [*record, Finalize(latest.ref, outcome), *_after_outcome(s, latest, outcome)]
+
+
+def _mirror(task: TaskRow, phase: TaskPhase) -> list[Action]:
+    return [] if task.phase is phase else [SetTaskPhase(phase)]
+
+
+def _tidy_terminal(latest: AttemptRow | None, live: Observation | None) -> list[Action]:
+    if latest is None or live is None or live.phase is SandboxPhase.GONE:
+        return []
+    if live.phase in LIVE_SANDBOX:
+        return [Terminate(latest.ref, TerminateReason.ORPHAN)]
+    return [DeleteSandbox(latest.ref)]
+
+
+def _after_outcome(s: TaskSnapshot, latest: AttemptRow, outcome: Outcome) -> list[Action]:
+    task = s.task
+    tidy: list[Action] = [DeleteSandbox(latest.ref)] if s.live is not None and s.live.phase is not SandboxPhase.GONE else []
+    if outcome.kind is OutcomeKind.SUCCEEDED:
+        if latest.published_sha is None:
+            return [*_mirror(task, TaskPhase.PUBLISHING), *tidy, Publish(latest.ref)]
+        return [*tidy, SetTaskPhase(TaskPhase.SUCCEEDED)]
+    cancelled = task.cancel_requested_at is not None
+    reason = f"{outcome.kind.value}: {outcome.reason}" if outcome.reason else outcome.kind.value
+    if outcome.kind.retryable and not cancelled and latest.ref.attempt_no < task.spec.max_attempts:
+        nxt = AttemptRef(task.task_id, latest.ref.attempt_no + 1)
+        return [*tidy, InsertAttempt(nxt), EnsureSandbox(nxt), SetTaskPhase(TaskPhase.QUEUED, f"retrying after {reason}")]
+    phase = TaskPhase.CANCELLED if outcome.kind.retryable and cancelled else outcome.kind.task_phase
+    return [*tidy, SetTaskPhase(phase, reason)]
 
 
 def hard_deadline_s(spec: TaskSpec) -> int:
@@ -299,4 +407,12 @@ def soft_deadline_s(spec: TaskSpec) -> int:
 def derive_run_state(task_phases: list[TaskPhase]) -> str:
     """'running' if any non-terminal; 'succeeded' if all succeeded; 'cancelled' if all cancelled;
     'failed' if none succeeded; else 'partial'."""
-    raise NotImplementedError
+    if any(not phase.terminal for phase in task_phases):
+        return "running"
+    if all(phase is TaskPhase.SUCCEEDED for phase in task_phases):
+        return "succeeded"
+    if all(phase is TaskPhase.CANCELLED for phase in task_phases):
+        return "cancelled"
+    if not any(phase is TaskPhase.SUCCEEDED for phase in task_phases):
+        return "failed"
+    return "partial"
