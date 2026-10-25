@@ -7,14 +7,16 @@ from __future__ import annotations
 
 import os
 import subprocess
+from datetime import timedelta
 from datetime import UTC, datetime
 from pathlib import Path
 
+import asyncpg
 import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import AgentKind, Checkpoint, ExitCode, FinalReport, GatewayHealth, OutcomeDigest, TurnReport
+from aidlc.contracts import AgentKind, Blocker, Checkpoint, ExitCode, FinalReport, GatewayHealth, OutcomeDigest, TurnReport
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.backend import PoolBusy
 from aidlc.dispatch.domain import AttemptRef, RunnerState, SandboxObservation, SandboxPhase
@@ -95,6 +97,7 @@ class FakeRunner:
         self.seq = 0
         self.done = False
         self.histories: list[int] = []
+        self.signed_in: bool | None = None  # what a subscription runner reports on every poll
 
     async def start(self) -> None:
         inp = (await self.ingest.get(f"{self.base}/input", headers=self.h)).json()
@@ -104,7 +107,10 @@ class FakeRunner:
         self.base_sha = git(self.workdir, "rev-parse", "HEAD")
 
     async def poll(self) -> dict:
-        resp = await self.ingest.get(f"{self.base}/inbox", params={"current": self.current or 0, "ready": 1}, headers=self.h)
+        params = {"current": self.current or 0, "ready": 1}
+        if self.signed_in is not None:
+            params["signed_in"] = int(self.signed_in)
+        resp = await self.ingest.get(f"{self.base}/inbox", params=params, headers=self.h)
         if resp.status_code == 410:
             self.done = True
             return {"kind": "gone"}
@@ -120,14 +126,15 @@ class FakeRunner:
         patch = git(self.workdir, "diff", "--binary", "--cached", self.base_sha)
         return Checkpoint(base_sha=self.base_sha, patch=(patch + "\n") if patch else None)
 
-    async def finish_turn(self, status: str = "succeeded", write: str | None = None) -> None:
+    async def finish_turn(self, status: str = "succeeded", write: str | None = None, blocker: Blocker | None = None) -> None:
         turn = self.current
         assert turn is not None
         (self.workdir / (write or f"turn{turn}.txt")).write_text(f"work of turn {turn}\n")
         events = {"events": [{"seq": self.seq, "ts": "2026-10-25T12:00:00Z", "type": "turn.finished", "turn_no": turn}]}
         self.seq += 1
         assert (await self.ingest.post(f"{self.base}/events", json=events, headers=self.h)).status_code == 204
-        report = TurnReport(turn_no=turn, status=status, summary=f"did turn {turn}", **self.checkpoint().model_dump())
+        report = TurnReport(turn_no=turn, status=status, summary=f"did turn {turn}", blocker=blocker,
+                            **self.checkpoint().model_dump())
         resp = await self.ingest.put(f"{self.base}/turns/{turn}/report", json=report.model_dump(mode="json"), headers=self.h)
         assert resp.status_code == 204, resp.text
         self.current = None
@@ -155,9 +162,9 @@ def repo(tmp_path) -> tuple[str, Path]:
 
 
 class World:
-    def __init__(self, api, ingest, backend, reconciler, git_url, bare, tmp_path) -> None:
+    def __init__(self, api, ingest, backend, reconciler, git_url, bare, tmp_path, db) -> None:
         self.api, self.ingest, self.backend, self.reconciler = api, ingest, backend, reconciler
-        self.git_url, self.bare, self.tmp = git_url, bare, tmp_path
+        self.git_url, self.bare, self.tmp, self.db = git_url, bare, tmp_path, db
         self.runners: dict[str, FakeRunner] = {}
 
     async def settle(self) -> None:
@@ -192,12 +199,28 @@ class World:
         assert resp.status_code in (200, 201), resp.text
         return [t["id"] for t in resp.json()["tasks"]]
 
+    async def post_on_seat(self, key: str, owner: str = "u-17") -> str:
+        """An interactive stub task on `owner`'s plan: the admin switches it on, the owner consents, and the seat
+        holds what credential-broker would have stored (fake bytes)."""
+        admin = {**ACME, "X-Actor": "u-99", "X-Actor-Admin": "true"}
+        assert (await self.api.put("/v1/admin/subscriptions/stub", json={"enabled": True}, headers=admin)).status_code == 200
+        version = (await self.api.get("/v1/subscriptions/stub/disclosure", headers=ACME)).json()["version"]
+        await self.api.put("/v1/subscriptions/stub/consent", json={"version": version}, headers={**ACME, "X-Actor": owner})
+        await self.db.execute(
+            """INSERT INTO seat_credential (tenant_id, owner, agent, state, kek_id, wrapped_dek, nonce, sealed)
+               VALUES ('acme', $1, 'stub', 'connected', 'kek', 'dek', 'nonce', 'FAKE-SEALED') ON CONFLICT DO NOTHING""", owner)
+        payload = {"tasks": [{"key": key, "repo": {"name": "demo"}, "instruction": f"build {key}", "interactive": True,
+                              "agent": {"kind": "stub", "auth": "subscription"}}]}
+        resp = await self.api.post("/v1/runs", json=payload, headers={**ACME, "X-Actor": owner, "Idempotency-Key": key})
+        assert resp.status_code == 201, resp.text
+        return resp.json()["tasks"][0]["id"]
+
     def branch(self, task_id: str) -> list[str]:
         return git(self.bare, "log", "--format=%s", f"aidlc/{task_id}").splitlines()
 
 
 @pytest.fixture
-async def world(api_pool, reconciler_pool, repo, tmp_path):
+async def world(api_pool, reconciler_pool, repo, tmp_path, clean):
     git_url, bare = repo
 
     async def health() -> GatewayHealth:
@@ -209,8 +232,10 @@ async def world(api_pool, reconciler_pool, repo, tmp_path):
                             RunnerEnv("http://ingest", "http://gw", git_url, "http://proxy:3128"))
     api = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_public_app(deps)), base_url="http://api")
     ingest = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest")
+    db = await asyncpg.connect(clean["admin"])
     async with api, ingest:
-        yield World(api, ingest, backend, reconciler, git_url, bare, tmp_path)
+        yield World(api, ingest, backend, reconciler, git_url, bare, tmp_path, db)
+    await db.close()
 
 
 async def test_batch_tasks_publish_one_commit_each_and_succeed(world) -> None:
@@ -243,7 +268,7 @@ async def test_interactive_session_follow_up_then_close_publishes_a_chain(world)
     assert (await world.task(tid))["state"] == "idle"
     assert (await r.poll())["kind"] == "wait"
 
-    resp = await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "also refunds", "actor": "alice"},
+    resp = await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "also refunds"},
                                 headers={**ACME, "Idempotency-Key": "m1"})
     assert resp.status_code == 202 and resp.json()["turn_no"] == 2
     d = await r.poll()
@@ -263,7 +288,7 @@ async def test_interactive_session_follow_up_then_close_publishes_a_chain(world)
     assert view["state"] == "succeeded" and view["reason"] == "closed: user"
     assert world.branch(tid)[0] == "aidlc: orders (final)"
     assert "HUMAN.md" in git(world.bare, "show", "--name-only", "--format=", f"aidlc/{tid}")
-    refused = await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "late", "actor": "alice"},
+    refused = await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "late"},
                                    headers={**ACME, "Idempotency-Key": "m2"})
     assert refused.status_code == 409
 
@@ -274,7 +299,7 @@ async def test_lost_sandbox_mid_turn_retries_from_the_published_head(world) -> N
     await r1.poll()
     await r1.finish_turn()
     await world.settle()
-    await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "turn two", "actor": "a"}, headers={**ACME, "Idempotency-Key": "x"})
+    await world.api.post(f"/v1/tasks/{tid}/turns", json={"instruction": "turn two"}, headers={**ACME, "Idempotency-Key": "x"})
     assert (await r1.poll())["turn_no"] == 2
     first_sid = next(iter(world.backend.envs))
     world.backend.vanish(first_sid)
@@ -387,3 +412,63 @@ async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world,
     assert len(world.backend.sandboxes) == 1, "the unbound duplicate is reaped"
     [(sid, env)] = world.backend.envs.items()
     assert verify(env["AIDLC_GRANT"], PUBLIC).sandbox_id == sid, "only the bound sandbox got a grant"
+
+
+# --------------------------------------------------------------------------- subscriptions
+
+
+async def test_a_subscription_session_waits_for_a_sign_in_before_turn_1(world) -> None:
+    tid = await world.post_on_seat("orders")
+    r = await world.runner()
+    r.signed_in = False
+    assert (await r.poll())["kind"] == "wait"
+    await world.settle()
+    assert (await world.task(tid))["state"] == "awaiting_credential"
+    r.signed_in = True
+    assert (await r.poll())["kind"] == "run"
+    await world.settle()
+    assert (await world.task(tid))["state"] == "working"
+
+
+async def test_a_blocked_turn_reruns_in_the_same_attempt_after_the_owner_resumes(world) -> None:
+    tid = await world.post_on_seat("orders")
+    r = await world.runner()
+    r.signed_in = True
+    assert (await r.poll())["turn_no"] == 1
+    limit = Blocker(kind="limit_reached", window="session", resets_at=datetime.now(UTC) + timedelta(hours=2))
+    await r.finish_turn("blocked", blocker=limit)
+    await world.settle()
+    view = await world.task(tid)
+    assert view["state"] == "blocked" and view["blocker"]["kind"] == "limit_reached"
+    assert (await r.poll())["kind"] == "wait"
+
+    teammate = await world.api.post(f"/v1/tasks/{tid}/resume", headers={**ACME, "X-Actor": "u-42"})
+    assert teammate.status_code == 403
+    assert (await world.api.post(f"/v1/tasks/{tid}/resume", headers={**ACME, "X-Actor": "u-17"})).status_code == 202
+    again = await r.poll()
+    assert again["kind"] == "run" and again["turn_no"] == 1
+    await r.finish_turn()
+    await world.settle()
+    view = await world.task(tid)
+    assert (view["state"], view["attempt"], view["blocker"]) == ("idle", 1, None)
+    assert await world.db.fetchval("SELECT tries FROM turn_run WHERE task_id = $1", tid) == 2
+    assert await world.db.fetchval("SELECT count(*) FROM attempt WHERE task_id = $1", tid) == 1
+    assert world.branch(tid)[0] == "aidlc: orders (turn 1)"
+
+
+async def test_revoking_a_seat_hard_cancels_its_live_session(world) -> None:
+    tid = await world.post_on_seat("orders")
+    r = await world.runner()
+    r.signed_in = True
+    await r.poll()
+    revoked = await world.api.delete("/v1/subscriptions/stub", headers={**ACME, "X-Actor": "u-17"})
+    assert revoked.status_code == 202 and revoked.json()["cancelled"] == 1
+    await world.settle()
+    view = await world.task(tid)
+    assert view["state"] == "cancelled" and world.backend.sandboxes == {}
+    assert await world.db.fetchval("SELECT sealed FROM seat_credential") is None
+    assert (await r.poll())["kind"] == "gone"
+    refused = await world.api.post("/v1/runs", json={"tasks": [{"key": "next", "repo": {"name": "demo"}, "instruction": "x",
+                                   "interactive": True, "agent": {"kind": "stub", "auth": "subscription"}}]},
+                                   headers={**ACME, "X-Actor": "u-17", "Idempotency-Key": "next"})
+    assert refused.status_code == 409 and refused.json()["error"] == "seat_not_connected"

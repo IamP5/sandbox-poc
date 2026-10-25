@@ -30,7 +30,7 @@ async def _setup(name: str) -> None:
     db = await asyncpg.connect(ADMIN_DSN.rsplit("/", 1)[0] + f"/{name}")
     try:
         await db.execute(SCHEMA.read_text())
-        for role in ("aidlc_api", "aidlc_reconciler", "aidlc_keda", "aidlc_attach"):
+        for role in ("aidlc_api", "aidlc_reconciler", "aidlc_keda", "aidlc_attach", "aidlc_broker"):
             await db.execute(f"ALTER ROLE {role} PASSWORD 'pw'")
         await db.executemany(
             """INSERT INTO tenant (id, token_sha256, max_concurrent, max_timeout_s, allow_vendor_keys, terminal_control)
@@ -55,6 +55,7 @@ def database() -> dict[str, str]:
         "reconciler": f"postgresql://aidlc_reconciler:pw@{base}/{name}",
         "keda": f"postgresql://aidlc_keda:pw@{base}/{name}",
         "attach": f"postgresql://aidlc_attach:pw@{base}/{name}",
+        "broker": f"postgresql://aidlc_broker:pw@{base}/{name}",
     }
 
 
@@ -64,7 +65,8 @@ async def clean(database):
     try:
         await conn.execute(
             """TRUNCATE run, task, attempt, attempt_report, turn, turn_run, event, attach_ticket, terminal,
-                        terminal_lease, terminal_audit RESTART IDENTITY CASCADE"""
+                        terminal_lease, terminal_audit, tenant_subscription, seat_consent, seat_credential, seat_lease,
+                        credential_audit, deposit_ticket RESTART IDENTITY CASCADE"""
         )
     finally:
         await conn.close()

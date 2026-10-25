@@ -10,13 +10,28 @@ from datetime import UTC, datetime, timedelta
 import asyncpg
 import pytest
 
-from aidlc.contracts import Close, ExitCode, FinalReport, Interrupt, OutcomeDigest, RunTurn, TurnReport, Wait
+from aidlc.contracts import (
+    AgentKind,
+    AgentSpec,
+    AuthMode,
+    Blocker,
+    Close,
+    ExitCode,
+    FinalReport,
+    Interrupt,
+    OutcomeDigest,
+    Purpose,
+    RunTurn,
+    TurnReport,
+    Wait,
+)
 from aidlc.dispatch.domain import (
     AttemptRef,
     CloseReason,
     Outcome,
     OutcomeKind,
     SandboxPhase,
+    SeatKey,
     TaskPhase,
     TaskSpec,
     TerminateReason,
@@ -34,6 +49,7 @@ from aidlc.dispatch.store import (
     new_ulid,
     ticket_sha256,
 )
+from aidlc.seats import SeatState
 
 pytest_plugins = ["test_cp_pg"]
 
@@ -775,6 +791,34 @@ DENIED = [
     ("keda", "SELECT * FROM task"),
     ("keda", "SELECT * FROM attempt"),
     ("keda", "UPDATE attempt SET outcome = '{}'"),
+    ("api", "SELECT sealed FROM seat_credential"),
+    ("api", "SELECT wrapped_dek FROM seat_credential"),
+    ("api", "SELECT * FROM seat_credential"),
+    ("api", "INSERT INTO seat_credential (tenant_id, owner, agent, state) VALUES ('acme', 'u', 'kiro', 'revoked')"),
+    ("api", "SELECT * FROM seat_lease"),
+    ("api", "SELECT * FROM deposit_ticket"),
+    ("api", "UPDATE deposit_ticket SET used_at = now()"),
+    ("api", "UPDATE credential_audit SET action = 'denied'"),
+    ("api", "DELETE FROM credential_audit"),
+    ("api", "UPDATE seat_consent SET disclosure_version = 'x'"),
+    ("reconciler", "SELECT * FROM seat_credential"),
+    ("reconciler", "SELECT * FROM tenant_subscription"),
+    ("reconciler", "UPDATE task SET resume_requested_at = now() WHERE id = 'TASK'"),
+    ("reconciler", "UPDATE attempt SET signed_in = true WHERE task_id = 'TASK'"),
+    ("attach", "SELECT * FROM seat_credential"),
+    ("attach", "SELECT * FROM deposit_ticket"),
+    ("keda", "SELECT * FROM seat_credential"),
+    ("broker", "SELECT spec FROM task"),
+    ("broker", "SELECT * FROM turn"),
+    ("broker", "SELECT * FROM event"),
+    ("broker", "UPDATE task SET cancel_requested_at = now() WHERE id = 'TASK'"),
+    ("broker", "UPDATE attempt SET outcome = '{}'"),
+    ("broker", "UPDATE credential_audit SET action = 'denied'"),
+    ("broker", "DELETE FROM credential_audit"),
+    ("broker", "INSERT INTO deposit_ticket (ticket_sha256, tenant_id, owner, agent, expires_at) VALUES ('h', 'acme', 'u', 'kiro', now())"),
+    ("broker", "UPDATE deposit_ticket SET expires_at = now() + interval '1 day'"),
+    ("broker", "INSERT INTO seat_consent (tenant_id, owner, agent, disclosure_version) VALUES ('acme', 'u', 'kiro', 'v')"),
+    ("broker", "UPDATE tenant_subscription SET enabled = true"),
 ]
 
 ALLOWED = [
@@ -799,12 +843,34 @@ ALLOWED = [
     ("attach", "INSERT INTO terminal_audit (task_id, attempt_no, actor, mode, action) VALUES ('TASK', 1, 'a', 'view', 'attached')"),
     ("attach", "SELECT * FROM attempt"),
     ("keda", "SELECT n FROM keda_active_attempts"),
+    ("api", "SELECT tenant_id, owner, agent, state, generation, hint, connected_at, last_used_at FROM seat_credential"),
+    ("api", "UPDATE task SET resume_requested_at = now() WHERE id = 'TASK'"),
+    ("api", "UPDATE attempt SET signed_in = true, signed_in_changed_at = now() WHERE task_id = 'TASK'"),
+    ("api", "INSERT INTO tenant_subscription (tenant_id, agent, enabled) VALUES ('acme', 'kiro', true)"),
+    ("api", "INSERT INTO seat_consent (tenant_id, owner, agent, disclosure_version) VALUES ('acme', 'u', 'kiro', 'v')"),
+    ("api", "INSERT INTO deposit_ticket (ticket_sha256, tenant_id, owner, agent, expires_at) VALUES ('h', 'acme', 'u', 'kiro', now())"),
+    ("api", "SELECT * FROM credential_audit"),
+    ("broker", "INSERT INTO seat_credential (tenant_id, owner, agent, state, kek_id, wrapped_dek, nonce, sealed) VALUES ('acme', 'u', 'kiro', 'connected', 'k', 'd', 'n', 's')"),
+    ("broker", "SELECT sealed, wrapped_dek, generation FROM seat_credential"),
+    ("broker", "SELECT task_id, attempt_no, sandbox_id, outcome FROM attempt"),
+    ("broker", "SELECT id, tenant_id, owner, agent, auth, cancel_requested_at, terminal_at FROM task"),
+    ("broker", "INSERT INTO seat_lease (tenant_id, owner, agent, task_id, attempt_no) VALUES ('acme', 'u', 'kiro', 'TASK', 1)"),
+    ("broker", "INSERT INTO credential_audit (tenant_id, owner, agent, action) VALUES ('acme', 'u', 'kiro', 'checked_out')"),
+    ("broker", "UPDATE deposit_ticket SET used_at = now()"),
+    ("broker", "SELECT * FROM tenant_subscription"),
 ]
 
 
 @pytest.fixture
-async def role_pools(api_pool, reconciler_pool, attach_pool, keda_pool):
-    return {"api": api_pool, "reconciler": reconciler_pool, "attach": attach_pool, "keda": keda_pool}
+async def broker_pool(clean):
+    pool = await create_pool(clean["broker"], min_size=1, max_size=2)
+    yield pool
+    await pool.close()
+
+
+@pytest.fixture
+async def role_pools(api_pool, reconciler_pool, attach_pool, keda_pool, broker_pool):
+    return {"api": api_pool, "reconciler": reconciler_pool, "attach": attach_pool, "keda": keda_pool, "broker": broker_pool}
 
 
 @pytest.fixture
@@ -967,3 +1033,226 @@ async def test_audit_rows_are_appended_with_detail(api, rec, att, admin):
     rows = await admin.fetch("SELECT action, detail FROM terminal_audit ORDER BY id")
     assert [(r["action"], json.loads(r["detail"])) for r in rows] == [
         ("attached", {}), ("detached", {"input_bytes": 812, "input_lines": 4})]
+
+
+# --------------------------------------------------------------------------- subscriptions
+
+OWNER = "u-17"
+STUB_SEAT = SeatKey("acme", OWNER, AgentKind.STUB)
+
+
+def sub_spec(key: str = "orders", *, owner: str = OWNER, kind: AgentKind = AgentKind.STUB, interactive: bool = True,
+             purpose: Purpose = Purpose.WORK) -> TaskSpec:
+    work = purpose is Purpose.WORK
+    return TaskSpec(key=key, owner=owner, purpose=purpose, repo={"name": "demo"} if work else None,
+                    instruction=f"build {key}" if work else None, interactive=interactive,
+                    agent=AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION))
+
+
+async def make_sub_task(api: ApiStore, **kw) -> str:
+    run_id, _ = await api.create_run("acme", new_ulid(), new_ulid(), {}, [sub_spec(**kw)])
+    return (await api.run("acme", run_id)).tasks[0].id
+
+
+def blocked(turn_no: int = 1, resets_at: datetime | None = None) -> TurnReport:
+    return TurnReport(turn_no=turn_no, status="blocked", summary="limit",
+                      blocker=Blocker(kind="limit_reached", window="session", resets_at=resets_at))
+
+
+async def deposit(broker_pool, seat: SeatKey = STUB_SEAT, state: str = "connected", generation: int = 4) -> None:
+    """What credential-broker writes on a deposit (unit 3); fake bytes."""
+    await broker_pool.execute(
+        """INSERT INTO seat_credential (tenant_id, owner, agent, state, generation, kek_id, wrapped_dek, nonce, sealed, hint,
+                                        connected_at)
+           VALUES ($1, $2, $3, $4, $5, 'kek-1', 'dek', 'nonce', 'FAKE-SEALED', 'ab12', now())""",
+        seat.tenant, seat.owner, seat.agent.value, state, generation,
+    )
+
+
+async def test_schema_refuses_enabling_claude_without_an_attestation(admin):
+    with pytest.raises(asyncpg.CheckViolationError):
+        await admin.execute("INSERT INTO tenant_subscription (tenant_id, agent, enabled) VALUES ('acme', 'claude_code', true)")
+    await admin.execute("INSERT INTO tenant_subscription (tenant_id, agent, enabled) VALUES ('acme', 'claude_code', false)")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await admin.execute("UPDATE tenant_subscription SET enabled = true WHERE agent = 'claude_code'")
+    await admin.execute("""UPDATE tenant_subscription SET enabled = true, attested_by = 'u-99', attested_at = now()
+                           WHERE agent = 'claude_code'""")
+    await admin.execute("INSERT INTO tenant_subscription (tenant_id, agent, enabled) VALUES ('acme', 'codex', true)")
+
+
+async def test_schema_never_stores_a_claude_credential(admin):
+    with pytest.raises(asyncpg.CheckViolationError):
+        await admin.execute("""INSERT INTO seat_credential (tenant_id, owner, agent, state, kek_id, wrapped_dek, nonce, sealed)
+                               VALUES ('acme', 'u', 'claude_code', 'connected', 'k', 'd', 'n', 's')""")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await admin.execute("""INSERT INTO deposit_ticket (ticket_sha256, tenant_id, owner, agent, expires_at)
+                               VALUES ('h', 'acme', 'u', 'claude_code', now())""")
+
+
+async def test_schema_keeps_the_blob_exactly_while_not_revoked(admin):
+    with pytest.raises(asyncpg.CheckViolationError):
+        await admin.execute("INSERT INTO seat_credential (tenant_id, owner, agent, state) VALUES ('acme', 'u', 'kiro', 'expired')")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await admin.execute("""INSERT INTO seat_credential (tenant_id, owner, agent, state, kek_id, wrapped_dek, nonce, sealed)
+                               VALUES ('acme', 'u', 'kiro', 'revoked', 'k', 'd', 'n', 's')""")
+
+
+async def test_tenant_switch_keeps_an_attestation_once_recorded(api):
+    assert await api.tenant_subscriptions("acme") == {}
+    first = await api.set_tenant_subscription("acme", AgentKind.CLAUDE_CODE, True, False, "u-99")
+    assert (first.enabled, first.attested_by) == (True, "u-99") and first.attested_at is not None
+    again = await api.set_tenant_subscription("acme", AgentKind.CLAUDE_CODE, False, False, None)
+    assert (again.enabled, again.attested_by, again.attested_at) == (False, "u-99", first.attested_at)
+    assert set(await api.tenant_subscriptions("acme")) == {AgentKind.CLAUDE_CODE}
+    assert await api.tenant_subscriptions("globex") == {}
+
+
+async def test_seat_status_reads_consent_and_state_but_no_blob(api, broker_pool):
+    current = "2026-10-25.1"
+    assert await api.seats("acme", OWNER) == {}
+    await api.consent(SeatKey("acme", OWNER, AgentKind.KIRO), "2026-01-01.1")
+    seats = await api.seats("acme", OWNER)
+    assert (seats[AgentKind.KIRO].state, seats[AgentKind.KIRO].consent_version) == (SeatState.NOT_CONNECTED, "2026-01-01.1")
+    await api.consent(SeatKey("acme", OWNER, AgentKind.KIRO), current)
+    await api.consent(SeatKey("acme", OWNER, AgentKind.KIRO), current)  # idempotent
+    await deposit(broker_pool, SeatKey("acme", OWNER, AgentKind.KIRO))
+    kiro = (await api.seats("acme", OWNER))[AgentKind.KIRO]
+    assert (kiro.state, kiro.generation, kiro.hint, kiro.consent_version) == (SeatState.CONNECTED, 4, "ab12", current)
+    assert "FAKE-SEALED" not in repr(kiro)
+    assert await api.seats("acme", "u-42") == {} and await api.seats("globex", OWNER) == {}
+
+
+async def test_deposit_ticket_is_stored_hashed_for_five_minutes(api, admin):
+    ticket = await api.create_deposit_ticket(SeatKey("acme", OWNER, AgentKind.KIRO))
+    row = await admin.fetchrow("SELECT *, extract(epoch FROM expires_at - now()) AS left FROM deposit_ticket")
+    assert row["ticket_sha256"] == ticket_sha256(ticket) and (row["owner"], row["agent"]) == (OWNER, "kiro")
+    assert all(ticket not in str(v) for v in dict(row).values())
+    assert 290 < row["left"] <= 300 and row["used_at"] is None
+
+
+async def test_revoke_shreds_the_blob_and_hard_cancels_the_owners_live_tasks_of_that_agent(api, rec, admin, broker_pool):
+    await deposit(broker_pool)
+    mine = await make_sub_task(api, key="mine")
+    await make_attempt(rec, mine)
+    other_agent = await make_sub_task(api, key="kiro", kind=AgentKind.KIRO)
+    other_owner = await make_sub_task(api, key="theirs", owner="u-42")
+    gateway = await make_task(api, key="gw")
+    done = await api.revoke_seat(STUB_SEAT, "u-17")
+    assert (done.shredded, done.cancelled) == (True, 1)
+    row = await admin.fetchrow("SELECT * FROM seat_credential")
+    assert (row["state"], row["generation"], row["sealed"], row["wrapped_dek"], row["nonce"]) == ("revoked", 5, None, None, None)
+    cancelled = {r["id"] for r in await admin.fetch("SELECT id FROM task WHERE cancel_requested_at IS NOT NULL")}
+    assert cancelled == {mine} and not cancelled & {other_agent, other_owner, gateway}
+    again = await api.revoke_seat(STUB_SEAT, "u-99")
+    assert (again.shredded, again.cancelled) == (False, 0)
+    assert await admin.fetchval("SELECT generation FROM seat_credential") == 5
+    audit = await api.seat_audit(STUB_SEAT)
+    assert [(a.action, a.actor, a.generation, a.detail) for a in audit] == [
+        ("revoked", "u-99", None, {"shredded": False, "cancelled": 0}), ("revoked", "u-17", 5, {"shredded": True, "cancelled": 1})]
+    assert (await api.seats("acme", OWNER))[AgentKind.STUB].state is SeatState.REVOKED
+
+
+async def test_revoking_an_unstored_seat_still_ends_its_sessions(api, admin):
+    claude = await make_sub_task(api, kind=AgentKind.CLAUDE_CODE)
+    done = await api.revoke_seat(SeatKey("acme", OWNER, AgentKind.CLAUDE_CODE), OWNER)
+    assert (done.shredded, done.cancelled) == (False, 1)
+    assert await admin.fetchval("SELECT cancel_requested_at IS NOT NULL FROM task WHERE id = $1", claude)
+
+
+async def test_an_enrollment_has_no_turn_and_its_runner_input_no_repo(api, rec):
+    task_id = await make_sub_task(api, purpose=Purpose.ENROLL)
+    assert (await api.task("acme", task_id)).turns == []
+    await make_attempt(rec, task_id)
+    inp = await api.runner_input(task_id, 1)
+    assert (inp.purpose, inp.repo) == (Purpose.ENROLL, None)
+    assert isinstance(await api.poll(task_id, 1, None, True, True), Wait)
+
+
+async def test_a_task_records_its_owner_and_turn_1_is_theirs(api):
+    task = await api.task("acme", await make_sub_task(api))
+    assert task.owner == OWNER and [(u.turn_no, u.actor) for u in task.turns] == [(1, OWNER)]
+    assert (await api.task("acme", await make_task(api, key="gw"))).owner == "app"
+
+
+async def test_signed_in_is_recorded_on_every_poll_and_gates_turns(api, rec):
+    ref = await make_attempt(rec, await make_sub_task(api))
+    assert isinstance(await api.poll(ref.task_id, 1, None, True, False), Wait)
+    row = await attempt_of(rec, ref)
+    assert row.signed_in is False and row.signed_in_changed_at is None
+    assert isinstance(await api.poll(ref.task_id, 1, None, True, True), RunTurn)
+    row = await attempt_of(rec, ref)
+    assert row.signed_in is True and row.signed_in_changed_at is not None
+    flipped = row.signed_in_changed_at
+    await api.poll(ref.task_id, 1, 1, True, None)  # a runner that does not say changes nothing
+    await api.poll(ref.task_id, 1, 1, True, True)
+    row = await attempt_of(rec, ref)
+    assert row.signed_in is True and row.signed_in_changed_at == flipped
+
+
+async def test_a_blocked_turn_reruns_after_resume_in_the_same_attempt(api, rec, admin):
+    ref = await make_attempt(rec, await make_sub_task(api))
+    first = await api.poll(ref.task_id, 1, None, True, True)
+    assert isinstance(first, RunTurn) and first.turn_no == 1
+    later = datetime.now(UTC) + timedelta(hours=3)
+    await api.put_turn_report(ref.task_id, 1, 1, blocked(resets_at=later))
+    assert isinstance(await api.poll(ref.task_id, 1, None, True, True), Wait)
+    task = await api.task("acme", ref.task_id)
+    assert task.blocker == Blocker(kind="limit_reached", window="session", resets_at=later)
+    with pytest.raises(ReportFrozen):  # a blocked report stands until the turn is handed out again
+        await api.put_turn_report(ref.task_id, 1, 1, report(1))
+
+    assert await api.request_resume("acme", ref.task_id)
+    again = await api.poll(ref.task_id, 1, None, True, True)
+    assert isinstance(again, RunTurn) and again.turn_no == 1
+    run = await admin.fetchrow("SELECT * FROM turn_run WHERE task_id = $1", ref.task_id)
+    assert (run["tries"], run["report"], run["received_at"]) == (2, None, None)
+    assert await admin.fetchval("SELECT count(*) FROM attempt WHERE task_id = $1", ref.task_id) == 1
+    assert (await api.task("acme", ref.task_id)).blocker is None
+    assert isinstance(await api.poll(ref.task_id, 1, 1, True, True), Wait)  # handed once: tries stays 2
+    assert await admin.fetchval("SELECT tries FROM turn_run WHERE task_id = $1", ref.task_id) == 2
+    await api.put_turn_report(ref.task_id, 1, 1, report(1))
+    assert (await api.task("acme", ref.task_id)).turns[0].state == "succeeded"
+
+
+async def test_a_blocked_turn_reruns_once_its_reset_time_passes(api, rec, admin):
+    ref = await make_attempt(rec, await make_sub_task(api))
+    await api.poll(ref.task_id, 1, None, True, True)
+    await api.put_turn_report(ref.task_id, 1, 1, blocked(resets_at=datetime.now(UTC) - timedelta(seconds=1)))
+    assert isinstance(await api.poll(ref.task_id, 1, None, True, True), RunTurn)
+    assert await admin.fetchval("SELECT tries FROM turn_run WHERE task_id = $1", ref.task_id) == 2
+
+
+async def test_concurrent_polls_re_hand_a_blocked_turn_once(api, rec, admin):
+    ref = await make_attempt(rec, await make_sub_task(api))
+    await api.poll(ref.task_id, 1, None, True, True)
+    await api.put_turn_report(ref.task_id, 1, 1, blocked(resets_at=datetime.now(UTC) - timedelta(seconds=1)))
+    await asyncio.gather(*(api.poll(ref.task_id, 1, None, True, True) for _ in range(6)))
+    assert await admin.fetchval("SELECT tries FROM turn_run WHERE task_id = $1", ref.task_id) == 2
+
+
+async def test_resume_is_refused_on_a_finished_task(api, rec, admin):
+    task_id = await make_sub_task(api)
+    await admin.execute("UPDATE task SET terminal_at = now(), phase = 'succeeded' WHERE id = $1", task_id)
+    assert not await api.request_resume("acme", task_id)
+    assert not await api.request_resume("globex", await make_sub_task(api, key="other"))
+
+
+async def test_the_reconciler_loads_resume_and_signed_in(api, rec):
+    ref = await make_attempt(rec, await make_sub_task(api))
+    await api.poll(ref.task_id, 1, None, True, True)
+    await api.request_resume("acme", ref.task_id)
+    loaded_task = await loaded(rec, ref.task_id)
+    assert loaded_task.task.resume_requested_at is not None and loaded_task.attempts[0].signed_in is True
+    assert loaded_task.turn_runs[0].tries == 1
+
+
+async def test_keda_counts_only_gateway_sessions(api, rec, keda_pool):
+    await make_attempt(rec, await make_sub_task(api), sandbox_id="sb-s")
+    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 0
+    await make_attempt(rec, await make_task(api, key="gw"), sandbox_id="sb-g")
+    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 1
+
+
+async def test_attach_reads_the_task_spec_to_authorize_again(api, att):
+    task_id = await make_sub_task(api)
+    assert (await att.task_spec(task_id)).owner == OWNER

@@ -1,12 +1,16 @@
 -- Column ownership is part of the design: each column has one writer process,
 -- enforced with one Postgres role per process.
---   aidlc_api         run, task (INSERT; UPDATE cancel_requested_at, close_requested_at), turn (INSERT),
---                     attach_ticket (INSERT); ingest: event, attempt_report, turn_run,
---                     attempt (UPDATE runner_ready_at, runner_seen_at only)
+--   aidlc_api         run, task (INSERT; UPDATE cancel_requested_at, close_requested_at, resume_requested_at),
+--                     turn (INSERT), attach_ticket (INSERT), tenant_subscription, seat_consent (INSERT),
+--                     deposit_ticket (INSERT), the revoke (seat_credential state and shred, credential_audit INSERT);
+--                     ingest: event, attempt_report, turn_run,
+--                     attempt (UPDATE runner_ready_at, runner_seen_at, signed_in, signed_in_changed_at only)
 --   aidlc_reconciler  attempt (all other columns), turn (UPDATE published_sha),
 --                     task (UPDATE phase, phase_reason, terminal_at)
 --   aidlc_attach      terminal, terminal_lease, terminal_audit, attach_ticket (UPDATE used_at)
+--   aidlc_broker      seat_credential, seat_lease, credential_audit (INSERT), deposit_ticket (UPDATE used_at)
 --   aidlc_keda        SELECT on keda_active_attempts only
+-- No role but aidlc_broker can read a sealed credential.
 
 CREATE TABLE tenant (
   id                text PRIMARY KEY,
@@ -33,8 +37,12 @@ CREATE TABLE task (
   tenant_id           text NOT NULL REFERENCES tenant,
   key                 text NOT NULL,
   spec                jsonb NOT NULL,     -- TaskSpec, immutable
+  owner               text GENERATED ALWAYS AS (spec->>'owner') STORED,  -- the verified actor who created it
+  auth                text GENERATED ALWAYS AS (spec->'agent'->>'auth') STORED,
+  agent               text GENERATED ALWAYS AS (spec->'agent'->>'kind') STORED,
   cancel_requested_at timestamptz,        -- api, set once. Hard stop
   close_requested_at  timestamptz,        -- api, set once. Graceful
+  resume_requested_at timestamptz,        -- api, the owner's latest resume: re-runs a blocked turn reported before it
   phase               text NOT NULL DEFAULT 'queued',  -- reconciler
   phase_reason        text NOT NULL DEFAULT '',
   terminal_at         timestamptz,
@@ -42,6 +50,7 @@ CREATE TABLE task (
   UNIQUE (run_id, key)
 );
 CREATE INDEX task_nonterminal ON task (created_at) WHERE terminal_at IS NULL;
+CREATE INDEX task_seat_live ON task (tenant_id, owner, agent) WHERE auth = 'subscription' AND terminal_at IS NULL;
 
 -- One row per sandbox incarnation. Retrying an infra failure is attempt n+1, started from the branch head.
 CREATE TABLE attempt (
@@ -55,7 +64,9 @@ CREATE TABLE attempt (
   runner_exit_code    int,                 -- set once by ProbeRunner (-1 = died without writing one)
   runner_ready_at     timestamptz,         -- ingest, set once: first poll after the clone
   runner_seen_at      timestamptz,         -- ingest, every poll (heartbeat)
-  close_reason        text,                -- set once: user | idle | deadline | batch_done
+  signed_in           bool NOT NULL DEFAULT false,  -- ingest, subscription: the runner's report on every poll
+  signed_in_changed_at timestamptz,        -- ingest, when signed_in last flipped
+  close_reason        text,                -- set once: user | idle | deadline | batch_done | signin_timeout
   closed_at           timestamptz,
   terminate_reason    text,                -- set once, before a hard delete
   outcome             jsonb,               -- Outcome, set once
@@ -96,6 +107,7 @@ CREATE TABLE turn_run (                    -- ingest: a turn handed to an attemp
   started_at  timestamptz NOT NULL DEFAULT now(),
   report      jsonb,                       -- TurnReport (cumulative patch vs the attempt's base)
   received_at timestamptz,
+  tries       int  NOT NULL DEFAULT 1,     -- a blocked turn handed out again resets this row and counts here
   PRIMARY KEY (task_id, turn_no, attempt_no),
   FOREIGN KEY (task_id, turn_no) REFERENCES turn,
   FOREIGN KEY (task_id, attempt_no) REFERENCES attempt
@@ -152,9 +164,91 @@ CREATE TABLE terminal_audit (              -- attach, append-only
   at         timestamptz NOT NULL DEFAULT now()
 );
 
--- The one contract KEDA depends on: live sessions keep the gateway up.
+-- Subscriptions ------------------------------------------------------------------------------------------
+-- A seat is (tenant, owner, agent): one person's connection to one vendor plan.
+
+CREATE TABLE tenant_subscription (         -- api: the admin's switch per vendor, off by default
+  tenant_id   text NOT NULL REFERENCES tenant,
+  agent       text NOT NULL,
+  enabled     bool NOT NULL DEFAULT false,
+  allow_batch bool NOT NULL DEFAULT false, -- interactive only even where the vendor would allow unattended runs
+  attested_by text,                        -- the admin who attested the profile's tenant_attestation
+  attested_at timestamptz,
+  PRIMARY KEY (tenant_id, agent),
+  -- Claude runs only for a company that accepted Anthropic's Commercial Terms, and someone said so on record.
+  CHECK (NOT enabled OR agent <> 'claude_code' OR (attested_by IS NOT NULL AND attested_at IS NOT NULL))
+);
+
+CREATE TABLE seat_consent (                -- api, append-only: each disclosure version an owner accepted
+  tenant_id          text NOT NULL REFERENCES tenant,
+  owner              text NOT NULL,
+  agent              text NOT NULL,
+  disclosure_version text NOT NULL,
+  consented_at       timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, owner, agent, disclosure_version)
+);
+
+-- The stored credential, never Claude's. `sealed` is AES-256-GCM under a per-write data key, wrapped by the KEK,
+-- AAD = tenant|owner|agent. Revoke shreds the blob and the wrapped key but keeps the row, so the generation
+-- fence survives: a check-in from before the revoke can never write a credential back.
+CREATE TABLE seat_credential (             -- broker; api only for the revoke
+  tenant_id    text NOT NULL REFERENCES tenant,
+  owner        text NOT NULL,
+  agent        text NOT NULL CHECK (agent <> 'claude_code'),
+  state        text NOT NULL CHECK (state IN ('connected', 'expired', 'revoked')),
+  generation   int  NOT NULL DEFAULT 0,    -- bumped by every write; check-in and expiry compare-and-set on it
+  kek_id       text,
+  wrapped_dek  bytea,
+  nonce        bytea,
+  sealed       bytea,
+  hint         text,                       -- last four characters of a pasted key
+  connected_at timestamptz,
+  last_used_at timestamptz,                -- broker, on checkout
+  PRIMARY KEY (tenant_id, owner, agent),
+  CHECK ((state = 'revoked') = (sealed IS NULL)),  -- expired keeps the blob: one stray 401 destroys nothing
+  CHECK (sealed IS NULL OR (wrapped_dek IS NOT NULL AND nonce IS NOT NULL AND kek_id IS NOT NULL))
+);
+
+CREATE TABLE seat_lease (                  -- broker: who holds a rotating credential; ends when that attempt gets an outcome
+  tenant_id  text NOT NULL,
+  owner      text NOT NULL,
+  agent      text NOT NULL,
+  task_id    text NOT NULL,
+  attempt_no int  NOT NULL,
+  taken_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, owner, agent),
+  FOREIGN KEY (task_id, attempt_no) REFERENCES attempt
+);
+
+CREATE TABLE credential_audit (            -- broker, and api for revoked; append-only, never a value
+  id         bigserial PRIMARY KEY,
+  tenant_id  text NOT NULL,
+  owner      text NOT NULL,
+  agent      text NOT NULL,
+  action     text NOT NULL CHECK (action IN ('deposited', 'enrolled', 'checked_out', 'checked_in', 'stale_checkin',
+                                             'expired', 'revoked', 'denied')),
+  task_id    text,
+  attempt_no int,
+  actor      text,                         -- who asked, where a person did (deposit, revoke)
+  generation int,
+  detail     jsonb NOT NULL DEFAULT '{}',  -- reason codes, sizes, counts
+  at         timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX credential_audit_seat ON credential_audit (tenant_id, owner, agent, id);
+
+CREATE TABLE deposit_ticket (              -- api INSERT, broker UPDATE used_at. Single use, 5 minutes, hash only
+  ticket_sha256 text PRIMARY KEY,
+  tenant_id     text NOT NULL REFERENCES tenant,
+  owner         text NOT NULL,
+  agent         text NOT NULL CHECK (agent <> 'claude_code'),
+  expires_at    timestamptz NOT NULL,
+  used_at       timestamptz
+);
+
+-- The one contract KEDA depends on: live gateway-mode sessions keep the gateway up. A seat never uses it.
 CREATE VIEW keda_active_attempts AS
-  SELECT count(*)::int AS n FROM attempt WHERE outcome IS NULL;
+  SELECT count(*)::int AS n FROM attempt a JOIN task t ON t.id = a.task_id
+  WHERE a.outcome IS NULL AND t.auth = 'gateway';
 
 -- Notifications, payload = task_id:
 --   task_changed    api (run, cancel, close, turn), ingest (turn report, final report, ready) -> reconciler wakes
@@ -175,12 +269,15 @@ EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
   CREATE ROLE aidlc_attach LOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+  CREATE ROLE aidlc_broker LOGIN;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 GRANT SELECT ON tenant, run, task, attempt, attempt_report, turn, turn_run, event, terminal_lease
   TO aidlc_api, aidlc_reconciler;
 GRANT INSERT ON run, task, turn, attach_ticket TO aidlc_api;
-GRANT UPDATE (cancel_requested_at, close_requested_at) ON task TO aidlc_api;
-GRANT UPDATE (runner_ready_at, runner_seen_at) ON attempt TO aidlc_api;
+GRANT UPDATE (cancel_requested_at, close_requested_at, resume_requested_at) ON task TO aidlc_api;
+GRANT UPDATE (runner_ready_at, runner_seen_at, signed_in, signed_in_changed_at) ON attempt TO aidlc_api;
 GRANT INSERT, UPDATE ON attempt_report, turn_run TO aidlc_api;
 GRANT INSERT ON event TO aidlc_api;
 GRANT USAGE ON SEQUENCE event_id_seq TO aidlc_api;
@@ -196,3 +293,18 @@ GRANT INSERT, UPDATE, DELETE ON terminal, terminal_lease TO aidlc_attach;
 GRANT INSERT ON terminal_audit TO aidlc_attach;
 GRANT USAGE ON SEQUENCE terminal_audit_id_seq TO aidlc_attach;
 GRANT SELECT ON keda_active_attempts TO aidlc_keda;
+GRANT SELECT, INSERT, UPDATE ON tenant_subscription TO aidlc_api;
+GRANT SELECT, INSERT ON seat_consent TO aidlc_api;
+GRANT INSERT ON deposit_ticket TO aidlc_api;
+GRANT SELECT (tenant_id, owner, agent, state, generation, hint, connected_at, last_used_at) ON seat_credential TO aidlc_api;
+GRANT UPDATE (state, generation, kek_id, wrapped_dek, nonce, sealed) ON seat_credential TO aidlc_api;  -- the revoke's shred
+GRANT SELECT, INSERT ON credential_audit TO aidlc_api;
+GRANT USAGE ON SEQUENCE credential_audit_id_seq TO aidlc_api;
+GRANT SELECT (id, tenant_id, owner, agent, auth, cancel_requested_at, terminal_at) ON task TO aidlc_broker;
+GRANT SELECT (task_id, attempt_no, sandbox_id, outcome) ON attempt TO aidlc_broker;  -- liveness and the sandbox binding
+GRANT SELECT ON tenant_subscription, seat_consent TO aidlc_broker;
+GRANT SELECT, INSERT, UPDATE ON seat_credential TO aidlc_broker;
+GRANT SELECT, INSERT, UPDATE, DELETE ON seat_lease TO aidlc_broker;
+GRANT INSERT ON credential_audit TO aidlc_broker;
+GRANT USAGE ON SEQUENCE credential_audit_id_seq TO aidlc_broker;
+GRANT SELECT, UPDATE (used_at) ON deposit_ticket TO aidlc_broker;

@@ -102,6 +102,18 @@ def refuse_start(spec: TaskSpec, actor: Actor, tenant_sub: TenantSubscription | 
     return None
 
 
+def refuse_deposit(key: SeatKey, actor: Actor, tenant_sub: TenantSubscription | None, seat: SeatStatus | None) -> Refusal | None:
+    """The API's gate before minting a deposit ticket for a pasted key: the same person, switch and consent rules as
+    refuse_start, for a seat that has no task yet."""
+    if actor.id == APP_ACTOR or actor.id != key.owner:
+        return Refusal.NOT_A_PERSON
+    if tenant_sub is None or not tenant_sub.enabled:
+        return Refusal.TENANT_DISABLED
+    if seat is None or seat.consent_version != SUBSCRIPTIONS[key.agent].disclosure_version:
+        return Refusal.CONSENT_REQUIRED
+    return None
+
+
 # --------------------------------------------------------------------------- who may take or replace the blob
 
 

@@ -3,14 +3,15 @@
 It is its own process because it holds the OpenSandbox server key, which can exec into any sandbox,
 and dispatch-api (which sandboxes can reach on :8081) must not. It accepts no traffic from sandboxes.
 
-  1. dispatch-api authorizes the person and mints a single-use 60 s ticket.
+  1. dispatch-api authorizes the person and mints a single-use 60 s ticket that names them.
   2. The browser connects to /v1/terminal and sends {"type": "auth", "ticket": ...} as its first frame.
+     Redeeming it runs `authorize` again for the ticket's person: a subscription terminal is its owner's alone.
   3. One controller per task, held by a Postgres lease (the server proxy hides execd's own 409).
      Viewers attach upstream with ?mode=viewer, and their frames are dropped here too.
   4. Frames are execd's PTY protocol, unchanged: binary 0x01 stdout / 0x02 stderr / 0x03 replay out,
      JSON stdin / resize / signal (or binary 0x00 stdin) in.
 
-Close codes: 4401 bad ticket, 4403 not allowed to control, 4404 no live sandbox, 4409 another
+Close codes: 4401 bad ticket, 4403 not this person's terminal or not allowed to control, 4404 no live sandbox, 4409 another
 controller holds the lease (reason = who), 4410 evicted by a takeover.
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ import uvicorn
 import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from aidlc.dispatch.domain import Act, Actor, authorize
 from aidlc.dispatch.opensandbox_backend import EXECD_PORT, OpenSandboxConfig
 from aidlc.dispatch.store import AttachStore, create_pool, listen_forever
 
@@ -156,6 +158,13 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
         audit = lambda action, detail=None: store.audit(ticket.task_id, attempt_no, ticket.actor, ticket.mode, action, detail)  # noqa: E731
         conn_id = uuid.uuid4().hex
         control = ticket.mode == "control"
+        acts = [Act.TERMINAL_CONTROL if control else Act.TERMINAL_VIEW] + ([Act.TAKEOVER] if ticket.takeover else [])
+        spec = await store.task_spec(ticket.task_id)
+        # Terminal acts are never an admin's, so the ticket's person is enough to decide.
+        if denied := next((d for act in acts if (d := authorize(spec, Actor(ticket.actor), act)) is not None), None):
+            await audit("denied", {"why": denied.code})
+            await ws.close(4403, denied.why[:120])
+            return
         if control:
             if not await store.tenant_allows_control(ticket.tenant_id):
                 await audit("denied", {"why": "tenant is view-only"})

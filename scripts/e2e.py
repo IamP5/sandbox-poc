@@ -108,8 +108,8 @@ def wait_tasks(task_ids: list[str], timeout_s: float, until=lambda t: t["state"]
 
 
 def follow_up(task_id: str, text: str, interrupt: bool = False) -> httpx.Response:
-    return httpx.post(f"{API}/v1/tasks/{task_id}/turns", headers={**HEADERS, "Idempotency-Key": uuid.uuid4().hex},
-                      json={"instruction": text, "actor": "alice", "interrupt": interrupt}, timeout=10)
+    return httpx.post(f"{API}/v1/tasks/{task_id}/turns", headers={**HEADERS, "Idempotency-Key": uuid.uuid4().hex, "X-Actor": "alice"},
+                      json={"instruction": text, "interrupt": interrupt}, timeout=10)
 
 
 def sandboxes_for(task_id: str) -> list[dict]:
@@ -236,8 +236,8 @@ def s_idempotency() -> None:
 async def _terminal_checks(task_id: str, url: str) -> None:
 
     def ticket(mode: str, takeover: bool = False) -> str:
-        r = httpx.post(f"{API}/v1/tasks/{task_id}/terminal", headers=HEADERS, json={"actor": f"{mode}-person", "mode": mode,
-                       "takeover": takeover}, timeout=10)
+        r = httpx.post(f"{API}/v1/tasks/{task_id}/terminal", headers={**HEADERS, "X-Actor": f"{mode}-person"},
+                       json={"mode": mode, "takeover": takeover}, timeout=10)
         assert r.status_code == 201, r.text
         return r.json()["ticket"]
 

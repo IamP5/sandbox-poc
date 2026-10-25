@@ -30,10 +30,10 @@ task = (await dispatch.post("/v1/runs", headers=idem(f"{t.id}:start:{n}"), json=
 async for ev in sse(f"/v1/tasks/{task['id']}/events"):              # snapshot first, reconnect-safe
     ui.push(ev)                                                      # state, turn.started, agent.tool_use, ...
 
-await dispatch.post(f"/v1/tasks/{tid}/turns", headers=idem(msg.id),
-                    json={"instruction": msg.text, "actor": user.id, "interrupt": msg.stop_first})
+await dispatch.post(f"/v1/tasks/{tid}/turns", headers={**idem(msg.id), "X-Actor": user.id},
+                    json={"instruction": msg.text, "interrupt": msg.stop_first})
 
-t = await dispatch.post(f"/v1/tasks/{tid}/terminal", json={"actor": user.id, "mode": "control"})
+t = await dispatch.post(f"/v1/tasks/{tid}/terminal", headers={"X-Actor": user.id}, json={"mode": "control"})
 return {"ws": t["url"], "ticket": t["ticket"]}                     # browser sends {"type":"auth","ticket"} first
 
 await dispatch.post(f"/v1/tasks/{tid}/close")                        # graceful; cancel stays the hard stop

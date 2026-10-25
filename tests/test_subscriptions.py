@@ -29,6 +29,7 @@ from aidlc.contracts import (
     SubscriptionProfile,
     TurnReport,
 )
+from aidlc.disclosures import DISCLOSURES
 from aidlc.dispatch.domain import Act, Actor, SeatKey, TaskSpec, authorize, authorize_seat
 from aidlc.egress_proxy import listeners
 from aidlc.egress_render import network_policy, pool_meta
@@ -43,6 +44,7 @@ from aidlc.seats import (
     may_checkin,
     may_checkout,
     next_state,
+    refuse_deposit,
     refuse_start,
 )
 T0 = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
@@ -53,7 +55,8 @@ ALL_PROFILES = (*SUBSCRIPTIONS.values(), STUB_IN_SESSION)
 def sub_spec(kind: AgentKind = AgentKind.CODEX, *, interactive: bool = True, owner: str = "u-17", **kw) -> TaskSpec:
     agent = kw.pop("agent", None) or AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION)
     repo = kw.pop("repo", RepoRef(name="demo"))
-    return TaskSpec(key="k", repo=repo, instruction="go", interactive=interactive, owner=owner, agent=agent, **kw)
+    instruction = kw.pop("instruction", None if kw.get("purpose") is Purpose.ENROLL else "go")
+    return TaskSpec(key="k", repo=repo, instruction=instruction, interactive=interactive, owner=owner, agent=agent, **kw)
 
 
 # --------------------------------------------------------------------------- contracts
@@ -206,6 +209,8 @@ def test_enroll_rules():
         dict(kind=AgentKind.CODEX, repo=None, purpose=Purpose.ENROLL, interactive=False),
         dict(kind=AgentKind.CODEX, purpose=Purpose.ENROLL),  # an enrollment has no repo
         dict(kind=AgentKind.CODEX, repo=None),  # work needs a repo
+        dict(kind=AgentKind.CODEX, instruction=None),  # and an instruction
+        dict(kind=AgentKind.CODEX, repo=None, purpose=Purpose.ENROLL, instruction="go"),  # an enrollment takes no turn
     ):
         with pytest.raises(ValidationError):
             sub_spec(**bad)
@@ -248,6 +253,24 @@ def test_claude_needs_the_tenants_attestation_but_no_stored_seat():
                         consent_version=SUBSCRIPTIONS[AgentKind.CLAUDE_CODE].disclosure_version)
     assert refuse_start(claude, OWNER, unattested, status) is Refusal.TENANT_DISABLED
     assert refuse_start(claude, OWNER, attested, status) is None
+
+
+def test_refuse_deposit():
+    kiro = SeatKey("acme", "u-17", AgentKind.KIRO)
+    on = TenantSubscription("acme", AgentKind.KIRO, enabled=True, allow_batch=False, attested_by=None, attested_at=None)
+    consented = SeatStatus(key=kiro, state=SeatState.NOT_CONNECTED, generation=0,
+                           consent_version=SUBSCRIPTIONS[AgentKind.KIRO].disclosure_version)
+    assert refuse_deposit(kiro, OWNER, on, consented) is None
+    assert refuse_deposit(kiro, MATE, on, consented) is Refusal.NOT_A_PERSON
+    assert refuse_deposit(kiro, Actor("app"), on, consented) is Refusal.NOT_A_PERSON
+    assert refuse_deposit(kiro, OWNER, None, consented) is Refusal.TENANT_DISABLED
+    assert refuse_deposit(kiro, OWNER, on, None) is Refusal.CONSENT_REQUIRED
+
+
+@pytest.mark.parametrize("profile", ALL_PROFILES, ids=lambda p: p.terms_url)
+def test_every_profile_has_a_disclosure_for_its_version(profile):
+    kind = next((k for k, v in SUBSCRIPTIONS.items() if v is profile), AgentKind.STUB)
+    assert DISCLOSURES[(kind, profile.disclosure_version)]
 
 
 def facts(attempt_no: int = 1, *, task: str = "t1", key: SeatKey = CODEX, purpose: Purpose = Purpose.WORK,

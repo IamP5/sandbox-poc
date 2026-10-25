@@ -82,13 +82,13 @@ curl -N localhost:8080/v1/tasks/<task-id>/events -H "Authorization: Bearer $TOKE
 Send a follow-up:
 
 ```bash
-curl -s localhost:8080/v1/tasks/<task-id>/turns -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: msg-1" -H 'Content-Type: application/json' -d '{"instruction":"Also add refunds.","actor":"alice"}'
+curl -s localhost:8080/v1/tasks/<task-id>/turns -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: msg-1" -H "X-Actor: alice" -H 'Content-Type: application/json' -d '{"instruction":"Also add refunds."}'
 ```
 
 Ask for a terminal ticket. The response has the WebSocket URL and a single-use ticket, which the client sends as its first frame, `{"type":"auth","ticket":"..."}`:
 
 ```bash
-curl -s localhost:8080/v1/tasks/<task-id>/terminal -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"actor":"alice","mode":"control"}'
+curl -s localhost:8080/v1/tasks/<task-id>/terminal -H "Authorization: Bearer $TOKEN" -H "X-Actor: alice" -H 'Content-Type: application/json' -d '{"mode":"control"}'
 ```
 
 Close the session. Its final snapshot, edits made in the terminal included, becomes the last commit:

@@ -110,7 +110,7 @@ class TaskSpec(BaseModel):
     owner: str = Field(APP_ACTOR, min_length=1, max_length=200)
     purpose: Purpose = Purpose.WORK
     repo: RepoRef | None = None  # required for work; an enrollment has none
-    instruction: str = Field(min_length=1, max_length=50_000)  # becomes turn 1
+    instruction: str | None = Field(None, min_length=1, max_length=50_000)  # becomes turn 1; an enrollment has none
     context: tuple[ContextFile, ...] = ()
     verify_commands: tuple[str, ...] = ()
     agent: AgentSpec = AgentSpec()
@@ -120,8 +120,10 @@ class TaskSpec(BaseModel):
 
     @model_validator(mode="after")
     def _subscription_rules(self) -> TaskSpec:
-        if (self.repo is None) != (self.purpose is Purpose.ENROLL):
-            raise ValueError("a work task needs a repo, and an enrollment has none")
+        if self.purpose is Purpose.WORK and (self.repo is None or self.instruction is None):
+            raise ValueError("a work task needs a repo and an instruction")
+        if self.purpose is Purpose.ENROLL and (self.repo is not None or self.instruction is not None):
+            raise ValueError("an enrollment has no repo and no instruction: it takes no turn")
         sub = self.agent.subscription
         if sub is None:
             if self.purpose is Purpose.ENROLL:
@@ -554,10 +556,14 @@ def unblocked(run: TurnRunRow, now: datetime, resume_requested_at: datetime | No
 
 def task_blocker(s: TaskSnapshot) -> Blocker | None:
     """What the owner must act on, for the task view, so callers never parse phase_reason."""
-    latest = s.attempts[-1] if s.attempts else None
-    if latest is not None and latest.close_reason is CloseReason.SIGNIN_TIMEOUT:
+    return blocker_of(s.attempts[-1].close_reason if s.attempts else None, s.turn_runs)
+
+
+def blocker_of(latest_close: CloseReason | None, runs: Iterable[TurnRunRow]) -> Blocker | None:
+    """task_blocker over the latest attempt's close reason and every run, so the read side needs no snapshot."""
+    if latest_close is CloseReason.SIGNIN_TIMEOUT:
         return Blocker(kind="credential_required", detail="nobody signed in within signin_timeout_s")
-    newest = {r.turn_no: r for r in s.turn_runs}  # ordered by attempt_no, so the latest attempt's run wins
+    newest = {r.turn_no: r for r in sorted(runs, key=lambda r: r.attempt_no)}  # the latest attempt's run wins
     return next((r.report.blocker for _, r in sorted(newest.items()) if is_blocked(r)), None)
 
 

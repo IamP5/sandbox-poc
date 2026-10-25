@@ -361,7 +361,8 @@ class RunnerInput(BaseModel):
     v: Literal[2] = 2
     task_id: str
     attempt_no: int
-    repo: RepoRef
+    purpose: Purpose = Purpose.WORK
+    repo: RepoRef | None  # None exactly for an enrollment: nothing is cloned and no turn comes
     start_sha: str | None  # clone this commit (the published head) when resuming after a retry
     context: tuple[ContextFile, ...] = ()
     verify_commands: tuple[str, ...] = ()

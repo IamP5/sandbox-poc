@@ -14,10 +14,11 @@ import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import AgentKind, ExitCode, GatewayHealth, OutcomeDigest, Wire
+from aidlc.contracts import AgentKind, AgentSpec, AuthMode, ExitCode, GatewayHealth, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
-from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase
-from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, create_pool
+from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app
+from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
+from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
 pytest_plugins = ["test_cp_pg"]
@@ -28,12 +29,12 @@ GLOBEX = token_header("globex")
 SHA = "a" * 40
 
 
-def run_body(*keys: str, agent: str = "stub", interactive: bool = True, **task_fields) -> dict:
+def run_body(*keys: str, agent: str | dict = "stub", interactive: bool = True, **task_fields) -> dict:
     return {
         "labels": {"aidlc.intent": "261025-checkout"},
         "tasks": [
             {"key": k, "repo": {"name": "demo", "base_ref": "main"}, "instruction": f"build {k}",
-             "agent": {"kind": agent}, "interactive": interactive, **task_fields}
+             "agent": agent if isinstance(agent, dict) else {"kind": agent}, "interactive": interactive, **task_fields}
             for k in keys
         ],
     }
@@ -255,11 +256,11 @@ async def test_reads_are_tenant_scoped(api):
         ("GET", f"/v1/tasks/{task_id}/patch", {}),
         ("GET", f"/v1/tasks/{task_id}/events", {}),
         ("GET", f"/v1/runs/{run['id']}/events", {}),
-        ("POST", f"/v1/tasks/{task_id}/turns", {"json": {"instruction": "x", "actor": "eve"}, "headers": {"Idempotency-Key": "k"}}),
+        ("POST", f"/v1/tasks/{task_id}/turns", {"json": {"instruction": "x"}, "headers": {"Idempotency-Key": "k"}}),
         ("POST", f"/v1/tasks/{task_id}/close", {}),
         ("POST", f"/v1/tasks/{task_id}/cancel", {}),
         ("POST", f"/v1/runs/{run['id']}/cancel", {}),
-        ("POST", f"/v1/tasks/{task_id}/terminal", {"json": {"actor": "eve"}}),
+        ("POST", f"/v1/tasks/{task_id}/terminal", {"json": {}}),
     ]:
         headers = {**GLOBEX, **kwargs.pop("headers", {})}
         response = await api.request(method, path, headers=headers, **kwargs)
@@ -359,8 +360,8 @@ async def test_healthz(api, ingest):
 
 async def test_follow_up_turn_is_accepted_and_replays(api):
     task = await new_task(api)
-    payload = {"instruction": "now add tests", "actor": "ana"}
-    first = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t2"})
+    payload = {"instruction": "now add tests"}
+    first = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t2", "X-Actor": "ana"})
     assert first.status_code == 202
     assert first.json()["turn_no"] == 2
     assert [(t["turn_no"], t["actor"]) for t in first.json()["task"]["turns"]] == [(1, "app"), (2, "ana")]
@@ -374,25 +375,25 @@ async def test_follow_up_turn_is_accepted_and_replays(api):
 async def test_follow_up_validation_and_auth(api):
     task = await new_task(api)
     url = f"/v1/tasks/{task['id']}/turns"
-    assert (await api.post(url, json={"instruction": "x", "actor": "a"})).status_code == 401
-    assert (await api.post(url, json={"instruction": "x", "actor": "a"}, headers=ACME)).status_code == 400
+    assert (await api.post(url, json={"instruction": "x"})).status_code == 401
+    assert (await api.post(url, json={"instruction": "x"}, headers=ACME)).status_code == 400
     key = {**ACME, "Idempotency-Key": "k"}
-    assert (await api.post(url, json={"instruction": "", "actor": "a"}, headers=key)).status_code == 422
-    assert (await api.post(url, json={"instruction": "x"}, headers=key)).status_code == 422
-    assert (await api.post(url, json={"instruction": "x", "actor": "a", "extra": 1}, headers=key)).status_code == 422
-    assert (await api.post("/v1/tasks/nope/turns", json={"instruction": "x", "actor": "a"}, headers=key)).status_code == 404
+    assert (await api.post(url, json={"instruction": ""}, headers=key)).status_code == 422
+    assert (await api.post(url, json={"instruction": "x", "actor": "eve"}, headers=key)).status_code == 422  # X-Actor names the person
+    assert (await api.post(url, json={"instruction": "x", "extra": 1}, headers=key)).status_code == 422
+    assert (await api.post("/v1/tasks/nope/turns", json={"instruction": "x"}, headers=key)).status_code == 404
 
 
 async def test_follow_up_on_a_batch_task_is_409(api):
     task = await new_task(api, interactive=False)
-    response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x", "actor": "a"}, headers={**ACME, "Idempotency-Key": "k"})
+    response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x"}, headers={**ACME, "Idempotency-Key": "k"})
     assert response.status_code == 409
 
 
 async def test_follow_up_after_close_is_409(api):
     task = await new_task(api)
     assert (await api.post(f"/v1/tasks/{task['id']}/close", headers=ACME)).status_code == 202
-    response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x", "actor": "a"}, headers={**ACME, "Idempotency-Key": "k"})
+    response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x"}, headers={**ACME, "Idempotency-Key": "k"})
     assert response.status_code == 409
 
 
@@ -402,7 +403,7 @@ async def test_follow_up_after_cancel_or_terminal_is_409(api, rec):
     finished = await new_task(api, key="b")
     await rec.set_task_phase(finished["id"], TaskPhase.SUCCEEDED, "")
     for task in (cancelled, finished):
-        response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x", "actor": "a"}, headers={**ACME, "Idempotency-Key": "k"})
+        response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x"}, headers={**ACME, "Idempotency-Key": "k"})
         assert response.status_code == 409
 
 
@@ -410,7 +411,7 @@ async def test_follow_up_after_the_runner_was_told_to_close_is_409(api, rec):
     task = await new_task(api)
     ref = await bound(rec, task["id"])
     await rec.request_close(ref, CloseReason.DEADLINE)
-    response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x", "actor": "a"}, headers={**ACME, "Idempotency-Key": "k"})
+    response = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "x"}, headers={**ACME, "Idempotency-Key": "k"})
     assert response.status_code == 409
 
 
@@ -470,20 +471,20 @@ async def test_cancel_run_leaves_finished_tasks_alone(api, rec):
 async def test_terminal_needs_a_live_attempt(api, rec):
     task = await new_task(api)
     url = f"/v1/tasks/{task['id']}/terminal"
-    assert (await api.post(url, json={"actor": "ana"}, headers=ACME)).status_code == 409
+    assert (await api.post(url, json={}, headers=ACME)).status_code == 409
     ref = AttemptRef(task["id"], 1)
     await rec.insert_attempt(ref, None)
-    assert (await api.post(url, json={"actor": "ana"}, headers=ACME)).status_code == 409  # not bound yet
+    assert (await api.post(url, json={}, headers=ACME)).status_code == 409  # not bound yet
     await rec.bind(ref, "sb-1")
-    assert (await api.post(url, json={"actor": "ana"}, headers=ACME)).status_code == 201
+    assert (await api.post(url, json={}, headers=ACME)).status_code == 201
     await rec.finalize(ref, Outcome(kind=OutcomeKind.CLOSED))
-    assert (await api.post(url, json={"actor": "ana"}, headers=ACME)).status_code == 409
+    assert (await api.post(url, json={}, headers=ACME)).status_code == 409
 
 
 async def test_terminal_ticket_in_view_mode(api, rec, admin, clean):
     task = await new_task(api)
     await bound(rec, task["id"])
-    response = await api.post(f"/v1/tasks/{task['id']}/terminal", json={"actor": "ana"}, headers=ACME)
+    response = await api.post(f"/v1/tasks/{task['id']}/terminal", json={}, headers={**ACME, "X-Actor": "ana"})
     assert response.status_code == 201
     body = response.json()
     assert body["mode"] == "view" and body["expires_in_s"] == 60 and body["url"].startswith("ws")
@@ -508,7 +509,7 @@ async def test_terminal_ticket_in_view_mode(api, rec, admin, clean):
 async def test_terminal_control_mode_and_takeover_are_recorded(api, rec, admin):
     task = await new_task(api)
     await bound(rec, task["id"])
-    response = await api.post(f"/v1/tasks/{task['id']}/terminal", json={"actor": "ana", "mode": "control", "takeover": True}, headers=ACME)
+    response = await api.post(f"/v1/tasks/{task['id']}/terminal", json={"mode": "control", "takeover": True}, headers=ACME)
     assert response.status_code == 201 and response.json()["mode"] == "control"
     row = await admin.fetchrow("SELECT mode, takeover FROM attach_ticket")
     assert (row["mode"], row["takeover"]) == ("control", True)
@@ -518,18 +519,18 @@ async def test_terminal_control_is_forbidden_for_a_view_only_tenant(api, rec, ad
     task = await new_task(api, headers=GLOBEX)
     await bound(rec, task["id"])
     url = f"/v1/tasks/{task['id']}/terminal"
-    assert (await api.post(url, json={"actor": "eve", "mode": "control"}, headers=GLOBEX)).status_code == 403
+    assert (await api.post(url, json={"mode": "control"}, headers=GLOBEX)).status_code == 403
     assert await admin.fetchval("SELECT count(*) FROM attach_ticket") == 0
-    assert (await api.post(url, json={"actor": "eve", "mode": "view"}, headers=GLOBEX)).status_code == 201
+    assert (await api.post(url, json={"mode": "view"}, headers=GLOBEX)).status_code == 201
 
 
 async def test_terminal_request_validation(api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
     url = f"/v1/tasks/{task['id']}/terminal"
-    assert (await api.post(url, json={"actor": "ana", "mode": "root"}, headers=ACME)).status_code == 422
-    assert (await api.post(url, json={}, headers=ACME)).status_code == 422
-    assert (await api.post(url, json={"actor": "ana"})).status_code == 401
+    assert (await api.post(url, json={"mode": "root"}, headers=ACME)).status_code == 422
+    assert (await api.post(url, json={"actor": "eve"}, headers=ACME)).status_code == 422  # X-Actor names the person
+    assert (await api.post(url, json={})).status_code == 401
 
 
 async def test_task_view_names_the_terminal_controller(api, rec, clean):
@@ -668,7 +669,7 @@ async def test_inbox_wakes_early_when_a_follow_up_arrives(api_pool, gateway, dat
         poll = asyncio.create_task(ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"])))
         await asyncio.sleep(0.2)
         assert not poll.done()
-        added = await public.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second", "actor": "ana"},
+        added = await public.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second"},
                                   headers={**ACME, "Idempotency-Key": "t2"})
         assert added.status_code == 202
         started = time.monotonic()
@@ -708,7 +709,7 @@ async def test_inbox_interrupts_the_running_turn_for_an_interrupting_follow_up(i
     task = await new_task(api)
     await bound(rec, task["id"])
     await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1}, headers=grant(task["id"]))
-    added = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "stop", "actor": "ana", "interrupt": True},
+    added = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "stop", "interrupt": True},
                            headers={**ACME, "Idempotency-Key": "t2"})
     assert added.status_code == 202
     response = await ingest.get(base(task["id"]) + "/inbox", params={"current": 1, "ready": 1}, headers=grant(task["id"]))
@@ -719,7 +720,7 @@ async def test_inbox_returns_a_run_of_turn_2_after_turn_1_is_reported(ingest, ap
     task = await new_task(api)
     await bound(rec, task["id"])
     await run_turn_1(ingest, task["id"])
-    await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second", "actor": "ana"}, headers={**ACME, "Idempotency-Key": "t2"})
+    await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second"}, headers={**ACME, "Idempotency-Key": "t2"})
     response = await ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"]))
     assert (response.json()["kind"], response.json()["turn_no"]) == ("run", 2)
 
@@ -986,3 +987,294 @@ async def test_event_streams_are_tenant_scoped(deps, api):
     finally:
         await foreign.stop()
     assert foreign.status == 404
+
+
+# --------------------------------------------------------------------------- subscriptions
+
+OWNER = {"X-Actor": "u-17"}
+MATE = {"X-Actor": "u-42"}
+TENANT_ADMIN = {"X-Actor": "u-99", "X-Actor-Admin": "true"}
+SUB_AGENT = {"kind": "stub", "auth": "subscription"}
+
+
+async def enable(api, agent: str = "stub", **body) -> httpx.Response:
+    return await api.put(f"/v1/admin/subscriptions/{agent}", json={"enabled": True, **body}, headers={**ACME, **TENANT_ADMIN})
+
+
+async def consent(api, agent: str = "stub", who=OWNER) -> httpx.Response:
+    version = (await api.get(f"/v1/subscriptions/{agent}/disclosure", headers=ACME)).json()["version"]
+    return await api.put(f"/v1/subscriptions/{agent}/consent", json={"version": version}, headers={**ACME, **who})
+
+
+async def connected(api, admin, agent: str = "stub", owner: str = "u-17") -> None:
+    """Switch on, consent, and the row credential-broker writes on a deposit (fake bytes)."""
+    assert (await enable(api, agent, allow_batch=True)).status_code == 200
+    assert (await consent(api, agent, {"X-Actor": owner})).status_code == 200
+    await admin.execute(
+        """INSERT INTO seat_credential (tenant_id, owner, agent, state, generation, kek_id, wrapped_dek, nonce, sealed, hint)
+           VALUES ('acme', $1, $2, 'connected', 1, 'kek', 'dek', 'nonce', 'FAKE-SEALED', 'ab12')""", owner, agent)
+
+
+async def sub_task(api, admin=None, *, interactive: bool = True, key: str = "orders") -> dict:
+    if admin is not None:
+        await connected(api, admin)
+    response = await create(api, f"sub-{time.monotonic_ns()}", run_body(key, interactive=interactive, agent=SUB_AGENT),
+                            {**ACME, **OWNER})
+    assert response.status_code == 201, response.text
+    return response.json()["tasks"][0]
+
+
+async def test_the_app_cannot_start_a_subscription_task(api, admin):
+    await connected(api, admin)
+    response = await create(api, "k", run_body("orders", agent=SUB_AGENT))
+    assert response.status_code == 422 and response.json()["error"] == "subscription_needs_user"
+    assert await admin.fetchval("SELECT count(*) FROM task") == 0
+
+
+async def test_the_owner_is_the_verified_actor_never_the_body(api, admin):
+    task = await sub_task(api, admin)
+    assert task["owner"] == "u-17" and [(t["turn_no"], t["actor"]) for t in task["turns"]] == [(1, "u-17")]
+    for field in ({"owner": "u-17"}, {"purpose": "enroll"}):
+        response = await create(api, f"k-{field}", run_body("x", agent=SUB_AGENT, **field), {**ACME, **OWNER})
+        assert response.status_code == 422, field
+    gateway = await new_task(api, key="gw")
+    assert gateway["owner"] == "app" and gateway["blocker"] is None
+
+
+async def test_the_same_key_and_body_from_another_person_is_another_run(api, admin):
+    body = run_body("orders")
+    assert (await create(api, "same", body, {**ACME, **OWNER})).status_code == 201
+    assert (await create(api, "same", body, {**ACME, **OWNER})).status_code == 200
+    assert (await create(api, "same", body, {**ACME, **MATE})).status_code == 422
+
+
+async def test_a_teammate_cannot_drive_watch_or_resume_a_subscription_task(api, admin, rec):
+    task = await sub_task(api, admin)
+    await bound(rec, task["id"])
+    url = f"/v1/tasks/{task['id']}"
+    refused = [
+        await api.post(url + "/turns", json={"instruction": "x"}, headers={**ACME, **MATE, "Idempotency-Key": "t1"}),
+        await api.post(url + "/turns", json={"instruction": "x", "interrupt": True}, headers={**ACME, **MATE, "Idempotency-Key": "t2"}),
+        await api.post(url + "/resume", headers={**ACME, **MATE}),
+        await api.post(url + "/terminal", json={"mode": "control"}, headers={**ACME, **MATE}),
+        await api.post(url + "/terminal", json={"mode": "view"}, headers={**ACME, **MATE}),
+        await api.post(url + "/terminal", json={"mode": "control", "takeover": True}, headers={**ACME, **MATE}),
+        await api.post(url + "/close", headers={**ACME, **MATE}),
+        await api.post(url + "/cancel", headers={**ACME, **MATE}),
+        await api.post(f"/v1/runs/{task['run_id']}/cancel", headers={**ACME, **MATE}),
+    ]
+    assert [(r.status_code, r.json()["error"]) for r in refused] == [(403, "not_owner")] * len(refused)
+    assert await admin.fetchval("SELECT count(*) FROM attach_ticket") == 0
+    assert await admin.fetchval("SELECT count(*) FROM turn") == 1
+    assert (await api.get(url, headers={**ACME, **MATE})).status_code == 200  # company work product: readable
+    assert (await api.post(url + "/turns", json={"instruction": "x"}, headers={**ACME, "Idempotency-Key": "t3"})).status_code == 403
+
+
+async def test_an_admin_can_stop_a_subscription_task_but_not_drive_it(api, admin, rec):
+    task = await sub_task(api, admin)
+    await bound(rec, task["id"])
+    url = f"/v1/tasks/{task['id']}"
+    as_admin = {**ACME, **TENANT_ADMIN}
+    assert (await api.post(url + "/turns", json={"instruction": "x"}, headers={**as_admin, "Idempotency-Key": "a"})).status_code == 403
+    assert (await api.post(url + "/resume", headers=as_admin)).status_code == 403
+    assert (await api.post(url + "/terminal", json={"mode": "view"}, headers=as_admin)).status_code == 403
+    assert (await api.post(url + "/close", headers=as_admin)).status_code == 202
+    other = await sub_task(api, key="other")
+    assert (await api.post(f"/v1/tasks/{other['id']}/cancel", headers=as_admin)).status_code == 202
+
+
+async def test_the_owner_drives_their_subscription_task(api, admin, rec):
+    task = await sub_task(api, admin)
+    await bound(rec, task["id"])
+    url = f"/v1/tasks/{task['id']}"
+    mine = {**ACME, **OWNER}
+    assert (await api.post(url + "/turns", json={"instruction": "x"}, headers={**mine, "Idempotency-Key": "a"})).status_code == 202
+    assert (await api.post(url + "/resume", headers=mine)).status_code == 202
+    assert await admin.fetchval("SELECT resume_requested_at IS NOT NULL FROM task") is True
+    response = await api.post(url + "/terminal", json={"mode": "control"}, headers=mine)
+    assert response.status_code == 201
+    assert await admin.fetchval("SELECT actor FROM attach_ticket") == "u-17"
+    assert (await api.post(url + "/close", headers=mine)).status_code == 202
+
+
+async def test_gateway_tasks_keep_todays_rules(api, rec):
+    task = await new_task(api, headers={**ACME, **OWNER})
+    await bound(rec, task["id"])
+    url = f"/v1/tasks/{task['id']}"
+    assert (await api.post(url + "/turns", json={"instruction": "x"}, headers={**ACME, **MATE, "Idempotency-Key": "a"})).status_code == 202
+    assert (await api.post(url + "/terminal", json={"mode": "control"}, headers={**ACME, **MATE})).status_code == 201
+    assert (await api.post(url + "/terminal", json={"mode": "control"}, headers=ACME)).status_code == 201
+    assert (await api.post(url + "/close", headers=ACME)).status_code == 202
+
+
+async def test_claude_cannot_be_enabled_without_an_attestation(api, admin):
+    assert (await api.put("/v1/admin/subscriptions/claude_code", json={"enabled": True}, headers={**ACME, **OWNER})).status_code == 403
+    refused = await enable(api, "claude_code")
+    assert refused.status_code == 422 and refused.json()["error"] == "attestation_required"
+    assert await admin.fetchval("SELECT count(*) FROM tenant_subscription") == 0
+    assert (await enable(api, "claude_code", allow_batch=True, attest_anthropic_commercial_terms=True)).status_code == 422
+    ok = await enable(api, "claude_code", attest_anthropic_commercial_terms=True)
+    assert ok.status_code == 200 and ok.json()["attested_by"] == "u-99" and ok.json()["enabled"]
+    off = await api.put("/v1/admin/subscriptions/claude_code", json={"enabled": False}, headers={**ACME, **TENANT_ADMIN})
+    assert off.json()["attested_by"] == "u-99"
+    assert (await enable(api, "claude_code")).status_code == 200  # the recorded attestation still stands
+    assert (await enable(api, "codex", attest_anthropic_commercial_terms=True)).status_code == 422
+    assert (await enable(api, "gateway")).status_code == 404
+
+
+async def test_the_start_gate_explains_each_refusal(api, admin):
+    def attempt(**fields):
+        return create(api, f"k-{time.monotonic_ns()}", run_body("orders", agent=SUB_AGENT, **fields), {**ACME, **OWNER})
+
+    assert (r := await attempt()).status_code == 403 and r.json()["error"] == "subscription_disabled"
+    await enable(api)
+    assert (r := await attempt()).status_code == 409 and r.json()["error"] == "consent_required"
+    await consent(api)
+    assert (r := await attempt()).status_code == 409 and r.json()["error"] == "seat_not_connected"
+    await admin.execute("""INSERT INTO seat_credential (tenant_id, owner, agent, state, kek_id, wrapped_dek, nonce, sealed)
+                           VALUES ('acme', 'u-17', 'stub', 'expired', 'k', 'd', 'n', 's')""")
+    assert (r := await attempt()).status_code == 409 and r.json()["error"] == "seat_expired"
+    await admin.execute("UPDATE seat_credential SET state = 'connected'")
+    assert (r := await attempt(interactive=False)).status_code == 403 and r.json()["error"] == "batch_disabled"
+    assert (await attempt()).status_code == 201
+
+
+async def test_cards_disclosure_and_consent(api):
+    assert (await api.get("/v1/subscriptions", headers=ACME)).status_code == 422
+    await enable(api, "kiro")
+    cards = {c["agent"]: c for c in (await api.get("/v1/subscriptions", headers={**ACME, **OWNER})).json()["subscriptions"]}
+    assert set(cards) == {"claude_code", "codex", "copilot", "kiro", "stub"}
+    assert (cards["kiro"]["enabled"], cards["kiro"]["connect"], cards["kiro"]["consented"], cards["kiro"]["state"]) == (
+        True, "paste", False, "not_connected")
+    assert (cards["claude_code"]["stored"], cards["claude_code"]["batch"], cards["claude_code"]["max_live"]) == (False, False, 2)
+    disclosure = (await api.get("/v1/subscriptions/claude_code/disclosure", headers=ACME)).json()
+    assert disclosure["stored"] is False and any("Team or Enterprise" in b for b in disclosure["bullets"])
+    assert disclosure["vendor_terms_url"].startswith("https://")
+    stale = await api.put("/v1/subscriptions/kiro/consent", json={"version": "2020-01-01.1"}, headers={**ACME, **OWNER})
+    assert stale.status_code == 409 and stale.json()["error"] == "stale_disclosure"
+    assert (await consent(api, "kiro")).json()["consented"] is True
+    assert (await api.get("/v1/subscriptions/nope/disclosure", headers=ACME)).status_code == 404
+
+
+async def test_deposit_ticket_points_at_the_broker(api, admin):
+    assert (await api.post("/v1/subscriptions/kiro/deposit-ticket", headers=ACME)).status_code == 422
+    await enable(api, "kiro")
+    no_consent = await api.post("/v1/subscriptions/kiro/deposit-ticket", headers={**ACME, **OWNER})
+    assert no_consent.status_code == 409 and no_consent.json()["error"] == "consent_required"
+    await consent(api, "kiro")
+    response = await api.post("/v1/subscriptions/kiro/deposit-ticket", headers={**ACME, **OWNER})
+    assert response.status_code == 201
+    body = response.json()
+    assert body["url"] == "https://localhost:8083/v1/deposit" and body["expires_in_s"] == 300
+    row = await admin.fetchrow("SELECT * FROM deposit_ticket")
+    assert (row["owner"], row["agent"], row["ticket_sha256"]) == ("u-17", "kiro", hashlib.sha256(body["ticket"].encode()).hexdigest())
+    assert (await api.post("/v1/subscriptions/codex/deposit-ticket", headers={**ACME, **OWNER})).json()["error"] == "not_pasted"
+    assert (await api.post("/v1/subscriptions/claude_code/deposit-ticket", headers={**ACME, **OWNER})).status_code == 409
+
+
+async def test_enroll_starts_a_work_less_session_once_per_key(api, admin):
+    headers = {**ACME, **OWNER, "Idempotency-Key": "e1"}
+    assert (await api.post("/v1/subscriptions/codex/enroll", headers=headers)).json()["error"] == "subscription_disabled"
+    await enable(api, "codex")
+    await consent(api, "codex")
+    first = await api.post("/v1/subscriptions/codex/enroll", headers=headers)
+    assert first.status_code == 201, first.text
+    task = first.json()
+    assert (task["owner"], task["key"], task["interactive"], task["turns"]) == ("u-17", "enroll", True, [])
+    spec = json.loads(await admin.fetchval("SELECT spec FROM task WHERE id = $1", task["id"]))
+    assert (spec["purpose"], spec["repo"], spec["agent"]["auth"]) == ("enroll", None, "subscription")
+    again = await api.post("/v1/subscriptions/codex/enroll", headers=headers)
+    assert again.status_code == 200 and again.json()["id"] == task["id"]
+    assert (await api.post("/v1/subscriptions/codex/enroll", headers={**ACME, **MATE, "Idempotency-Key": "e1"})).status_code == 422
+    assert (await api.post("/v1/subscriptions/kiro/enroll", headers=headers)).json()["error"] == "not_enrolled"
+    assert (await api.post("/v1/subscriptions/codex/enroll", headers={**ACME, "Idempotency-Key": "e2"})).status_code == 422
+
+
+async def test_revoke_and_audit_are_the_owners_or_an_admins(api, admin, rec):
+    task = await sub_task(api, admin)
+    await bound(rec, task["id"])
+    assert (await api.delete("/v1/subscriptions/stub", params={"owner": "u-17"}, headers={**ACME, **MATE})).status_code == 403
+    assert (await api.get("/v1/subscriptions/stub/audit", params={"owner": "u-17"}, headers={**ACME, **MATE})).status_code == 403
+    revoked = await api.delete("/v1/subscriptions/stub", headers={**ACME, **OWNER})
+    assert revoked.status_code == 202 and revoked.json() == {"agent": "stub", "owner": "u-17", "shredded": True, "cancelled": 1}
+    assert (await get_task(api, task["id"]))["cancelling"] is True
+    assert await admin.fetchval("SELECT sealed FROM seat_credential") is None
+    by_admin = await api.delete("/v1/subscriptions/stub", params={"owner": "u-17"}, headers={**ACME, **TENANT_ADMIN})
+    assert by_admin.status_code == 202 and by_admin.json()["shredded"] is False
+    mine = (await api.get("/v1/subscriptions/stub/audit", headers={**ACME, **OWNER})).json()["audit"]
+    assert [(a["action"], a["actor"]) for a in mine] == [("revoked", "u-99"), ("revoked", "u-17")]
+    assert (await api.get("/v1/subscriptions/stub/audit", params={"owner": "u-17"}, headers={**ACME, **TENANT_ADMIN})).status_code == 200
+    assert (await api.delete("/v1/subscriptions/stub", headers=ACME)).status_code == 422
+
+
+async def test_the_task_view_carries_the_blocker(api, admin, rec, ingest):
+    task = await sub_task(api, admin)
+    await bound(rec, task["id"])
+    poll = await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1, "signed_in": 0}, headers=grant(task["id"]))
+    assert poll.json()["kind"] == "wait"
+    poll = await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1, "signed_in": 1}, headers=grant(task["id"]))
+    assert poll.json()["kind"] == "run"
+    blocker = {"kind": "limit_reached", "window": "weekly", "resets_at": "2026-11-01T00:00:00Z", "detail": "weekly limit"}
+    put = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(1, "blocked", blocker=blocker), headers=grant(task["id"]))
+    assert put.status_code == 204
+    view = await get_task(api, task["id"])
+    assert view["blocker"]["kind"] == "limit_reached" and view["turns"][0]["state"] == "blocked"
+
+
+class _AttachStore:
+    """The redeem path only: a ticket for a teammate of the owner, on a live attempt."""
+
+    def __init__(self, spec, actor: str, mode: str = "view") -> None:
+        self.spec, self.ticket, self.audits = spec, Ticket("t1", "acme", actor, mode, False), []
+
+    async def redeem(self, ticket: str) -> Ticket | None:
+        return self.ticket
+
+    async def live_attempt(self, task_id: str) -> tuple[int, str]:
+        return 1, "sb-1"
+
+    async def task_spec(self, task_id: str):
+        return self.spec
+
+    async def audit(self, task_id, attempt_no, actor, mode, action, detail=None) -> None:
+        self.audits.append((actor, action, detail))
+
+    async def pty_session(self, task_id: str, attempt_no: int) -> str | None:
+        raise RuntimeError("past authorize: no upstream in this test")
+
+
+async def websocket_session(app, *frames: str) -> list[dict]:
+    """Drive one ASGI websocket connection: connect, send `frames`, and return what the app sent until it returned."""
+    inbox: asyncio.Queue = asyncio.Queue()
+    for message in [{"type": "websocket.connect"}, *({"type": "websocket.receive", "text": f} for f in frames)]:
+        inbox.put_nowait(message)
+    sent: list[dict] = []
+    scope = {"type": "websocket", "path": "/v1/terminal", "raw_path": b"/v1/terminal", "query_string": b"", "headers": [],
+             "scheme": "ws", "server": ("attach", 80), "client": ("browser", 1), "root_path": "", "subprotocols": [],
+             "asgi": {"version": "3.0"}}
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    await asyncio.wait_for(app(scope, inbox.get, send), 5)
+    return sent
+
+
+@pytest.mark.parametrize("mode", ["view", "control"])
+async def test_attach_refuses_a_ticket_at_redeem_when_authorize_fails(mode):
+    spec = TaskSpec(key="k", owner="u-17", repo={"name": "demo"}, instruction="go", interactive=True,
+                    agent=AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION))
+    store = _AttachStore(spec, "u-42", mode)
+    app = build_attach_app(AttachDeps(store, upstream=None, evictions=Evictions()))
+    sent = await websocket_session(app, json.dumps({"type": "auth", "ticket": "t"}))
+    assert [m["type"] for m in sent] == ["websocket.accept", "websocket.close"] and sent[-1]["code"] == 4403
+    assert store.audits == [("u-42", "denied", {"why": "not_owner"})]
+
+
+async def test_attach_lets_the_owners_ticket_past_authorize():
+    spec = TaskSpec(key="k", owner="u-17", repo={"name": "demo"}, instruction="go", interactive=True,
+                    agent=AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION))
+    store = _AttachStore(spec, "u-17")
+    sent = await websocket_session(build_attach_app(AttachDeps(store, upstream=None, evictions=Evictions())),
+                                   json.dumps({"type": "auth", "ticket": "t"}))
+    assert sent[-1]["code"] == 1011 and [a[1] for a in store.audits] == ["attached", "detached"]

@@ -1,7 +1,11 @@
 """dispatch-api: the public API on :8080 and sandbox ingest on :8081, in one process as role aidlc_api.
 
 The API never talks to the sandbox provider and holds no key that can reach a sandbox. It writes intent
-to Postgres and NOTIFYs; the reconciler acts, and dispatch-attach relays terminals.
+to Postgres and NOTIFYs; the reconciler acts, and dispatch-attach relays terminals. It never sees a vendor
+credential either: a pasted key goes from the browser to credential-broker, with a ticket minted here.
+
+Every request names a person through the ActorVerifier seam. A subscription task is its owner's: `authorize`
+decides every act on it, and `seats.refuse_start` whether it may start at all.
 Run both listeners with `python -m aidlc.dispatch.api`.
 """
 from __future__ import annotations
@@ -16,15 +20,44 @@ import signal
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aidlc.contracts import AgentKind, FinalReport, GatewayHealth, RunnerEvent, TurnReport, Wait, agent_available
-from aidlc.dispatch.domain import POLL_WAIT_S, TaskPhase, TaskSpec, derive_run_state, work_branch
+from aidlc.contracts import (
+    SUBSCRIPTIONS,
+    AgentKind,
+    AgentSpec,
+    AuthMode,
+    Blocker,
+    Connect,
+    FinalReport,
+    GatewayHealth,
+    Purpose,
+    RunnerEvent,
+    Storage,
+    SubscriptionProfile,
+    TurnReport,
+    Wait,
+    agent_available,
+)
+from aidlc.disclosures import DISCLOSURES
+from aidlc.dispatch.domain import (
+    APP_ACTOR,
+    POLL_WAIT_S,
+    Act,
+    Actor,
+    SeatKey,
+    TaskPhase,
+    TaskSpec,
+    authorize,
+    authorize_seat,
+    derive_run_state,
+    work_branch,
+)
 from aidlc.dispatch.store import (
     ApiStore,
     AttemptGone,
@@ -39,6 +72,7 @@ from aidlc.dispatch.store import (
     listen_forever,
 )
 from aidlc.grant import AttemptGrant, GrantError, verify
+from aidlc.seats import Refusal, SeatState, SeatStatus, TenantSubscription, refuse_deposit, refuse_start
 
 log = logging.getLogger(__name__)
 MAX_TASKS_PER_RUN = 100
@@ -58,15 +92,25 @@ class CreateRunRequest(BaseModel):
 class TurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     instruction: str = Field(min_length=1, max_length=50_000)
-    actor: str = Field(min_length=1, max_length=200)  # the app's authenticated user
     interrupt: bool = False  # stop the running turn and run this one next
 
 
 class TerminalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    actor: str = Field(min_length=1, max_length=200)
     mode: Literal["control", "view"] = "view"
     takeover: bool = False
+
+
+class AdminSubscriptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    allow_batch: bool = False
+    attest_anthropic_commercial_terms: bool = False  # recorded with who and when; required to enable claude_code
+
+
+class ConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: str = Field(min_length=1, max_length=100)
 
 
 class BranchView(BaseModel):
@@ -106,6 +150,7 @@ class TaskView(BaseModel):
     id: str
     run_id: str
     key: str
+    owner: str
     interactive: bool
     state: TaskPhase
     reason: str
@@ -119,6 +164,54 @@ class TaskView(BaseModel):
     terminal: TerminalView
     caps: Caps
     result: ResultView | None
+    blocker: Blocker | None  # what only the owner, or time, can fix: wait for resets_at, sign in again, or resume
+
+
+class TenantSubscriptionView(BaseModel):
+    agent: AgentKind
+    enabled: bool
+    allow_batch: bool
+    attested_by: str | None
+    attested_at: datetime | None
+
+
+class SeatView(BaseModel):
+    """One card per agent: how it connects, whether the tenant allows it, and the actor's own seat. Never a value."""
+
+    agent: AgentKind
+    connect: Connect
+    stored: bool
+    batch: bool  # unattended runs: the vendor's credential is stored and the tenant allows it
+    max_live: int
+    enabled: bool
+    consented: bool  # to the current disclosure version
+    state: SeatState
+    generation: int
+    hint: str | None
+    connected_at: datetime | None
+    last_used_at: datetime | None
+
+
+class DisclosureView(BaseModel):
+    agent: AgentKind
+    version: str
+    connect: Connect
+    stored: bool
+    batch: bool
+    max_live: int
+    bullets: list[str]
+    vendor_terms_url: str
+
+
+class AuditView(BaseModel):
+    id: int
+    action: str
+    task_id: str | None
+    attempt_no: int | None
+    actor: str | None
+    generation: int | None
+    detail: dict
+    at: datetime
 
 
 class RunView(BaseModel):
@@ -142,7 +235,7 @@ def task_view(t: TaskRecord) -> TaskView:
         result = ResultView(branch=branch.name, head_sha=branch.head_sha, summary=last.summary if last else "",
                             verification_passed=last.verification_passed if last else None)
     return TaskView(
-        id=t.id, run_id=t.run_id, key=t.key, interactive=t.interactive, state=t.phase, reason=t.phase_reason,
+        id=t.id, run_id=t.run_id, key=t.key, owner=t.owner, interactive=t.interactive, state=t.phase, reason=t.phase_reason,
         attempt=t.attempt_no,
         cancelling=t.cancel_requested_at is not None and live,
         closing=(t.close_requested_at is not None or t.phase is TaskPhase.CLOSING) and live,
@@ -153,6 +246,19 @@ def task_view(t: TaskRecord) -> TaskView:
         caps=Caps(follow_up=t.interactive and live and t.close_requested_at is None and t.cancel_requested_at is None,
                   terminal=t.attempt_live and live),
         result=result,
+        blocker=t.blocker,
+    )
+
+
+def seat_view(kind: AgentKind, sub: SubscriptionProfile, tenant_sub: TenantSubscription | None, seat: SeatStatus | None) -> SeatView:
+    enabled = tenant_sub is not None and tenant_sub.enabled
+    return SeatView(
+        agent=kind, connect=sub.connect, stored=sub.storage is Storage.SEALED,
+        batch=sub.batch_allowed and enabled and tenant_sub.allow_batch, max_live=sub.max_live_per_owner, enabled=enabled,
+        consented=seat is not None and seat.consent_version == sub.disclosure_version,
+        state=seat.state if seat else SeatState.NOT_CONNECTED, generation=seat.generation if seat else 0,
+        hint=seat.hint if seat else None, connected_at=seat.connected_at if seat else None,
+        last_used_at=seat.last_used_at if seat else None,
     )
 
 
@@ -221,6 +327,28 @@ class Hub:
 # --------------------------------------------------------------------------- apps
 
 
+class ActorVerifier(Protocol):
+    """Turns a request into the person behind it, already scoped to the tenant its token proved. "One person per
+    credential" is only as strong as this. Production must verify the end user's OIDC ID token here, which is an
+    open question for a person (SUBSCRIPTIONS.md, open question 1); it is not built."""
+
+    def __call__(self, request: Request) -> Actor: ...
+
+
+def trust_actor_header(request: Request) -> Actor:
+    """kind and tests: trust the X-Actor and X-Actor-Admin headers the app sends. The tenant token proves the app,
+    not the person. No X-Actor = the app itself, which can never use a subscription."""
+    name = request.headers.get("x-actor", "")
+    if not name:
+        return Actor(APP_ACTOR)
+    if len(name) > 200:
+        raise HTTPException(400, "X-Actor is at most 200 characters")
+    admin = request.headers.get("x-actor-admin", "").lower() in ("1", "true")
+    if admin:
+        log.info("actor %s acts as tenant admin by X-Actor-Admin", name)
+    return Actor(name, admin=admin and name != APP_ACTOR)
+
+
 @dataclass
 class Deps:
     store: ApiStore
@@ -229,6 +357,8 @@ class Deps:
     gateway_health: Callable[[], Awaitable[GatewayHealth]]
     attach_url: str = "ws://localhost:8082/v1/terminal"
     poll_wait_s: float = POLL_WAIT_S
+    actor_verifier: ActorVerifier = trust_actor_header
+    broker_deposit_url: str = "https://localhost:8083/v1/deposit"  # credential-broker; the browser posts the key there
 
 
 def gateway_capabilities(path: str | None) -> Callable[[], Awaitable[GatewayHealth]]:
@@ -262,10 +392,52 @@ def _invalid(exc: Exception) -> JSONResponse:
     return JSONResponse({"error": "invalid_body", "detail": errors}, status_code=422)
 
 
+class ApiError(Exception):
+    """A refusal with a machine-readable code: {"error": code, "detail": why}."""
+
+    def __init__(self, status: int, code: str, detail: str = "") -> None:
+        super().__init__(detail)
+        self.status, self.code, self.detail = status, code, detail
+
+
+REFUSAL_STATUS = {
+    Refusal.NOT_A_PERSON: 422,
+    Refusal.TENANT_DISABLED: 403,
+    Refusal.BATCH_DISABLED: 403,
+    Refusal.CONSENT_REQUIRED: 409,
+    Refusal.SEAT_NOT_CONNECTED: 409,
+    Refusal.SEAT_EXPIRED: 409,
+}
+
+
+REFUSAL_WHY = {
+    Refusal.NOT_A_PERSON: "a subscription runs for the person who starts it: send X-Actor, as that person",
+    Refusal.TENANT_DISABLED: "a tenant admin has not switched this vendor on",
+    Refusal.BATCH_DISABLED: "this vendor runs interactive sessions only here",
+    Refusal.CONSENT_REQUIRED: "accept the current disclosure first",
+    Refusal.SEAT_NOT_CONNECTED: "connect your plan first",
+    Refusal.SEAT_EXPIRED: "your plan's sign-in expired: connect it again",
+}
+
+
+def refused(refusal: Refusal, kind: AgentKind) -> ApiError:
+    return ApiError(REFUSAL_STATUS[refusal], refusal.value, f"{kind.value}: {REFUSAL_WHY[refusal]}")
+
+
+def wants_subscription(raw_task: object) -> bool:
+    """Peek before validation: a subscription task from the app must say why it failed, not fail validation."""
+    agent = raw_task.get("agent") if isinstance(raw_task, dict) else None
+    return isinstance(agent, dict) and agent.get("auth") == AuthMode.SUBSCRIPTION.value
+
+
 def build_public_app(deps: Deps) -> FastAPI:
     app = FastAPI(title="aidlc dispatch")
     store = deps.store
     app.get("/healthz")(_healthz(deps))
+
+    @app.exception_handler(ApiError)
+    async def api_error(_request: Request, exc: ApiError) -> JSONResponse:
+        return JSONResponse({"error": exc.code, "detail": exc.detail}, status_code=exc.status)
 
     async def tenant_of(request: Request) -> Tenant:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -276,11 +448,44 @@ def build_public_app(deps: Deps) -> FastAPI:
             raise HTTPException(401, "unknown token")
         return tenant
 
+    async def caller(request: Request) -> tuple[Tenant, Actor]:
+        return await tenant_of(request), deps.actor_verifier(request)
+
+    def person(actor: Actor) -> Actor:
+        if actor.id == APP_ACTOR:
+            raise ApiError(422, Refusal.NOT_A_PERSON.value, "a subscription belongs to a person: send X-Actor")
+        return actor
+
     async def task_or_404(tenant: Tenant, task_id: str) -> TaskRecord:
         task = await store.task(tenant.id, task_id)
         if task is None:
             raise HTTPException(404, "task not found")
         return task
+
+    async def authorized(tenant: Tenant, task_id: str, actor: Actor, *acts: Act) -> TaskSpec:
+        spec = await store.task_spec(tenant.id, task_id)
+        if spec is None:
+            raise HTTPException(404, "task not found")
+        for act in acts:
+            if (denied := authorize(spec, actor, act)) is not None:
+                raise ApiError(403, denied.code, denied.why)
+        return spec
+
+    def subscription(agent: str) -> tuple[AgentKind, SubscriptionProfile]:
+        try:
+            kind = AgentKind(agent)
+        except ValueError:
+            raise HTTPException(404, f"no agent {agent!r}") from None
+        if kind not in SUBSCRIPTIONS:
+            raise HTTPException(404, f"{agent} has no subscription mode")
+        return kind, SUBSCRIPTIONS[kind]
+
+    async def seat_owner(tenant: Tenant, actor: Actor, kind: AgentKind, owner: str | None, act: Act) -> SeatKey:
+        """The seat an owner or an admin acts on: the actor's own, or `owner`'s for an admin."""
+        seat = SeatKey(tenant.id, owner or person(actor).id, kind)
+        if (denied := authorize_seat(seat, actor, act)) is not None:
+            raise ApiError(403, denied.code, denied.why)
+        return seat
 
     def idempotency_key(request: Request) -> str:
         key = request.headers.get("idempotency-key", "")
@@ -288,16 +493,36 @@ def build_public_app(deps: Deps) -> FastAPI:
             raise HTTPException(400, "Idempotency-Key header required (1..200 chars)")
         return key
 
+    async def start_gate(tenant: Tenant, actor: Actor, specs: list[TaskSpec]) -> None:
+        subs = [s for s in specs if s.agent.auth is AuthMode.SUBSCRIPTION]
+        if not subs:
+            return
+        switches, seats = await store.tenant_subscriptions(tenant.id), await store.seats(tenant.id, actor.id)
+        for spec in subs:
+            kind = spec.agent.kind
+            if (refusal := refuse_start(spec, actor, switches.get(kind), seats.get(kind))) is not None:
+                raise refused(refusal, kind)
+
     @app.post("/v1/runs")
     async def create_run(request: Request) -> JSONResponse:
-        tenant = await tenant_of(request)
+        tenant, actor = await caller(request)
         key = idempotency_key(request)
         try:
             raw = await request.json()
-            body = CreateRunRequest.model_validate(raw)
+            tasks = raw.get("tasks") if isinstance(raw, dict) else None
+            if isinstance(tasks, list):
+                if any(isinstance(t, dict) and ("owner" in t or "purpose" in t) for t in tasks):
+                    raise ValueError("owner and purpose are set by the API, never by the body")
+                if actor.id == APP_ACTOR and any(wants_subscription(t) for t in tasks):
+                    person(actor)
+                stamped = {**raw, "tasks": [{**t, "owner": actor.id} if isinstance(t, dict) else t for t in tasks]}
+            else:
+                stamped = raw
+            body = CreateRunRequest.model_validate(stamped)
         except ValueError as exc:
             return _invalid(exc)
-        digest = request_sha256(raw)
+        # The owner is part of what was asked: the same body from another person is a different run.
+        digest = request_sha256(raw) if actor.id == APP_ACTOR else request_sha256({"owner": actor.id, "request": raw})
 
         existing = await store.existing_run(tenant.id, key)
         if existing is not None:
@@ -310,7 +535,8 @@ def build_public_app(deps: Deps) -> FastAPI:
             raise HTTPException(422, "task keys must be unique within a run")
         if over := [t.key for t in body.tasks if t.limits.session_timeout_s > tenant.max_timeout_s]:
             raise HTTPException(422, f"session_timeout_s above the tenant limit {tenant.max_timeout_s}: {over}")
-        kinds = {t.agent.kind for t in body.tasks}
+        await start_gate(tenant, actor, body.tasks)
+        kinds = {t.agent.kind for t in body.tasks if t.agent.auth is AuthMode.GATEWAY}  # a seat never uses the gateway
         health = await deps.gateway_health() if kinds - {AgentKind.STUB} else GatewayHealth(ok=True)
         if missing := sorted(k.value for k in kinds if not agent_available(k, health, tenant.allow_vendor_keys)):
             return JSONResponse({"error": "agent_unavailable", "detail": f"not available for this tenant: {missing}"}, status_code=422)
@@ -335,14 +561,15 @@ def build_public_app(deps: Deps) -> FastAPI:
 
     @app.post("/v1/tasks/{task_id}/turns")
     async def add_turn(task_id: str, request: Request) -> JSONResponse:
-        tenant = await tenant_of(request)
+        tenant, actor = await caller(request)
         key = idempotency_key(request)
         try:
             body = TurnRequest.model_validate(await request.json())
         except ValueError as exc:
             return _invalid(exc)
+        await authorized(tenant, task_id, actor, Act.INTERRUPT if body.interrupt else Act.FOLLOW_UP)
         try:
-            turn_no = await store.add_turn(tenant.id, task_id, body.instruction, body.actor, body.interrupt, key)
+            turn_no = await store.add_turn(tenant.id, task_id, body.instruction, actor.id, body.interrupt, key)
         except UnknownTask:
             raise HTTPException(404, "task not found") from None
         except Refused as exc:
@@ -350,9 +577,19 @@ def build_public_app(deps: Deps) -> FastAPI:
         view = task_view(await task_or_404(tenant, task_id))
         return JSONResponse({"turn_no": turn_no, "task": view.model_dump(mode="json")}, status_code=202)
 
+    @app.post("/v1/tasks/{task_id}/resume")
+    async def resume_task(task_id: str, request: Request) -> JSONResponse:
+        """Re-run a blocked turn now: after signing in again, or to try a limit before resets_at."""
+        tenant, actor = await caller(request)
+        await authorized(tenant, task_id, actor, Act.RESUME)
+        if not await store.request_resume(tenant.id, task_id):
+            raise HTTPException(409, "task is finished")
+        return respond(task_view(await task_or_404(tenant, task_id)), 202)
+
     @app.post("/v1/tasks/{task_id}/close")
     async def close_task(task_id: str, request: Request) -> JSONResponse:
-        tenant = await tenant_of(request)
+        tenant, actor = await caller(request)
+        await authorized(tenant, task_id, actor, Act.CLOSE)
         task = await task_or_404(tenant, task_id)
         if task.phase.terminal:
             return respond(task_view(task), 200)
@@ -361,7 +598,8 @@ def build_public_app(deps: Deps) -> FastAPI:
 
     @app.post("/v1/tasks/{task_id}/cancel")
     async def cancel_task(task_id: str, request: Request) -> JSONResponse:
-        tenant = await tenant_of(request)
+        tenant, actor = await caller(request)
+        await authorized(tenant, task_id, actor, Act.CANCEL)
         task = await task_or_404(tenant, task_id)
         if task.phase.terminal:
             return respond(task_view(task), 200)
@@ -370,29 +608,35 @@ def build_public_app(deps: Deps) -> FastAPI:
 
     @app.post("/v1/runs/{run_id}/cancel")
     async def cancel_run(run_id: str, request: Request) -> JSONResponse:
-        tenant = await tenant_of(request)
+        tenant, actor = await caller(request)
         run = await store.run(tenant.id, run_id)
         if run is None:
             raise HTTPException(404, "run not found")
         if all(t.phase.terminal for t in run.tasks):
             return respond(run_view(run), 200)
+        for t in run.tasks:
+            if not t.phase.terminal:
+                await authorized(tenant, t.id, actor, Act.CANCEL)
         await store.request_cancel(tenant.id, run_id=run_id)
         return respond(run_view(await store.run(tenant.id, run_id)), 202)
 
     @app.post("/v1/tasks/{task_id}/terminal")
     async def terminal_ticket(task_id: str, request: Request) -> JSONResponse:
-        """Authorize an attach and mint a single-use 60 s ticket. The browser sends it as the first frame."""
-        tenant = await tenant_of(request)
+        """Authorize an attach and mint a single-use 60 s ticket for the verified actor. The browser sends it as the
+        first frame, and dispatch-attach authorizes again when it redeems it."""
+        tenant, actor = await caller(request)
         try:
             body = TerminalRequest.model_validate(await request.json())
         except ValueError as exc:
             return _invalid(exc)
+        acts = [Act.TERMINAL_CONTROL if body.mode == "control" else Act.TERMINAL_VIEW] + ([Act.TAKEOVER] if body.takeover else [])
+        await authorized(tenant, task_id, actor, *acts)
         task = await task_or_404(tenant, task_id)
         if not task_view(task).caps.terminal:
             raise HTTPException(409, "no live sandbox to attach to")
         if body.mode == "control" and not tenant.terminal_control:
             raise HTTPException(403, "this tenant may only view terminals")
-        ticket = await store.create_ticket(task_id, tenant.id, body.actor, body.mode, body.takeover)
+        ticket = await store.create_ticket(task_id, tenant.id, actor.id, body.mode, body.takeover)
         return JSONResponse({"url": deps.attach_url, "ticket": ticket, "expires_in_s": 60, "mode": body.mode}, status_code=201)
 
     @app.get("/v1/tasks/{task_id}/patch")
@@ -402,6 +646,122 @@ def build_public_app(deps: Deps) -> FastAPI:
         if patch is None:
             raise HTTPException(404, "no patch reported")
         return PlainTextResponse(patch, media_type="text/x-diff")
+
+    # ------------------------------------------------------------------ subscriptions
+
+    @app.put("/v1/admin/subscriptions/{agent}")
+    async def set_tenant_subscription(agent: str, request: Request) -> JSONResponse:
+        tenant, actor = await caller(request)
+        kind, sub = subscription(agent)
+        if not actor.admin:
+            raise ApiError(403, "not_admin", "only a tenant admin switches a vendor on or off")
+        try:
+            body = AdminSubscriptionRequest.model_validate(await request.json())
+        except ValueError as exc:
+            return _invalid(exc)
+        if body.allow_batch and not sub.batch_allowed:
+            raise ApiError(422, "batch_not_allowed", f"{agent} stores nothing, so it cannot run unattended")
+        attests = body.attest_anthropic_commercial_terms
+        if attests and sub.tenant_attestation != "anthropic_commercial_terms":
+            raise ApiError(422, "nothing_to_attest", f"{agent} needs no attestation")
+        current = (await store.tenant_subscriptions(tenant.id)).get(kind)
+        if body.enabled and sub.tenant_attestation and not attests and (current is None or current.attested_at is None):
+            raise ApiError(422, "attestation_required", f"enabling {agent} requires attesting {sub.tenant_attestation}")
+        row = await store.set_tenant_subscription(tenant.id, kind, body.enabled, body.allow_batch, actor.id if attests else None)
+        view = TenantSubscriptionView(agent=kind, enabled=row.enabled, allow_batch=row.allow_batch,
+                                      attested_by=row.attested_by, attested_at=row.attested_at)
+        return respond(view, 200)
+
+    @app.get("/v1/subscriptions")
+    async def list_subscriptions(request: Request) -> JSONResponse:
+        tenant, actor = await caller(request)
+        switches, seats = await store.tenant_subscriptions(tenant.id), await store.seats(tenant.id, person(actor).id)
+        cards = [seat_view(k, sub, switches.get(k), seats.get(k)) for k, sub in SUBSCRIPTIONS.items()]
+        return JSONResponse({"subscriptions": [c.model_dump(mode="json") for c in cards]})
+
+    @app.get("/v1/subscriptions/{agent}/disclosure")
+    async def disclosure(agent: str, request: Request) -> JSONResponse:
+        tenant = await tenant_of(request)
+        kind, sub = subscription(agent)
+        switch = (await store.tenant_subscriptions(tenant.id)).get(kind)
+        view = DisclosureView(
+            agent=kind, version=sub.disclosure_version, connect=sub.connect, stored=sub.storage is Storage.SEALED,
+            batch=sub.batch_allowed and switch is not None and switch.enabled and switch.allow_batch, max_live=sub.max_live_per_owner,
+            bullets=list(DISCLOSURES[(kind, sub.disclosure_version)]), vendor_terms_url=sub.terms_url,
+        )
+        return respond(view, 200)
+
+    @app.put("/v1/subscriptions/{agent}/consent")
+    async def consent(agent: str, request: Request) -> JSONResponse:
+        tenant, actor = await caller(request)
+        kind, sub = subscription(agent)
+        try:
+            body = ConsentRequest.model_validate(await request.json())
+        except ValueError as exc:
+            return _invalid(exc)
+        if body.version != sub.disclosure_version:
+            raise ApiError(409, "stale_disclosure", f"the current {agent} disclosure is {sub.disclosure_version}")
+        seat = SeatKey(tenant.id, person(actor).id, kind)
+        await store.consent(seat, body.version)
+        status = (await store.seats(tenant.id, seat.owner)).get(kind)
+        return respond(seat_view(kind, sub, (await store.tenant_subscriptions(tenant.id)).get(kind), status), 200)
+
+    @app.post("/v1/subscriptions/{agent}/enroll")
+    async def enroll(agent: str, request: Request) -> JSONResponse:
+        """A work-less interactive session where the owner runs the vendor's own login at the terminal."""
+        tenant, actor = await caller(request)
+        kind, sub = subscription(agent)
+        key = idempotency_key(request)
+        person(actor)
+        if sub.connect is not Connect.ENROLL:
+            raise ApiError(409, "not_enrolled", f"{agent} is connected by {sub.connect.value}")
+        spec = TaskSpec(key="enroll", owner=actor.id, purpose=Purpose.ENROLL, interactive=True,
+                        agent=AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION))
+        digest = request_sha256({"enroll": kind.value, "owner": actor.id})
+        existing = await store.existing_run(tenant.id, f"enroll:{key}")
+        if existing is not None:
+            if existing[1] != digest:
+                raise HTTPException(422, "Idempotency-Key reused with a different body")
+        else:
+            await start_gate(tenant, actor, [spec])
+        try:
+            run_id, created = await store.create_run(tenant.id, f"enroll:{key}", digest, {}, [spec])
+        except IdempotencyMismatch:
+            raise HTTPException(422, "Idempotency-Key reused with a different body") from None
+        [task] = (await store.run(tenant.id, run_id)).tasks
+        return respond(task_view(task), 201 if created else 200)
+
+    @app.post("/v1/subscriptions/{agent}/deposit-ticket")
+    async def deposit_ticket(agent: str, request: Request) -> JSONResponse:
+        """For a pasted key: the browser posts {ticket, key} to `url`, credential-broker. The key never passes here."""
+        tenant, actor = await caller(request)
+        kind, sub = subscription(agent)
+        seat = SeatKey(tenant.id, person(actor).id, kind)
+        if sub.connect is not Connect.PASTE:
+            raise ApiError(409, "not_pasted", f"{agent} is connected by {sub.connect.value}")
+        switch = (await store.tenant_subscriptions(tenant.id)).get(kind)
+        if (refusal := refuse_deposit(seat, actor, switch, (await store.seats(tenant.id, actor.id)).get(kind))) is not None:
+            raise refused(refusal, kind)
+        ticket = await store.create_deposit_ticket(seat)
+        return JSONResponse({"url": deps.broker_deposit_url, "ticket": ticket, "expires_in_s": 300}, status_code=201)
+
+    @app.delete("/v1/subscriptions/{agent}")
+    async def revoke(agent: str, request: Request, owner: str | None = None) -> JSONResponse:
+        """Shred our copy and hard-cancel the owner's live tasks of this agent. An admin names any `owner`."""
+        tenant, actor = await caller(request)
+        kind, _ = subscription(agent)
+        seat = await seat_owner(tenant, actor, kind, owner, Act.REVOKE_SEAT)
+        done = await store.revoke_seat(seat, actor.id)
+        return JSONResponse({"agent": kind.value, "owner": seat.owner, "shredded": done.shredded,
+                             "cancelled": done.cancelled}, status_code=202)
+
+    @app.get("/v1/subscriptions/{agent}/audit")
+    async def audit(agent: str, request: Request, owner: str | None = None) -> JSONResponse:
+        tenant, actor = await caller(request)
+        kind, _ = subscription(agent)
+        seat = await seat_owner(tenant, actor, kind, owner, Act.READ_AUDIT)
+        rows = [AuditView(**vars(r)).model_dump(mode="json") for r in await store.seat_audit(seat)]
+        return JSONResponse({"agent": kind.value, "owner": seat.owner, "audit": rows})
 
     def stream(run_id: str, tenant_id: str, request: Request, task_id: str | None) -> StreamingResponse:
         try:
@@ -514,18 +874,21 @@ def build_ingest_app(deps: Deps) -> FastAPI:
         return JSONResponse((await store.runner_input(task_id, attempt_no)).model_dump(mode="json"))
 
     @app.get(base + "/inbox")
-    async def inbox(task_id: str, attempt_no: int, request: Request, current: int = 0, ready: int = 0) -> JSONResponse:
-        """Long poll. Every call is a heartbeat; a `wait` answer is held until something changes."""
+    async def inbox(task_id: str, attempt_no: int, request: Request, current: int = 0, ready: int = 0,
+                    signed_in: int | None = None) -> JSONResponse:
+        """Long poll. Every call is a heartbeat; a `wait` answer is held until something changes. A subscription
+        runner says on every poll whether it holds a usable sign-in (signed_in=0|1)."""
         await grant_for(request, task_id, attempt_no)
+        signed = None if signed_in is None else bool(signed_in)
         with deps.hub.subscribe() as queue:
-            directive = await store.poll(task_id, attempt_no, current or None, bool(ready))
+            directive = await store.poll(task_id, attempt_no, current or None, bool(ready), signed)
             if isinstance(directive, Wait):
                 await deps.hub.wait_for(queue, "attempt_inbox", task_id, deps.poll_wait_s)
                 try:
                     await store.check_live(task_id, attempt_no)
                 except AttemptGone:
                     raise HTTPException(410, "attempt is no longer live") from None
-                directive = await store.poll(task_id, attempt_no, current or None, bool(ready))
+                directive = await store.poll(task_id, attempt_no, current or None, bool(ready), signed)
         return JSONResponse(directive.model_dump(mode="json"))
 
     @app.post(base + "/events", status_code=204)
@@ -588,8 +951,10 @@ async def main() -> None:
         verify_key = fh.read()
     pool = await create_pool(dsn, min_size=1, max_size=20)
     hub = Hub()
+    log.warning("identity: trusting the X-Actor header from the tenant's app; no OIDC verification is built")
     deps = Deps(ApiStore(pool), hub, verify_key, gateway_capabilities(os.environ.get("GATEWAY_CAPABILITIES_FILE")),
-                attach_url=os.environ.get("ATTACH_URL", "ws://localhost:8082/v1/terminal"))
+                attach_url=os.environ.get("ATTACH_URL", "ws://localhost:8082/v1/terminal"),
+                broker_deposit_url=os.environ.get("BROKER_DEPOSIT_URL", "https://localhost:8083/v1/deposit"))
     servers = [
         _Server(uvicorn.Config(build_public_app(deps), host="0.0.0.0", port=8080, proxy_headers=False, timeout_graceful_shutdown=5)),
         _Server(uvicorn.Config(build_ingest_app(deps), host="0.0.0.0", port=8081, proxy_headers=False, timeout_graceful_shutdown=5)),
