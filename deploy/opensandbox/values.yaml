@@ -1,0 +1,40 @@
+opensandbox-controller:
+  controller:
+    image:
+      repository: docker.io/opensandbox/controller
+    snapshot:
+      imageCommitterImage: docker.io/opensandbox/image-committer:release-1.1.1
+opensandbox-server:
+  server:
+    image:
+      repository: docker.io/opensandbox/server
+    env:
+      - name: OPENSANDBOX_SERVER_API_KEY
+        valueFrom: {secretKeyRef: {name: opensandbox-api-key, key: api-key}}
+    resources:
+      limits: {cpu: "1", memory: 1Gi}
+      requests: {cpu: 100m, memory: 256Mi}
+  configToml: |
+    [server]
+    host = "0.0.0.0"
+    port = 80
+    api_key = ""
+
+    [log]
+    level = "INFO"
+
+    [runtime]
+    type = "kubernetes"
+    execd_image = "docker.io/opensandbox/execd:release-1.1.1"
+
+    [kubernetes]
+    kubeconfig_path = ""
+    namespace = "aidlc-os-sandboxes"
+    informer_resync_seconds = 300
+    informer_watch_timeout_seconds = 60
+    workload_provider = "batchsandbox"
+    batchsandbox_template_file = "/etc/opensandbox/example.batchsandbox-template.yaml"
+
+    [egress]
+    image = "docker.io/opensandbox/egress:release-1.1.1"
+    mode = "dns+nft"

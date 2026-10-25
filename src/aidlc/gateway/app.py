@@ -1,15 +1,17 @@
 """llm-gateway: the sandbox's only path to the LLM. Holds the provider key; sandboxes hold only grants.
 
-With ANTHROPIC_API_KEY set it reverse-proxies the Messages API to UPSTREAM_URL with the grant swapped
-for the real key. Without it, it answers with canned Messages API responses so the stub path runs keyless.
+Two wire APIs: Anthropic Messages (Claude Code, Copilot BYOK) and OpenAI Responses (Codex). With a
+provider's key set it reverse-proxies that API upstream with the grant swapped for the real key.
+Without it, it answers with canned responses so the agent CLIs run end to end keyless.
 """
 from __future__ import annotations
 
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -63,37 +65,95 @@ def canned_stream(model: str) -> list[bytes]:
     return [f"event: {name}\ndata: {json.dumps(data)}\n\n".encode() for name, data in events]
 
 
+def canned_response(model: str) -> dict:
+    msg_id = f"msg_stub_{uuid.uuid4().hex[:24]}"
+    item = {
+        "id": msg_id, "type": "message", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": CANNED_TEXT, "annotations": []}],
+    }
+    usage = {
+        "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 22,
+    }
+    return {"id": f"resp_stub_{uuid.uuid4().hex[:24]}", "object": "response", "status": "completed",
+            "model": model, "output": [item], "usage": usage}
+
+
+def canned_response_stream(model: str) -> list[bytes]:
+    done = canned_response(model)
+    item = done["output"][0]
+    started = {**done, "status": "in_progress", "output": [], "usage": None}
+    part = {"type": "output_text", "text": "", "annotations": []}
+    events = [
+        {"type": "response.created", "response": started},
+        {"type": "response.in_progress", "response": started},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "content": []}},
+        {"type": "response.content_part.added", "item_id": item["id"], "output_index": 0, "content_index": 0, "part": part},
+        {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": CANNED_TEXT},
+        {"type": "response.output_text.done", "item_id": item["id"], "output_index": 0, "content_index": 0, "text": CANNED_TEXT},
+        {"type": "response.content_part.done", "item_id": item["id"], "output_index": 0, "content_index": 0, "part": item["content"][0]},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": done},
+    ]
+    return [f"event: {e['type']}\ndata: {json.dumps({**e, 'sequence_number': n})}\n\n".encode() for n, e in enumerate(events)]
+
+
+@dataclass(frozen=True)
+class Provider:
+    """One upstream wire API. `auth` builds the upstream credential header from the real key."""
+
+    upstream_url: str
+    api_key: str | None
+    forward_headers: tuple[str, ...]
+    auth: Callable[[str], dict[str, str]]
+
+
+def anthropic(api_key: str | None, upstream_url: str = "https://api.anthropic.com") -> Provider:
+    return Provider(upstream_url, api_key, FORWARD_REQUEST_HEADERS, lambda key: {"x-api-key": key})
+
+
+def openai(api_key: str | None, upstream_url: str = "https://api.openai.com") -> Provider:
+    return Provider(upstream_url, api_key, ("content-type", "openai-beta"), lambda key: {"authorization": f"Bearer {key}"})
+
+
 def create_app(
     verify_key_pem: bytes,
     api_key: str | None,
     upstream_url: str = "https://api.anthropic.com",
     transport: httpx.AsyncBaseTransport | None = None,
+    openai_provider: Provider | None = None,
 ) -> FastAPI:
-    upstream = httpx.AsyncClient(
-        base_url=upstream_url, transport=transport, timeout=httpx.Timeout(600, connect=10)
-    ) if api_key else None
+    providers = {"anthropic": anthropic(api_key, upstream_url), "openai": openai_provider or openai(None)}
+    upstreams = {
+        name: httpx.AsyncClient(base_url=p.upstream_url, transport=transport, timeout=httpx.Timeout(600, connect=10))
+        for name, p in providers.items() if p.api_key
+    }
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         yield
-        if upstream is not None:
-            await upstream.aclose()
+        for client in upstreams.values():
+            await client.aclose()
 
     app = FastAPI(title="aidlc llm-gateway", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/healthz")
     async def healthz() -> dict:
-        return {"ok": True, "claude": api_key is not None}
+        return {"ok": True, "claude": api_key is not None, "openai": providers["openai"].api_key is not None}
 
     @app.post("/v1/messages")
     async def messages(request: Request) -> Response:
-        return await handle(request, "/v1/messages")
+        return await handle(request, "anthropic", "/v1/messages")
 
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(request: Request) -> Response:
-        return await handle(request, "/v1/messages/count_tokens")
+        return await handle(request, "anthropic", "/v1/messages/count_tokens")
 
-    async def handle(request: Request, path: str) -> Response:
+    @app.post("/v1/responses")
+    async def responses(request: Request) -> Response:
+        return await handle(request, "openai", "/v1/responses")
+
+    async def handle(request: Request, provider: str, path: str) -> Response:
         token = _grant_token(request)
         try:
             if token is None:
@@ -102,13 +162,13 @@ def create_app(
         except (GrantError, ValueError):
             return _error(401, "authentication_error", "invalid or expired grant")
         body = await request.body()
-        if upstream is None:
+        if provider not in upstreams:
             return _canned(path, body)
-        return await _proxy(upstream, request, path, body)
+        return await _proxy(upstreams[provider], providers[provider], request, path, body)
 
-    async def _proxy(client: httpx.AsyncClient, request: Request, path: str, body: bytes) -> Response:
-        headers = {h: v for h in FORWARD_REQUEST_HEADERS if (v := request.headers.get(h))}
-        headers["x-api-key"] = api_key  # type: ignore[assignment]
+    async def _proxy(client: httpx.AsyncClient, provider: Provider, request: Request, path: str, body: bytes) -> Response:
+        headers = {h: v for h in provider.forward_headers if (v := request.headers.get(h))}
+        headers.update(provider.auth(provider.api_key))  # type: ignore[arg-type]
         # Identity encoding lets the body pass through byte for byte without re-encoding headers.
         headers["accept-encoding"] = "identity"
         upstream_req = client.build_request("POST", path, content=body, headers=headers, params=request.query_params)
@@ -129,12 +189,13 @@ def create_app(
         if path.endswith("count_tokens"):
             return JSONResponse({"input_tokens": max(1, len(body) // 4)})
         model = req.get("model", "stub")
+        stream, whole = (canned_response_stream, canned_response) if path == "/v1/responses" else (canned_stream, canned_message)
         if req.get("stream"):
             async def chunks() -> AsyncIterator[bytes]:
-                for chunk in canned_stream(model):
+                for chunk in stream(model):
                     yield chunk
             return StreamingResponse(chunks(), media_type="text/event-stream")
-        return JSONResponse(canned_message(model))
+        return JSONResponse(whole(model))
 
     return app
 
@@ -145,6 +206,7 @@ def app_from_env() -> FastAPI:
         verify_key_pem=pem,
         api_key=os.environ.get("ANTHROPIC_API_KEY") or None,
         upstream_url=os.environ.get("UPSTREAM_URL", "https://api.anthropic.com"),
+        openai_provider=openai(os.environ.get("OPENAI_API_KEY") or None, os.environ.get("OPENAI_UPSTREAM_URL", "https://api.openai.com")),
     )
 
 

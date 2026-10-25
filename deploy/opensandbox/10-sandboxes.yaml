@@ -1,0 +1,41 @@
+# The namespace OpenSandbox creates sandboxes in, with the same guardrails as aidlc-sandboxes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aidlc-os-sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# execd (44772) and task-executor (5758) are unauthenticated, so only OpenSandbox may reach them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: opensandbox-control, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: opensandbox-system}}}]
+      ports: [{protocol: TCP, port: 44772}, {protocol: TCP, port: 5758}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sandbox-egress, namespace: aidlc-os-sandboxes}
+spec:
+  podSelector: {matchLabels: {aidlc.io/egress: sandbox}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: git-server}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: llm-gateway}}}]
+      ports: [{protocol: TCP, port: 8080}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aidlc-system}}, podSelector: {matchLabels: {app: dispatch-api}}}]
+      ports: [{protocol: TCP, port: 8081}]

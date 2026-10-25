@@ -4,7 +4,7 @@ import time
 import httpx
 import pytest
 
-from aidlc.gateway.app import CANNED_TEXT, create_app
+from aidlc.gateway.app import CANNED_TEXT, create_app, openai
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
 PRIV, PUB = new_keypair()
@@ -44,9 +44,9 @@ async def test_rejects_bad_grant(headers):
 
 async def test_healthz_reports_claude_availability():
     async with client_for(create_app(PUB, api_key=None)) as c:
-        assert (await c.get("/healthz")).json() == {"ok": True, "claude": False}
+        assert (await c.get("/healthz")).json() == {"ok": True, "claude": False, "openai": False}
     async with client_for(create_app(PUB, api_key=REAL_KEY)) as c:
-        assert (await c.get("/healthz")).json() == {"ok": True, "claude": True}
+        assert (await c.get("/healthz")).json() == {"ok": True, "claude": True, "openai": False}
 
 
 async def test_canned_json_without_key_accepts_bearer_or_x_api_key():
@@ -133,3 +133,44 @@ async def test_proxy_upstream_unreachable_is_502():
     async with client_for(app) as c:
         resp = await c.post("/v1/messages", json=BODY, headers={"x-api-key": grant_token()})
     assert resp.status_code == 502
+
+
+RESPONSES_BODY = {"model": "gpt-5.5-codex", "input": [{"role": "user", "content": "hi"}], "stream": True}
+
+
+async def test_canned_responses_stream_without_key():
+    async with client_for(create_app(PUB, api_key=None)) as c:
+        resp = await c.post("/v1/responses", json=RESPONSES_BODY, headers={"authorization": f"Bearer {grant_token()}"})
+    assert resp.status_code == 200
+    events = [json.loads(f.split("data: ", 1)[1]) for f in resp.text.split("\n\n") if f]
+    assert events[0]["type"] == "response.created" and events[-1]["type"] == "response.completed"
+    assert [e["sequence_number"] for e in events] == list(range(len(events)))
+    assert "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta") == CANNED_TEXT
+    assert events[-1]["response"]["output"][0]["content"][0]["text"] == CANNED_TEXT
+
+
+async def test_responses_rejects_bad_grant():
+    async with client_for(create_app(PUB, api_key=None)) as c:
+        resp = await c.post("/v1/responses", json=RESPONSES_BODY, headers={"authorization": "Bearer nope"})
+    assert resp.status_code == 401
+
+
+async def test_openai_proxy_swaps_grant_for_bearer_key():
+    seen: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, stream=httpx.ByteStream(b'{"object": "response"}'))
+
+    app = create_app(PUB, api_key=None, transport=httpx.MockTransport(upstream),
+                     openai_provider=openai("sk-openai-real", "https://oai.test"))
+    grant = grant_token()
+    async with client_for(app) as c:
+        resp = await c.post("/v1/responses", json=RESPONSES_BODY, headers={"authorization": f"Bearer {grant}"})
+        claude = await c.post("/v1/messages", json=BODY, headers={"x-api-key": grant})
+    assert resp.status_code == 200 and resp.json() == {"object": "response"}
+    [req] = seen
+    assert req.url == "https://oai.test/v1/responses"
+    assert req.headers["authorization"] == "Bearer sk-openai-real"
+    assert grant not in json.dumps(dict(req.headers))
+    assert claude.json()["content"][0]["text"] == CANNED_TEXT
