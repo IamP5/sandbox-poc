@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
@@ -80,8 +81,12 @@ class Ingest:
     async def get_input(self) -> RunnerInput:
         return RunnerInput.model_validate_json((await self._call("GET", "/input")).content)
 
-    async def poll(self, current: int, ready: bool) -> Directive:
-        resp = await self._call("GET", "/inbox", params={"current": current, "ready": int(ready)}, timeout=POLL_TIMEOUT_S)
+    async def poll(self, current: int, ready: bool, signed_in: bool | None = None) -> Directive:
+        """`signed_in` only on a subscription: whether a usable sign-in is in the sandbox right now."""
+        params = {"current": current, "ready": int(ready)}
+        if signed_in is not None:
+            params["signed_in"] = int(signed_in)
+        resp = await self._call("GET", "/inbox", params=params, timeout=POLL_TIMEOUT_S)
         return DIRECTIVE.validate_json(resp.content)
 
     async def post_events(self, events: list[RunnerEvent]) -> None:
@@ -100,8 +105,9 @@ class EventSink:
     Ingest is idempotent on seq, so a batch is resent until acknowledged and only then dropped.
     """
 
-    def __init__(self, ingest: Ingest) -> None:
+    def __init__(self, ingest: Ingest, scrub: Callable[[object], object]) -> None:
         self._ingest = ingest
+        self._scrub = scrub  # the redactor: no credential value the runner knows leaves in an event
         self._pending: list[RunnerEvent] = []
         self._seq = 0
         self._wake = asyncio.Event()
@@ -113,7 +119,8 @@ class EventSink:
 
     def emit(self, type: EventType, data: dict | None = None, turn_no: int | None = None) -> None:
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        self._pending.append(RunnerEvent(seq=self._seq, ts=ts, type=type, turn_no=turn_no, data=_clip(data or {})))
+        data = _clip(self._scrub(data or {}))
+        self._pending.append(RunnerEvent(seq=self._seq, ts=ts, type=type, turn_no=turn_no, data=data))
         self._seq += 1
         if len(self._pending) >= MAX_BATCH:
             self._wake.set()

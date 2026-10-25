@@ -1,7 +1,13 @@
 """A fake Claude Code CLI for keyless runs: prints Claude stream-json and writes deterministic files.
 
 Modes come from the StubCli adapter, which reads the marker in the turn's instruction:
-ok (default), fail (is_error result), hang (never finishes), infra (gateway unreachable, as Claude reports it).
+ok (default), fail (is_error result), hang (never finishes), infra (gateway unreachable, as Claude reports it),
+limit (the plan's session limit, resetting in a few seconds), 401 (the vendor refused the sign-in),
+rotate (on a sealed subscription: rewrite the credential file, as Codex does when it refreshes).
+
+On a subscription (--subscription) it never calls the gateway. It reads its own credential file the way a vendor
+CLI does. `--subscription sealed` is the enrolled, stored profile (a Codex stand-in); `--subscription none` is the
+in-session, never-stored one (a Claude stand-in) that the owner signs in to at the terminal with `aidlc-stub-login`.
 """
 from __future__ import annotations
 
@@ -12,11 +18,13 @@ import sys
 import textwrap
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 
-VERSION = "aidlc-stub-cli 2.0.0"
+VERSION = "aidlc-stub-cli 2.1.0"
+LIMIT_RESET_S = 5
 
 
 def emit(obj: dict) -> None:
@@ -52,6 +60,44 @@ def call_gateway(prompt: str, model: str, wait_s: float) -> tuple[str | None, in
         delay = min(delay * 2, 5.0)
 
 
+def write_private(path: Path, content: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(content)
+    os.replace(tmp, path)
+
+
+def signed_in(credential: Path, profile: str) -> bool:
+    try:
+        text = credential.read_text()
+        if profile == "sealed":
+            return bool(json.loads(text)["tokens"]["refresh_token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return bool(text.strip())
+
+
+def rotate(credential: Path) -> None:
+    data = json.loads(credential.read_text())
+    data["tokens"] = {"access_token": f"stub-at-{uuid.uuid4().hex}", "refresh_token": f"stub-rt-{uuid.uuid4().hex}"}
+    write_private(credential, json.dumps(data))
+
+
+def vendor_refusal(args: argparse.Namespace, session_id: str) -> dict | None:
+    """Claude's own shapes for a refused sign-in and a spent plan (docs/research/subscriptions/claude-code.md)."""
+    expired = args.stub_mode == "401" or (args.subscription and not signed_in(Path(args.credential), args.subscription))
+    if expired:
+        return result(session_id, is_error=True, text="Failed to authenticate. API Error: 401 OAuth token has expired",
+                      api_error_status=401)
+    if args.stub_mode == "limit":
+        resets = (datetime.now(UTC) + timedelta(seconds=LIMIT_RESET_S)).isoformat(timespec="seconds")
+        return result(session_id, is_error=True, text=f"You've hit your session limit · resets {resets}",
+                      api_error_status=429)
+    return None
+
+
 def files_for(slug: str, turn: int) -> dict[str, str]:
     """Deterministic in (slug, turn), so a re-run of the same turn yields the same patch."""
     name = f"{slug}_t{turn}"
@@ -83,11 +129,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-p", "--prompt", default="")
     parser.add_argument("--model", default="stub")
     parser.add_argument("--resume")
-    parser.add_argument("--stub-mode", choices=("ok", "fail", "hang", "infra"), default="ok")
+    parser.add_argument("--stub-mode", choices=("ok", "fail", "hang", "infra", "limit", "401", "rotate"), default="ok")
     parser.add_argument("--slug", default="aidlc_stub")
     parser.add_argument("--turn", type=int, default=1)
     parser.add_argument("--sleep", type=float, default=0)
     parser.add_argument("--gateway-wait", type=float, default=120)
+    parser.add_argument("--subscription", choices=("sealed", "none"))
+    parser.add_argument("--credential")
     args, _claude_flags = parser.parse_known_args(argv)
     if args.version:
         print(VERSION)
@@ -110,11 +158,19 @@ def main(argv: list[str] | None = None) -> int:
         emit(result(session_id, is_error=True, text="stub agent failed as requested"))
         return 1
 
-    reply, status = call_gateway(args.prompt, args.model, args.gateway_wait)
-    if reply is None:
-        text = f"API Error: {status}" if status else "API Error: Connection error."
-        emit(result(session_id, is_error=True, text=text, api_error_status=status))
+    if (refusal := vendor_refusal(args, session_id)) is not None:
+        emit(refusal)
         return 1
+    if args.subscription:
+        reply = "stub agent working on the owner's plan"
+        if args.subscription == "sealed" and args.stub_mode == "rotate":
+            rotate(Path(args.credential))
+    else:
+        reply, status = call_gateway(args.prompt, args.model, args.gateway_wait)
+        if reply is None:
+            text = f"API Error: {status}" if status else "API Error: Connection error."
+            emit(result(session_id, is_error=True, text=text, api_error_status=status))
+            return 1
     emit({"type": "assistant", "message": {"role": "assistant", "model": args.model,
           "content": [{"type": "text", "text": reply}]}, "session_id": session_id})
     for n, (rel, content) in enumerate(files_for(args.slug, args.turn).items()):
@@ -128,5 +184,35 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def login_main(argv: list[str] | None = None) -> int:
+    """`aidlc-stub-login [--enroll]` at the session terminal: the stub's stand-in for a vendor's own login.
+
+    Reads one token from stdin and writes it where the stub CLI looks, mode 0600, the way Claude's /login writes
+    .credentials.json (in-session) or `codex login` writes auth.json (--enroll). It never prints the token.
+    """
+    from aidlc.contracts import STUB_IN_SESSION, SUBSCRIPTIONS, AgentKind
+
+    parser = argparse.ArgumentParser(prog="aidlc-stub-login")
+    parser.add_argument("--enroll", action="store_true", help="the stored, enrolled profile instead of in-session")
+    args = parser.parse_args(argv)
+    if sys.stdin.isatty():
+        print("Paste a fake token: ", end="", file=sys.stderr, flush=True)
+    token = sys.stdin.readline().strip()
+    if not token:
+        print("aidlc-stub-login: no token on stdin", file=sys.stderr)
+        return 2
+    home = Path(os.environ.get("HOME", "/workspace/home"))
+    if args.enroll:
+        path = home / SUBSCRIPTIONS[AgentKind.STUB].artifacts[0].name
+        content = json.dumps({"auth_mode": "stub", "tokens": {"access_token": f"stub-at-{uuid.uuid4().hex}",
+                                                               "refresh_token": token}})
+    else:
+        path = home / STUB_IN_SESSION.artifacts[0].name
+        content = json.dumps({"token": token})
+    write_private(path, content)
+    print(f"Signed in to the stub ({path}).", file=sys.stderr)
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(login_main(sys.argv[2:]) if sys.argv[1:2] == ["login"] else main())

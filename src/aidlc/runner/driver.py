@@ -94,9 +94,13 @@ async def drive(adapter: CliAdapter, emit: Emit, timeout_s: float, stop: asyncio
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await run
 
-    outcome = adapter.finish(code, "".join(stderr))
+    tail = "".join(stderr)
+    outcome = adapter.finish(code, tail)
     if stopped_as == "timed_out":
         return replace(outcome, status="timed_out", reason=f"turn soft deadline of {timeout_s:.0f}s reached")
     if stopped_as == "interrupted":
         return replace(outcome, status="interrupted", reason="interrupted by directive")
+    # The gateway-mode mapping reads a vendor refusal as infra or agent failure; on a plan it is the owner's to fix.
+    if outcome.status in ("infra", "agent_failed") and (blocker := adapter.blocker(tail)) is not None:
+        return replace(outcome, status="blocked", reason=blocker.kind, blocker=blocker)
     return outcome

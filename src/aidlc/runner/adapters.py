@@ -9,13 +9,26 @@ import asyncio
 import json
 import re
 import sys
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
 
 import httpx
 
-from aidlc.contracts import AGENTS, AgentKind, EventType, RunnerInput, RunTurn, TurnStatus
+from aidlc.contracts import (
+    AGENTS,
+    AgentKind,
+    Blocker,
+    EventType,
+    RunnerInput,
+    RunTurn,
+    SubscriptionProfile,
+    TurnStatus,
+)
+
+from .signals import SIGNALS
 
 Event = tuple[EventType, dict]
 
@@ -35,9 +48,17 @@ class TurnContext:
     path: str = "/usr/local/bin:/usr/bin:/bin"
     lang: str = "C.UTF-8"
     gateway_wait_s: float = 120
+    seat_env: Mapping[str, str] = field(default_factory=dict)  # the owner's ENV artifacts; empty in gateway mode
 
     @property
-    def model(self) -> str:
+    def subscription(self) -> SubscriptionProfile | None:
+        return self.inp.agent.subscription
+
+    @property
+    def model(self) -> str | None:
+        """On a plan, an unset model passes no flag: the plan picks one it includes."""
+        if self.subscription is not None:
+            return self.inp.agent.model
         return self.inp.agent.resolved_model
 
     @property
@@ -63,6 +84,7 @@ class TurnOutcome:
     session_ref: str | None = None
     num_turns: int | None = None
     cost_usd: float | None = None
+    blocker: Blocker | None = None  # set exactly when status is "blocked"
 
 
 class AgentInfra(Exception):
@@ -98,6 +120,13 @@ def _tail(text: str, n: int = 500) -> str:
     return text.strip()[-n:]
 
 
+def proxy_env(url: str | None) -> dict[str, str]:
+    if not url:
+        return {}
+    return {"HTTPS_PROXY": url, "HTTP_PROXY": url, "https_proxy": url, "http_proxy": url,
+            "NO_PROXY": "localhost,127.0.0.1"}
+
+
 class CliAdapter:
     def __init__(self, ctx: TurnContext) -> None:
         self.ctx = ctx
@@ -108,9 +137,10 @@ class CliAdapter:
         """Runs before the CLI starts. Raise AgentInfra to report the turn infra without starting it.
 
         Claude and Codex retry an unreachable gateway past any sane soft deadline (measured >120 s),
-        which would read as timed_out, so the gateway is checked here first.
+        which would read as timed_out, so the gateway is checked here first. A plan never uses the gateway.
         """
-        await wait_for_gateway(self.ctx)
+        if self.ctx.subscription is None:
+            await wait_for_gateway(self.ctx)
 
     def argv(self) -> list[str]:
         raise NotImplementedError
@@ -119,8 +149,10 @@ class CliAdapter:
         raise NotImplementedError
 
     def env(self) -> dict[str, str]:
-        """A minimal base plus the adapter's own vars. Never os.environ, so AIDLC_GRANT stays in the runner."""
-        return {"PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang, **self.own_env()}
+        """A minimal base plus the adapter's own vars and the owner's ENV artifacts. Never os.environ, so
+        AIDLC_GRANT stays in the runner, and the owner's key reaches this child only."""
+        return {"PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang, **self.own_env(),
+                **self.ctx.seat_env}
 
     def parse(self, line: str) -> list[Event]:
         try:
@@ -134,6 +166,18 @@ class CliAdapter:
 
     def finish(self, exit_code: int, stderr_tail: str) -> TurnOutcome:
         raise NotImplementedError
+
+    def failure(self, stderr_tail: str) -> tuple[int | None, str]:
+        """The vendor's HTTP status, if the CLI reports one, and its words for a failed turn."""
+        return None, stderr_tail
+
+    def blocker(self, stderr_tail: str) -> Blocker | None:
+        """On a plan, a failed turn the vendor refused for the owner's account, not for our infrastructure."""
+        if self.ctx.subscription is None:
+            return None
+        status, text = self.failure(stderr_tail)
+        return SIGNALS[self.ctx.inp.agent.kind].classify(status if isinstance(status, int) else None, text,
+                                                          datetime.now(UTC))
 
 
 # --------------------------------------------------------------------------- Claude Code (and the stub)
@@ -153,15 +197,22 @@ class ClaudeCli(CliAdapter):
 
     def flags(self) -> list[str]:
         spec = self.ctx.inp.agent
-        flags = ["--output-format", "stream-json", "--verbose", "--model", self.ctx.model,
-                 "--max-turns", str(spec.max_turns), "--max-budget-usd", str(spec.max_budget_usd)]
+        model = ["--model", self.ctx.model] if self.ctx.model else []
+        # A plan has no dollar budget to cap.
+        budget = [] if self.ctx.subscription else ["--max-budget-usd", str(spec.max_budget_usd)]
+        flags = ["--output-format", "stream-json", "--verbose", *model, "--max-turns", str(spec.max_turns), *budget]
         return flags + (["--resume", self.ctx.resume_ref] if self.ctx.resume_ref else [])
 
     def argv(self) -> list[str]:
-        return ["claude", "-p", self.ctx.prompt, "--bare", "--permission-mode", "bypassPermissions",
+        bare = [] if self.ctx.subscription else ["--bare"]  # --bare ignores a claude.ai login
+        return ["claude", "-p", self.ctx.prompt, *bare, "--permission-mode", "bypassPermissions",
                 "--permission-prompts", "none", *self.flags()]
 
     def own_env(self) -> dict[str, str]:
+        if self.ctx.subscription is not None:
+            # The owner's /login lives here, and nothing of ours (base URL, token) may outrank it.
+            return {"CLAUDE_CONFIG_DIR": str(self.ctx.home / ".claude"), "IS_SANDBOX": "1",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **proxy_env(self.ctx.egress_proxy_url)}
         return {
             "ANTHROPIC_BASE_URL": self.ctx.gateway,
             "ANTHROPIC_AUTH_TOKEN": self.ctx.grant,
@@ -210,8 +261,14 @@ class ClaudeCli(CliAdapter):
         detail = "; ".join(map(str, r.get("errors") or [])) or text[:500] or f"exit {exit_code}"
         return TurnOutcome("agent_failed", detail, **common)
 
+    def failure(self, stderr_tail: str) -> tuple[int | None, str]:
+        if self.result is None:
+            return None, stderr_tail
+        errors = "; ".join(map(str, self.result.get("errors") or []))
+        return self.result.get("api_error_status"), f"{self.result.get('result') or ''} {errors}".strip()
 
-STUB_MARKER = re.compile(r"\[stub:(fail|hang|infra)\]")
+
+STUB_MARKER = re.compile(r"\[stub:(fail|hang|infra|limit|401|rotate)\]")
 
 
 def stub_slug(task_id: str) -> str:
@@ -223,10 +280,13 @@ class StubCli(ClaudeCli):
 
     def argv(self) -> list[str]:
         marker = STUB_MARKER.search(self.ctx.turn.instruction)
-        return [sys.executable, "-m", "aidlc.runner.stub_cli", "-p", self.ctx.prompt, *self.flags(),
+        argv = [sys.executable, "-m", "aidlc.runner.stub_cli", "-p", self.ctx.prompt, *self.flags(),
                 "--stub-mode", marker.group(1) if marker else "ok",
                 "--slug", stub_slug(self.ctx.inp.task_id), "--turn", str(self.ctx.turn.turn_no),
                 "--sleep", str(self.ctx.inp.agent.stub_sleep_s), "--gateway-wait", str(self.ctx.gateway_wait_s)]
+        if (sub := self.ctx.subscription) is None:
+            return argv
+        return [*argv, "--subscription", sub.storage.value, "--credential", str(self.ctx.home / sub.artifacts[0].name)]
 
 
 # --------------------------------------------------------------------------- Copilot CLI (BYOK anthropic)
@@ -243,10 +303,16 @@ class CopilotCli(CliAdapter):
 
     def argv(self) -> list[str]:
         resume = [f"--resume={self.ctx.resume_ref}"] if self.ctx.resume_ref else []
+        model = ["--model", self.ctx.model] if self.ctx.model else []
+        credits = self.ctx.inp.agent.max_ai_credits
+        cap = ["--max-ai-credits", str(credits)] if credits is not None else []
         return ["copilot", "-p", self.ctx.prompt, "--allow-all", "--no-ask-user", "--output-format", "json",
-                "--no-auto-update", "-C", str(self.ctx.workspace), "--model", self.ctx.model, *resume]
+                "--no-auto-update", "-C", str(self.ctx.workspace), *model, *cap, *resume]
 
     def own_env(self) -> dict[str, str]:
+        if self.ctx.subscription is not None:  # COPILOT_GITHUB_TOKEN comes in the seat env
+            return {"COPILOT_AUTO_UPDATE": "false", "COPILOT_HOME": str(self.ctx.home / ".copilot"),
+                    **proxy_env(self.ctx.egress_proxy_url)}
         return {
             "COPILOT_OFFLINE": "true",
             "COPILOT_AUTO_UPDATE": "false",
@@ -289,6 +355,11 @@ class CopilotCli(CliAdapter):
         detail = err.get("message") or _tail(stderr_tail) or "no detail"
         return TurnOutcome("agent_failed", f"exit {code}: {detail}"[:500], **common)
 
+    def failure(self, stderr_tail: str) -> tuple[int | None, str]:
+        err = self.error or {}
+        words = " ".join(str(err[k]) for k in ("errorType", "errorCode", "message") if err.get(k))
+        return err.get("statusCode"), f"{words} {_tail(stderr_tail)}".strip()
+
 
 # --------------------------------------------------------------------------- Codex CLI
 
@@ -302,7 +373,7 @@ class CodexCli(CliAdapter):
     def __init__(self, ctx: TurnContext) -> None:
         super().__init__(ctx)
         self.completed = 0
-        self.failure: str | None = None
+        self.failed: str | None = None
         self.errors: list[str] = []
 
     async def prepare(self) -> None:
@@ -310,15 +381,21 @@ class CodexCli(CliAdapter):
         await super().prepare()
 
     def argv(self) -> list[str]:
-        provider = f'{{name="gw",base_url="{self.ctx.gateway}/v1",env_key="GW_TOKEN",wire_api="responses"}}'
-        flags = ["--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "-m", self.ctx.model,
-                 "-c", "model_provider=gw", "-c", f"model_providers.gw={provider}"]
+        model = ["-m", self.ctx.model] if self.ctx.model else []
+        if self.ctx.subscription is not None:  # the built-in ChatGPT provider, signed in from $CODEX_HOME/auth.json
+            auth = ["-c", 'cli_auth_credentials_store="file"']
+        else:
+            provider = f'{{name="gw",base_url="{self.ctx.gateway}/v1",env_key="GW_TOKEN",wire_api="responses"}}'
+            auth = ["-c", "model_provider=gw", "-c", f"model_providers.gw={provider}"]
+        flags = ["--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", *model, *auth]
         # `exec resume` takes no -C, so both forms rely on the process cwd being the repo.
         if self.ctx.resume_ref:
             return ["codex", "exec", "resume", *flags, "--", self.ctx.resume_ref, self.ctx.prompt]
         return ["codex", "exec", *flags, "--", self.ctx.prompt]
 
     def own_env(self) -> dict[str, str]:
+        if self.ctx.subscription is not None:
+            return {"CODEX_HOME": str(self.ctx.home / ".codex"), **proxy_env(self.ctx.egress_proxy_url)}
         return {"GW_TOKEN": self.ctx.grant, "CODEX_HOME": str(self.ctx.home / ".codex")}
 
     def on_event(self, obj: dict) -> list[Event]:
@@ -331,7 +408,7 @@ class CodexCli(CliAdapter):
             self.completed += 1
             return [("agent.usage", {"usage": obj.get("usage") or {}})]
         elif kind == "turn.failed":
-            self.failure = str((obj.get("error") or {}).get("message") or "turn failed")
+            self.failed = str((obj.get("error") or {}).get("message") or "turn failed")
         elif kind == "error":
             self.errors.append(str(obj.get("message") or ""))
         return []
@@ -358,11 +435,14 @@ class CodexCli(CliAdapter):
 
     def finish(self, exit_code: int, stderr_tail: str) -> TurnOutcome:
         common = {"summary": self.summary, "session_ref": self.session_ref, "num_turns": self.completed or None}
-        if exit_code == 0 and self.completed and self.failure is None:
+        if exit_code == 0 and self.completed and self.failed is None:
             return TurnOutcome("succeeded", **common)
-        detail = self.failure or (self.errors[-1] if self.errors else "") or _tail(stderr_tail) or f"exit {exit_code}"
+        detail = self.failed or (self.errors[-1] if self.errors else "") or _tail(stderr_tail) or f"exit {exit_code}"
         status: TurnStatus = "infra" if CODEX_INFRA.search(detail) else "agent_failed"
         return TurnOutcome(status, detail[:500], **common)
+
+    def failure(self, stderr_tail: str) -> tuple[int | None, str]:
+        return None, " ".join([self.failed or "", *self.errors, _tail(stderr_tail)]).strip()
 
 
 # --------------------------------------------------------------------------- Kiro CLI (vendor key)
@@ -379,6 +459,11 @@ class KiroCli(CliAdapter):
         self.api_key: str | None = None
 
     async def prepare(self) -> None:
+        (self.ctx.home / ".kiro").mkdir(parents=True, exist_ok=True)
+        if self.ctx.subscription is not None:  # the owner's key comes in the seat env, never from the gateway
+            if not self.ctx.seat_env.get("KIRO_API_KEY"):
+                raise AgentInfra("kiro key unavailable: nothing checked out")
+            return
         url = f"{self.ctx.gateway}/v1/vendor-credentials/kiro"
         headers = {"Authorization": f"Bearer {self.ctx.grant}"}
         loop = asyncio.get_running_loop()
@@ -399,21 +484,18 @@ class KiroCli(CliAdapter):
         if not isinstance(key, str) or not key:
             raise AgentInfra(f"kiro key unavailable (HTTP {resp.status_code})")
         self.api_key = key
-        (self.ctx.home / ".kiro").mkdir(parents=True, exist_ok=True)
 
     def argv(self) -> list[str]:
         resume = ["--resume-id", self.ctx.resume_ref] if self.ctx.resume_ref else []
-        model = [] if self.ctx.model == "auto" else ["--model", self.ctx.model]  # "auto" = Kiro picks
+        model = [] if self.ctx.model in (None, "auto") else ["--model", self.ctx.model]  # "auto" = Kiro picks
         return ["kiro-cli", "chat", "--no-interactive", "--v3", "--trust-all-tools", "--output-format", "stream-json",
                 *model, *resume, self.ctx.prompt]
 
     def own_env(self) -> dict[str, str]:
-        assert self.api_key, "prepare() sets the key"
-        env = {"KIRO_API_KEY": self.api_key, "KIRO_HOME": str(self.ctx.home / ".kiro")}
-        if proxy := self.ctx.egress_proxy_url:
-            env |= {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "https_proxy": proxy, "http_proxy": proxy,
-                    "NO_PROXY": "localhost,127.0.0.1"}
-        return env
+        if self.ctx.subscription is None:
+            assert self.api_key, "prepare() sets the key"
+        key = {} if self.ctx.subscription is not None else {"KIRO_API_KEY": self.api_key}
+        return {**key, "KIRO_HOME": str(self.ctx.home / ".kiro"), **proxy_env(self.ctx.egress_proxy_url)}
 
     def on_event(self, obj: dict) -> list[Event]:
         for key in KIRO_SESSION_KEYS:

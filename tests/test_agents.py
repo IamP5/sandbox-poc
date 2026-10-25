@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -19,6 +21,7 @@ from aidlc.runner.adapters import (
     adapter_class,
 )
 from aidlc.runner.driver import drive
+from aidlc.runner.signals import SIGNALS
 
 GRANT = "grant-body.grant-sig"
 GW = "http://llm-gateway.aidlc-system:8080"
@@ -27,13 +30,19 @@ GW = "http://llm-gateway.aidlc-system:8080"
 def ctx(kind: AgentKind = AgentKind.CLAUDE_CODE, *, resume: str | None = None, instruction: str = "Add a ping endpoint",
         history: tuple[TurnBrief, ...] = (), workspace: Path = Path("/workspace/repo"),
         home: Path = Path("/workspace/home"), path: str = "/usr/bin:/bin", gateway_url: str = GW + "/",
+        seat_env: dict[str, str] | None = None, proxy: str = "http://egress-proxy.aidlc-system:3128",
         **spec) -> TurnContext:
     inp = RunnerInput(task_id="01JBX3-Orders", attempt_no=1, repo=RepoRef(name="demo"), start_sha=None,
                       agent=AgentSpec(kind=kind, **spec))
     return TurnContext(inp=inp, turn=RunTurn(turn_no=2, instruction=instruction, timeout_s=60, history=history),
                        workspace=workspace, home=home, grant=GRANT, gateway_url=gateway_url, resume_ref=resume,
-                       gateway_wait_s=0.5,
-                       egress_proxy_url="http://egress-proxy.aidlc-system:3128", path=path, lang="C.UTF-8")
+                       gateway_wait_s=0.5, egress_proxy_url=proxy, path=path, lang="C.UTF-8",
+                       seat_env=seat_env or {})
+
+
+def plan(kind: AgentKind = AgentKind.CLAUDE_CODE, **kw) -> TurnContext:
+    """The same turn on the owner's own subscription."""
+    return ctx(kind, auth="subscription", **kw)
 
 
 def feed(adapter, *lines: dict | str) -> list[tuple[str, dict]]:
@@ -346,3 +355,114 @@ async def test_drive_sigkills_a_child_that_ignores_sigint(tmp_path, monkeypatch)
     asyncio.get_running_loop().call_later(0.3, stop.set)
     out = await asyncio.wait_for(drive(a, lambda *_: None, 30, stop), 10)
     assert out.status == "interrupted"
+
+
+# --------------------------------------------------------------------------- subscription argv, env and blockers
+
+PROXY = "http://egress-proxy.aidlc-system:3128"
+PROXY_ENV = {"HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "https_proxy": PROXY, "http_proxy": PROXY,
+             "NO_PROXY": "localhost,127.0.0.1"}
+BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/workspace/home", "LANG": "C.UTF-8"}
+
+
+def test_claude_on_a_plan_drops_bare_budget_and_our_gateway():
+    a = ClaudeCli(plan(max_turns=12))
+    assert a.argv() == ["claude", "-p", a.ctx.prompt, "--permission-mode", "bypassPermissions",
+                        "--permission-prompts", "none", "--output-format", "stream-json", "--verbose",
+                        "--max-turns", "12"]
+    assert a.env() == {**BASE_ENV, "CLAUDE_CONFIG_DIR": "/workspace/home/.claude", "IS_SANDBOX": "1",
+                       "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **PROXY_ENV}
+    assert ClaudeCli(plan(model="claude-opus-5-5")).argv()[-4:] == ["--model", "claude-opus-5-5", "--max-turns", "40"]
+
+
+@pytest.mark.parametrize("kind", [k for k in AgentKind if k is not AgentKind.KIRO])
+def test_no_agent_on_a_plan_gets_the_grant_or_the_gateway(kind, monkeypatch):
+    monkeypatch.setenv("AIDLC_GRANT", GRANT)
+    a = adapter_class(kind)(plan(kind))
+    blob = " ".join(a.argv()) + " " + json.dumps(a.env())
+    assert GRANT not in blob and "llm-gateway" not in blob
+    assert not {"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "GW_TOKEN", "COPILOT_PROVIDER_BEARER_TOKEN"} & set(a.env())
+
+
+def test_codex_on_a_plan_uses_its_own_login_file():
+    a = CodexCli(plan(AgentKind.CODEX))
+    assert a.argv() == ["codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
+                        "-c", 'cli_auth_credentials_store="file"', "--", a.ctx.prompt]
+    assert a.env() == {**BASE_ENV, "CODEX_HOME": "/workspace/home/.codex", **PROXY_ENV}
+
+
+def test_copilot_on_a_plan_takes_the_owners_token_and_its_credit_cap():
+    a = CopilotCli(plan(AgentKind.COPILOT, max_ai_credits=45, seat_env={"COPILOT_GITHUB_TOKEN": "github_pat_FAKE"}))
+    assert a.argv() == ["copilot", "-p", a.ctx.prompt, "--allow-all", "--no-ask-user", "--output-format", "json",
+                        "--no-auto-update", "-C", "/workspace/repo", "--max-ai-credits", "45"]
+    assert a.env() == {**BASE_ENV, "COPILOT_AUTO_UPDATE": "false", "COPILOT_HOME": "/workspace/home/.copilot",
+                       **PROXY_ENV, "COPILOT_GITHUB_TOKEN": "github_pat_FAKE"}
+
+
+async def test_kiro_on_a_plan_takes_the_owners_key_without_asking_the_gateway(monkeypatch, tmp_path):
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("a plan never fetches a key from the gateway")
+    real = httpx.AsyncClient
+    monkeypatch.setattr(adapters.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(refuse), **kw))
+    a = KiroCli(plan(AgentKind.KIRO, home=tmp_path, seat_env={"KIRO_API_KEY": "ksk_FAKE_owner"}))
+    await a.prepare()
+    assert a.env()["KIRO_API_KEY"] == "ksk_FAKE_owner"
+    assert "ksk_FAKE_owner" not in os.environ.values()
+    with pytest.raises(AgentInfra, match="nothing checked out"):
+        await KiroCli(plan(AgentKind.KIRO, home=tmp_path)).prepare()
+
+
+def test_stub_on_a_plan_names_its_credential_file_and_never_the_gateway():
+    sealed = StubCli(plan(AgentKind.STUB)).argv()
+    assert sealed[-4:] == ["--subscription", "sealed", "--credential", "/workspace/home/.stub/auth.json"]
+    in_session = StubCli(plan(AgentKind.STUB, stub_in_session=True)).argv()
+    assert in_session[-4:] == ["--subscription", "none", "--credential", "/workspace/home/.stub/credentials.json"]
+    assert "--max-budget-usd" not in sealed
+
+
+NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(("kind", "status", "text", "want"), [
+    (AgentKind.CLAUDE_CODE, 429, "You've hit your session limit · resets 4:33am (America/Sao_Paulo)",
+     ("limit_reached", "session", datetime(2026, 10, 26, 7, 33, tzinfo=UTC))),
+    (AgentKind.CLAUDE_CODE, 429, "You've hit your weekly limit", ("limit_reached", "weekly", None)),
+    (AgentKind.CLAUDE_CODE, 401, "Failed to authenticate. API Error: 401 OAuth token has expired",
+     ("credential_expired", None, None)),
+    (AgentKind.CLAUDE_CODE, None, "Login expired · Please run /login", ("credential_expired", None, None)),
+    (AgentKind.CLAUDE_CODE, 500, "API Error: 500", None),
+    (AgentKind.CODEX, None, "You've hit your usage limit. Upgrade to Pro or try again later.",
+     ("limit_reached", "unknown", None)),
+    (AgentKind.CODEX, None, "unexpected status 401 Unauthorized", ("credential_expired", None, None)),
+    (AgentKind.COPILOT, 402, "quota", ("limit_reached", "credits", None)),
+    (AgentKind.COPILOT, 429, "rate_limit rate_limited You've hit your rate limit", ("limit_reached", "unknown", None)),
+    (AgentKind.COPILOT, None, "token found but could not be validated", None),
+    (AgentKind.KIRO, None, "ThrottlingException: MONTHLY_REQUEST_COUNT", ("limit_reached", "unknown", None)),
+    (AgentKind.KIRO, None, "GetProfile failed: AccessDenied", ("not_entitled", None, None)),
+])
+def test_signals_classify_vendor_refusals(kind, status, text, want):
+    b = SIGNALS[kind].classify(status, text, NOW)
+    assert (b.kind, b.window, b.resets_at) == want if want else b is None
+
+
+def test_claude_reset_rolls_to_tomorrow_and_reads_an_iso_time():
+    b = SIGNALS[AgentKind.CLAUDE_CODE].classify(429, "hit your session limit · resets 11am", NOW)
+    assert b.resets_at == datetime(2026, 10, 26, 11, 0, tzinfo=UTC)
+    stub = SIGNALS[AgentKind.STUB].classify(429, "hit your session limit · resets 2026-10-25T12:00:05+00:00", NOW)
+    assert stub.resets_at == datetime(2026, 10, 25, 12, 0, 5, tzinfo=UTC)
+
+
+async def test_drive_reports_a_vendor_refusal_as_blocked_only_on_a_plan(tmp_path):
+    limit = claude_result(is_error=True, api_error_status=429, result="You've hit your session limit · resets 4am")
+
+    async def turn(context):
+        a = Scripted(context)
+        a.script = f"import json\nprint(json.dumps({CLAUDE_INIT!r}))\nprint(json.dumps({limit!r}))\nraise SystemExit(1)"
+        return await drive(a, lambda *_: None, 10, asyncio.Event())
+
+    blocked = await turn(plan(workspace=tmp_path, home=tmp_path))
+    assert (blocked.status, blocked.reason, blocked.blocker.kind, blocked.blocker.window) == (
+        "blocked", "limit_reached", "limit_reached", "session")
+    assert blocked.blocker.resets_at is not None
+    company = await turn(ctx(workspace=tmp_path, home=tmp_path))
+    assert (company.status, company.blocker) == ("agent_failed", None)

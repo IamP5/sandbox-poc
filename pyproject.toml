@@ -6,6 +6,9 @@ requires-python = ">=3.12"
 # cryptography 47+ linux-aarch64 wheels die with SIGILL in the Docker Desktop VM (measured 47.0.0-50.0.2).
 dependencies = ["pydantic>=2.9", "cryptography>=43,<47"]
 
+[project.scripts]
+aidlc-stub-login = "aidlc.runner.stub_cli:login_main"  # on PATH in the sandbox image, for the owner's terminal
+
 [project.optional-dependencies]
 server = ["fastapi>=0.115", "uvicorn[standard]>=0.32", "asyncpg>=0.30", "httpx>=0.27", "websockets>=13"]
 runner = ["httpx>=0.27"]

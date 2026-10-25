@@ -23,8 +23,10 @@ from aidlc.contracts import (
     FinalReport,
     Interrupt,
     OutcomeDigest,
+    Purpose,
     RunnerInput,
     RunTurn,
+    Storage,
     TurnReport,
     TurnStatus,
 )
@@ -33,6 +35,7 @@ from aidlc.grant import AttemptGrant
 from .adapters import TurnContext, adapter_class
 from .driver import drive, killpg
 from .events import EventSink, Gone, Ingest, IngestFailed
+from .seat import CREDENTIAL_DIRS, Redactor, Seat, SeatClient, SeatUnavailable
 from .state import DEFAULT_DIR, runner_state, take_lock, write_state
 
 log = logging.getLogger("aidlc.runner")
@@ -42,8 +45,10 @@ CLONE_RETRY_DELAYS_S: tuple[float, ...] = (1, 2)
 MAX_PATCH_CHARS = 2_000_000
 MAX_SUMMARY = 20_000
 # Never part of a work product, and verification or the agent's own test runs create them.
-GIT_EXCLUDES = [".aidlc/", "__pycache__/", "*.pyc", ".pytest_cache/"]
+GIT_EXCLUDES = [".aidlc/", "__pycache__/", "*.pyc", ".pytest_cache/", *CREDENTIAL_DIRS]
 PATCH_PATHSPEC = [".", ":(exclude).aidlc"]
+SECRET_IN_PATCH = "the patch contains the owner's credential and was not published"
+FINAL_SYNC_S = 15
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,9 @@ class Config:
     lang: str
     gateway_wait_s: float = 120
     ingest_retry_s: float = 300
+    broker_url: str | None = None  # credential-broker; set only in pools whose profile stores the credential
+    broker_ca: str | None = None  # the broker's TLS CA bundle; None = system roots
+    seat_tick_s: float = 5
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -77,6 +85,9 @@ class Config:
             lang=env.get("LANG", "C.UTF-8"),
             gateway_wait_s=float(env.get("AIDLC_GATEWAY_WAIT_S", "120")),
             ingest_retry_s=float(env.get("AIDLC_INGEST_RETRY_S", "300")),
+            broker_url=env.get("BROKER_URL") or None,
+            broker_ca=env.get("BROKER_CA_FILE") or None,
+            seat_tick_s=float(env.get("AIDLC_SEAT_TICK_S", "5")),
         )
 
     def base_env(self) -> dict[str, str]:
@@ -124,11 +135,13 @@ class Running:
 class Session:
     """One attempt: the clone, the inbox loop, at most one running turn, and the final report."""
 
-    def __init__(self, cfg: Config, ingest: Ingest, sink: EventSink) -> None:
+    def __init__(self, cfg: Config, ingest: Ingest, sink: EventSink, redactor: Redactor) -> None:
         self.cfg = cfg
         self.ingest = ingest
         self.sink = sink
+        self.redactor = redactor
         self.inp: RunnerInput | None = None
+        self.seat: Seat | None = None  # subscription only
         self.base_sha: str | None = None
         self.running: Running | None = None
         self.reported: set[int] = set()
@@ -143,6 +156,7 @@ class Session:
         return out
 
     async def clone(self, inp: RunnerInput) -> None:
+        assert inp.repo is not None, "an enrollment clones nothing"
         url = f"{self.cfg.git_url.rstrip('/')}/{inp.repo.name}.git"
         ws = self.cfg.workspace
         last = ""
@@ -195,10 +209,15 @@ class Session:
             inp=self.inp, turn=turn, workspace=self.cfg.workspace, home=self.cfg.home, grant=self.cfg.grant,
             gateway_url=self.cfg.gateway_url, resume_ref=self.session_ref, egress_proxy_url=self.cfg.egress_proxy_url,
             path=self.cfg.path, lang=self.cfg.lang, gateway_wait_s=self.cfg.gateway_wait_s,
+            seat_env=self.seat.env() if self.seat else {},
         )
         adapter = adapter_class(self.inp.agent.kind)(ctx)
         outcome = await drive(adapter, lambda type_, data: self.sink.emit(type_, data, n), turn.timeout_s, stop)
-        status, reason = outcome.status, outcome.reason
+        status, reason, blocker = outcome.status, outcome.reason, outcome.blocker
+        if self.seat:
+            if blocker and blocker.kind == "credential_expired":
+                await self.seat.rejected()
+            await self.seat_tick()  # write back a rotation, and learn its values before anything is reported
         verified: bool | None = None
         try:
             patch = await self.snapshot()
@@ -207,13 +226,16 @@ class Session:
                 if not verified:
                     status, reason = "agent_failed", "verification failed"
         except InfraError as exc:
-            patch, status, reason = None, "infra", str(exc)
+            patch, status, reason, blocker = None, "infra", str(exc), None
         patch, reason, status = clip_patch(patch, reason, status)
+        patch, reason, status = self.withhold_secrets(patch, reason, status)
+        redact = self.redactor.text
         report = TurnReport(
             base_sha=self.base_sha, patch=(patch.text or None) if patch else None,
-            files_changed=patch.files_changed if patch else 0, turn_no=n, status=status, reason=reason,
-            summary=outcome.summary[:MAX_SUMMARY], verification_passed=verified,
+            files_changed=patch.files_changed if patch else 0, turn_no=n, status=status, reason=redact(reason),
+            summary=redact(outcome.summary)[:MAX_SUMMARY], verification_passed=verified,
             agent_session_ref=outcome.session_ref, num_turns=outcome.num_turns, cost_usd=outcome.cost_usd,
+            blocker=blocker.model_copy(update={"detail": redact(blocker.detail)[:500]}) if blocker else None,
         )
         self.sink.emit("turn.finished", {"status": status, "reason": reason, "files_changed": report.files_changed,
                                          "verification_passed": verified}, n)
@@ -223,6 +245,27 @@ class Session:
         self.session_ref = outcome.session_ref
         return report
 
+    def withhold_secrets(self, patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Patch | None, str, TurnStatus]:
+        if patch is None or not self.redactor.leaks(patch.text):
+            return patch, reason, status
+        return None, f"{reason}; {SECRET_IN_PATCH}".lstrip("; "), "agent_failed" if status == "succeeded" else status
+
+    async def seat_tick(self) -> None:
+        assert self.seat
+        try:
+            await self.seat.tick()
+        except SeatUnavailable as exc:
+            log.warning("%s", exc)
+
+    async def watch(self) -> None:
+        """The seat's clock: rotation write-back, enrollment capture, a refused checkout retried, sign-in seen."""
+        while True:
+            await asyncio.sleep(self.cfg.seat_tick_s)
+            await self.seat_tick()
+
+    def signed_in(self) -> bool | None:
+        return self.seat.signed_in() if self.seat else None
+
     def start(self, turn: RunTurn) -> None:
         stop = asyncio.Event()
         self.running = Running(turn, stop, asyncio.create_task(self.run_turn(turn, stop)))
@@ -230,7 +273,10 @@ class Session:
     async def apply(self, directive: Directive) -> int | None:
         """Act on one directive. Returns the exit code when the session is over."""
         running = self.running
-        if isinstance(directive, RunTurn):
+        assert self.inp
+        if isinstance(directive, RunTurn) and self.inp.purpose is Purpose.ENROLL:
+            log.warning("ignoring run for turn %s: an enrollment takes no turns", directive.turn_no)
+        elif isinstance(directive, RunTurn):
             if running is None and directive.turn_no not in self.reported:
                 self.start(directive)
             elif running and running.turn.turn_no != directive.turn_no:
@@ -247,6 +293,9 @@ class Session:
         return None
 
     async def serve(self) -> int:
+        assert self.inp
+        watcher = asyncio.ensure_future(self.watch()) if self.seat else None
+        changed: asyncio.Future | None = None
         try:
             while True:
                 if self.running and self.running.task.done():
@@ -254,11 +303,23 @@ class Session:
                     self.running = None
                     if report.status == "infra":
                         return await self.final(ExitCode.INFRA, "infra", f"turn {report.turn_no}: {report.reason}")
+                if self.inp.purpose is Purpose.ENROLL and self.signed_in():
+                    # The broker holds the capture. Tell ingest, which records it as the enrollment's success, then end.
+                    await self.ingest.poll(0, ready=True, signed_in=True)
+                    return await self.final(ExitCode.OK, "closed", "enrolled")
                 current = self.running.turn.turn_no if self.running else 0
-                poll = asyncio.ensure_future(self.ingest.poll(current, ready=True))
-                waits: set[asyncio.Future] = {poll, *([self.running.task] if self.running else [])}
+                if self.seat:
+                    self.seat.changed.clear()
+                    changed = asyncio.ensure_future(self.seat.changed.wait())
+                poll = asyncio.ensure_future(self.ingest.poll(current, ready=True, signed_in=self.signed_in()))
+                waits: set[asyncio.Future] = {poll, *([self.running.task] if self.running else []),
+                                              *([changed, watcher] if changed and watcher else [])}
                 done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                if poll not in done:  # the turn ended: re-poll at once with current=0
+                if watcher in done:
+                    watcher.result()  # raises Gone when the broker says this attempt is over
+                if changed and not changed.done():
+                    changed.cancel()
+                if poll not in done:  # the turn ended or signed_in flipped: re-poll at once
                     poll.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Gone, IngestFailed):
                         await poll
@@ -266,17 +327,25 @@ class Session:
                 if (code := await self.apply(poll.result())) is not None:
                     return code
         finally:
+            for fut in (watcher, changed):
+                if fut and not fut.done():
+                    fut.cancel()
             if self.running and not self.running.task.done():
                 self.running.task.cancel()
                 with contextlib.suppress(BaseException):
                     await self.running.task
 
     async def final(self, exit_code: ExitCode, status: DigestStatus, reason: str) -> int:
+        if self.seat:
+            with contextlib.suppress(TimeoutError, Gone):
+                await asyncio.wait_for(self.seat_tick(), FINAL_SYNC_S)
         try:
             patch = await self.snapshot()
         except InfraError as exc:
             patch, reason = None, f"{reason}; snapshot failed: {exc}"
         patch, reason, _ = clip_patch(patch, reason, "infra")
+        patch, reason, _ = self.withhold_secrets(patch, reason, "infra")
+        reason = self.redactor.text(reason)
         digest = OutcomeDigest(exit_code=exit_code, status=status, reason=reason[: OutcomeDigest.MAX_REASON])
         self.sink.emit("runner.finished", {"digest": digest.model_dump(mode="json")})
         await self.sink.close(30)
@@ -289,8 +358,23 @@ class Session:
 
 def clip_patch(patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Patch | None, str, TurnStatus]:
     if patch and len(patch.text) > MAX_PATCH_CHARS:
-        return None, f"{reason}; patch exceeds {MAX_PATCH_CHARS} chars".lstrip("; "), "agent_failed"
+        failed: TurnStatus = "blocked" if status == "blocked" else "agent_failed"
+        return None, f"{reason}; patch exceeds {MAX_PATCH_CHARS} chars".lstrip("; "), failed
     return patch, reason, status
+
+
+def open_seat(cfg: Config, inp: RunnerInput, http: httpx.AsyncClient, redactor: Redactor, sink: EventSink) -> Seat | None:
+    """The attempt's seat, or None in gateway mode. A stored credential needs the broker; an unstored one must not
+    have it (its pool has no route there anyway)."""
+    sub = inp.agent.subscription
+    if sub is None:
+        return None
+    client = None
+    if sub.storage is Storage.SEALED:
+        if not cfg.broker_url:
+            raise SeatUnavailable("BROKER_URL is not set for a stored subscription")
+        client = SeatClient(http, cfg.broker_url, cfg.grant, cfg.ingest_retry_s)
+    return Seat(sub, inp.purpose, cfg.home, client, redactor, lambda data: sink.emit("runner.error", data))
 
 
 def write_task_files(workspace: Path, inp: RunnerInput) -> None:
@@ -321,20 +405,28 @@ async def attempt(cfg: Config) -> int:
         log.error("%s is missing or malformed: %s", GRANT_ENV, type(exc).__name__)
         return int(ExitCode.INFRA)
     cfg.home.mkdir(parents=True, exist_ok=True)
-    async with httpx.AsyncClient(timeout=30) as http:
+    # trust_env=False: a pool's HTTPS_PROXY is for the vendor CLI, never for ingest or the broker.
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as http, \
+            httpx.AsyncClient(timeout=30, trust_env=False, verify=cfg.broker_ca or True) as broker_http:
         ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.ingest_retry_s)
-        sink = EventSink(ingest)
+        redactor = Redactor()
+        sink = EventSink(ingest, redactor.scrub)
         sink.start()
-        session = Session(cfg, ingest, sink)
+        session = Session(cfg, ingest, sink, redactor)
         try:
             sink.emit("runner.started", {"pid": os.getpid(), "agent": grant.agent.value})
-            session.inp = await ingest.get_input()
+            inp = session.inp = await ingest.get_input()
             try:
-                await session.clone(session.inp)
-            except InfraError as exc:
+                session.seat = open_seat(cfg, inp, broker_http, redactor, sink)
+                if inp.repo is not None:
+                    await session.clone(inp)
+                if session.seat:
+                    await session.seat.start()
+            except (InfraError, SeatUnavailable) as exc:
                 return await session.final(ExitCode.INFRA, "infra", str(exc))
-            sink.emit("repo.cloned", {"repo": session.inp.repo.name, "base_ref": session.inp.repo.base_ref,
-                                      "base_sha": session.base_sha})
+            if inp.repo is not None:
+                sink.emit("repo.cloned", {"repo": inp.repo.name, "base_ref": inp.repo.base_ref,
+                                          "base_sha": session.base_sha})
             return await session.serve()
         except Gone:
             log.warning("attempt superseded (410); exiting without a final report")

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import queue
 import signal
@@ -9,15 +10,17 @@ import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from aidlc.contracts import AgentKind, FinalReport, RunnerEvent, RunnerInput, TurnReport
+from aidlc.contracts import SUBSCRIPTIONS, AgentKind, FinalReport, Purpose, RunnerEvent, RunnerInput, TurnReport
 from aidlc.grant import AttemptGrant, new_keypair, sign
 from aidlc.runner import daemon as daemon_mod
-from aidlc.runner.daemon import Config, daemon
+from aidlc.runner.daemon import SECRET_IN_PATCH, Config, daemon
+from aidlc.runner.seat import Redactor, Seat
 from aidlc.runner.state import runner_state, take_lock, write_state
 
 PRIV, _PUB = new_keypair()
@@ -54,11 +57,13 @@ class Server:
 class FakeIngest(Server):
     """Ingest as the control plane drives it: `script(self, current)` picks each poll's directive."""
 
-    def __init__(self, inp: dict, script: Callable) -> None:
+    def __init__(self, inp: dict, script: Callable, trail: list | None = None) -> None:
         self.inp = inp
         self.script = script
         self.requests = 0
         self.polls: list[tuple[int, int]] = []
+        self.signed: list[int | None] = []  # signed_in per poll; None when the runner did not say
+        self.trail = [] if trail is None else trail  # shared with a FakeBroker, to see the order across both
         self.events: dict[int, RunnerEvent] = {}
         self.turns: dict[int, TurnReport] = {}
         self.final: FinalReport | None = None
@@ -97,6 +102,8 @@ class FakeIngest(Server):
                 q = parse_qs(urlparse(self.path).query)
                 current, ready = int(q["current"][0]), int(q["ready"][0])
                 fake.polls.append((current, ready))
+                fake.signed.append(int(q["signed_in"][0]) if "signed_in" in q else None)
+                fake.trail.append(("poll", fake.signed[-1]))
                 directive = fake.script(fake, current)
                 if directive is GONE:
                     return self._reply(410)
@@ -176,21 +183,25 @@ def git_url(tmp_path: Path) -> str:
 VERIFY = f"{sys.executable} -m pytest -q -p no:cacheprovider tests"
 
 
-def runner_input(repo: str = "demo", verify: tuple[str, ...] = (VERIFY,), stub_sleep_s: int = 0) -> dict:
+def runner_input(repo: str | None = "demo", verify: tuple[str, ...] = (VERIFY,), stub_sleep_s: int = 0,
+                 agent: dict | None = None, purpose: str = "work") -> dict:
     return RunnerInput(
-        task_id=TASK_ID, attempt_no=1, repo={"name": repo}, start_sha=None,
+        task_id=TASK_ID, attempt_no=1, repo={"name": repo} if repo else None, start_sha=None, purpose=purpose,
         context=[{"path": "construction/orders/spec.md", "content": "# spec\n"}],
-        verify_commands=verify, agent={"kind": "stub", "stub_sleep_s": stub_sleep_s},
+        verify_commands=verify, agent={"kind": "stub", "stub_sleep_s": stub_sleep_s, **(agent or {})},
     ).model_dump(mode="json")
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable, **inp) -> None:
-        self.ingest = FakeIngest(runner_input(**inp), script)
+    def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable,
+                 broker: "FakeBroker | None" = None, path: str | None = None, **inp) -> None:
+        self.ingest = FakeIngest(runner_input(**inp), script, broker.trail if broker else None)
+        self.broker = broker
         self.cfg = Config(
             grant=GRANT, ingest_url=self.ingest.url, gateway_url=gateway.url, git_url=git_url, egress_proxy_url=None,
             home=tmp_path / "home", workspace=tmp_path / "repo", runner_dir=tmp_path / "runner",
-            path=os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5, ingest_retry_s=3,
+            path=path or os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5, ingest_retry_s=3,
+            broker_url=broker.url if broker else None, seat_tick_s=0.2,
         )
         self.ingest.workspace = self.cfg.workspace
 
@@ -199,6 +210,14 @@ class Harness:
             return asyncio.run(asyncio.wait_for(daemon(self.cfg), timeout))
         finally:
             self.ingest.stop()
+            if self.broker:
+                self.broker.stop()
+
+    def everything(self) -> str:
+        """Every byte the runner sent to ingest."""
+        ing = self.ingest
+        parts = [e.model_dump_json() for e in ing.events.values()] + [t.model_dump_json() for t in ing.turns.values()]
+        return "\n".join(parts + ([ing.final.model_dump_json()] if ing.final else []))
 
     def state(self) -> dict:
         return json.loads((self.cfg.runner_dir / "state.json").read_text())
@@ -374,3 +393,280 @@ def test_sigterm_stops_agent_and_records_143(tmp_path, git_url, gateway):
     time.sleep(0.2)
     alive = [p for p in stub if subprocess.run(["kill", "-0", p], capture_output=True, check=False).returncode == 0]
     assert alive == [], "SIGTERM took the agent's process group down"
+
+
+# --------------------------------------------------------------------------- subscriptions
+
+
+class FakeBroker(Server):
+    """credential-broker's runner API for one seat. `refuse` maps a path to the error code it answers with."""
+
+    def __init__(self, material: dict | None, generation: int = 3) -> None:
+        self.material = material
+        self.generation = generation
+        self.calls: list[tuple[str, dict]] = []
+        self.refuse: dict[str, str] = {}
+        self.delay: dict[str, float] = {}  # seconds an op takes before it is recorded and answered
+        self.trail: list = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code: int, body: dict) -> None:
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                assert self.headers.get("authorization") == f"Bearer {GRANT}"
+                n = int(self.headers.get("content-length") or 0)
+                body = json.loads(self.rfile.read(n)) if n else {}
+                op = self.path.rsplit("/", 1)[-1]
+                time.sleep(fake.delay.get(op, 0))
+                fake.calls.append((op, body))
+                fake.trail.append((op, body.get("base_generation", body.get("generation"))))
+                if code := fake.refuse.get(op):
+                    return self._reply(409, {"error": code})
+                if op == "checkout":
+                    return self._reply(200, {"generation": fake.generation, "state": "connected",
+                                             "material": fake.material})
+                if op == "checkin":
+                    if body["base_generation"] != fake.generation:
+                        return self._reply(409, {"error": "stale_generation"})
+                    fake.generation += 1
+                    fake.material = body["material"]
+                    return self._reply(200, {"generation": fake.generation})
+                assert op == "expired", op
+                self._reply(200, {"generation": fake.generation, "state": "expired"})
+
+        super().__init__(Handler)
+
+    def ops(self) -> list[str]:
+        return [op for op, _ in self.calls]
+
+
+SUB = {"auth": "subscription"}
+IN_SESSION = {"auth": "subscription", "stub_in_session": True}
+RT = "stub-rt-FAKE-0123456789abcdef"
+AT = "stub-at-FAKE-fedcba9876543210"
+SEALED = {"file:.stub/auth.json": json.dumps({"auth_mode": "stub", "tokens": {"access_token": AT, "refresh_token": RT}})}
+
+
+def stub_login(home: Path, token: str, *args: str) -> None:
+    """What the owner types at the session terminal: `echo <token> | aidlc-stub-login [--enroll]`."""
+    env = {"PATH": os.environ["PATH"], "HOME": str(home)}
+    subprocess.run([sys.executable, "-m", "aidlc.runner.stub_cli", "login", *args], input=f"{token}\n", env=env,
+                   check=True, capture_output=True, text=True)
+
+
+@pytest.fixture
+def opened(monkeypatch) -> list[str]:
+    """Every credential path this process opens. The vendor CLI is a child process, so it is not counted."""
+    import builtins
+    import io
+
+    seen: list[str] = []
+    real_open, real_os_open = io.open, os.open
+
+    def watch(path) -> None:
+        if any(name in str(path) for name in (".stub/credentials.json", ".claude/.credentials.json")):
+            seen.append(str(path))
+
+    def guarded_open(file, *a, **kw):
+        watch(file)
+        return real_open(file, *a, **kw)
+
+    def guarded_os_open(path, *a, **kw):
+        watch(path)
+        return real_os_open(path, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(io, "open", guarded_open)
+    monkeypatch.setattr(os, "open", guarded_os_open)
+    return seen
+
+
+def test_claude_seat_stats_the_login_and_passes_only_a_newer_one(tmp_path, opened):
+    home = tmp_path / "home"
+    seat = Seat(SUBSCRIPTIONS[AgentKind.CLAUDE_CODE], Purpose.WORK, home, None, Redactor(), lambda d: None)
+    assert not seat.signed_in()
+    cred = home / ".claude" / ".credentials.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text('{"claudeAiOauth": {"accessToken": "sk-ant-oat-FAKE"}}')
+    opened.clear()
+    cred.chmod(0)  # unreadable even to its owner: only stat can see it
+    os.utime(cred, (1_000_000, 1_000_000))
+    assert seat.signed_in()
+    asyncio.run(seat.rejected())
+    assert not seat.signed_in(), "the file the vendor refused does not pass"
+    os.utime(cred, (1_000_001, 1_000_001))
+    assert seat.signed_in(), "a newer sign-in passes"
+    assert opened == []
+
+
+def in_session_script(home: Path):
+    """The owner signs in at the terminal when asked, is refused once, and signs in again."""
+    cred = home / ".stub" / "credentials.json"
+    logins: list[str] = []
+
+    def login_once(token: str) -> None:
+        if token not in logins:
+            logins.append(token)
+            stub_login(home, token)
+
+    def script(f: FakeIngest, current: int):
+        if current:
+            return WAIT
+        if 1 not in f.turns:
+            if f.signed.count(0) >= 2:
+                login_once("sk-ant-oat-FAKE-first-0123456789")
+            return run(1, "[stub:401] go") if f.signed[-1] == 1 else WAIT
+        if 2 not in f.turns:
+            if f.signed[-1] == 1:
+                return run(2)
+            if f.signed[f.signed.index(1):].count(0) >= 2:
+                assert cred.exists(), "still on disk, but refused"
+                login_once("sk-ant-oat-FAKE-second-0123456789")
+            return WAIT
+        (f.workspace / ".claude").mkdir(exist_ok=True)
+        (f.workspace / ".claude" / "settings.local.json").write_text("{}\n")
+        return close()
+
+    return script
+
+
+def test_in_session_sign_in_gates_turns_and_the_runner_never_opens_it(tmp_path, git_url, gateway, opened):
+    calls = gateway.calls
+    h = Harness(tmp_path, git_url, gateway, in_session_script(tmp_path / "home"), agent=IN_SESSION)
+    assert h.run() == 0
+    ing = h.ingest
+    t1, t2 = ing.turns[1], ing.turns[2]
+    assert (t1.status, t1.blocker.kind) == ("blocked", "credential_expired")
+    assert (t2.status, t2.verification_passed) == ("succeeded", True)
+    first_on, refused = ing.signed.index(1), ing.signed.index(0, ing.signed.index(1))
+    assert first_on > 0 and 1 in ing.signed[refused:], "off until signed in, off after the refusal, on again"
+    assert opened == [], "the runner only stats the owner's sign-in"
+    assert gateway.calls == calls, "a plan never calls the gateway"
+    assert ".claude/" not in ing.final.patch and "src/aidlc_01jbx3orders_t2.py" in ing.final.patch
+    assert "sk-ant-oat-FAKE" not in h.everything()
+
+
+def sealed_script(f: FakeIngest, current: int):
+    if current:
+        return WAIT
+    for n, instruction in ((1, "[stub:rotate] go"), (2, "[stub:limit] go"), (3, "[stub:401] go")):
+        if n not in f.turns:
+            return run(n, instruction) if f.signed[-1] == 1 else WAIT
+    return close() if f.signed[-1] == 0 else WAIT
+
+
+def test_sealed_seat_installs_rotates_blocks_and_expires(tmp_path, git_url, gateway, caplog):
+    caplog.set_level(logging.DEBUG)
+    broker = FakeBroker(SEALED)
+    h = Harness(tmp_path, git_url, gateway, sealed_script, broker=broker, agent=SUB)
+    started = datetime.now(UTC)
+    assert h.run() == 0
+    ing = h.ingest
+    cred = tmp_path / "home" / ".stub" / "auth.json"
+    assert cred.stat().st_mode & 0o777 == 0o600
+    assert ing.signed[0] == 1, "a checked-out seat is signed in from the first poll"
+    assert broker.ops() == ["checkout", "checkin", "expired"]
+    checkin = broker.calls[1][1]
+    rotated = json.loads(checkin["material"]["file:.stub/auth.json"])["tokens"]["refresh_token"]
+    assert checkin["base_generation"] == 3 and rotated != RT
+    assert broker.calls[2][1] == {"generation": 4}, "the generation the vendor refused, after the write-back"
+    assert ing.turns[1].status == "succeeded"
+    limit = ing.turns[2].blocker
+    assert (ing.turns[2].status, limit.kind, limit.window) == ("blocked", "limit_reached", "session")
+    assert started < limit.resets_at < started + timedelta(seconds=30)
+    assert (ing.turns[3].status, ing.turns[3].blocker.kind) == ("blocked", "credential_expired")
+    assert ing.signed[-1] == 0
+    leaked = [v for v in (RT, AT, rotated) if v in h.everything() or v in caplog.text]
+    assert leaked == []
+    assert not (tmp_path / "repo" / ".stub").exists()
+
+
+def test_watcher_stops_writing_back_once_the_baton_moved(tmp_path, git_url, gateway):
+    broker = FakeBroker(SEALED)
+    broker.refuse["checkin"] = "stale_generation"
+
+    def script(f, cur):
+        if cur:
+            return WAIT
+        return run(1, "[stub:rotate]") if 1 not in f.turns else run(2, "[stub:rotate]") if 2 not in f.turns else close()
+
+    h = Harness(tmp_path, git_url, gateway, script, broker=broker, agent=SUB, verify=())
+    assert h.run() == 0
+    assert broker.ops() == ["checkout", "checkin"], "one refused write-back, then no more"
+    errors = [e.data for e in h.ingest.events.values() if e.type == "runner.error"]
+    assert errors == [{"seat": "stale_generation", "op": "checkin"}]
+    assert h.ingest.turns[2].status == "succeeded"
+
+
+def test_enrollment_checks_in_then_reports_signed_in_and_ends_itself(tmp_path, git_url, gateway, caplog):
+    caplog.set_level(logging.DEBUG)
+    broker = FakeBroker(None, generation=0)
+    broker.delay["checkin"] = 1.0  # a slow broker: the file is on disk well before the check-in is accepted
+    token = "stub-rt-FAKE-enrolled-0123456789"
+    home = tmp_path / "home"
+
+    def script(f, cur):
+        if f.signed.count(0) == 2 and not (home / ".stub" / "auth.json").exists():
+            stub_login(home, token, "--enroll")
+        return WAIT
+
+    h = Harness(tmp_path, git_url, gateway, script, broker=broker, agent=SUB, repo=None, purpose="enroll")
+    assert h.run() == 0
+    assert broker.ops() == ["checkout", "checkin"]
+    assert broker.calls[1][1]["base_generation"] == 0
+    assert token in broker.calls[1][1]["material"]["file:.stub/auth.json"]
+    trail = broker.trail
+    assert trail.index(("checkin", 0)) < trail.index(("poll", 1)), "signed_in=1 only after the broker took it"
+    final = h.ingest.final
+    assert (final.digest.status, final.digest.exit_code, final.digest.reason, final.patch) == ("closed", 0, "enrolled", None)
+    assert h.ingest.turns == {} and not (tmp_path / "repo").exists()
+    assert token not in h.everything() and token not in caplog.text
+
+
+FAKE_KIRO = """#!/bin/sh
+printf '{"type":"assistant","text":"my key is %s","session_id":"k1"}\\n' "$KIRO_API_KEY"
+printf '%s\\n' "$KIRO_API_KEY" > leaked.txt
+"""
+
+
+def test_owner_key_reaches_only_the_cli_child_and_never_leaves_the_sandbox(tmp_path, git_url, gateway, caplog):
+    caplog.set_level(logging.DEBUG)
+    key = "ksk_FAKE_owner_0123456789"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "kiro-cli").write_text(FAKE_KIRO)
+    (bin_dir / "kiro-cli").chmod(0o755)
+    in_runner_env: list[bool] = []
+
+    def script(f, cur):
+        if cur:
+            in_runner_env.append(key in os.environ.values())
+            return WAIT
+        return run(1) if 1 not in f.turns else close()
+
+    h = Harness(tmp_path, git_url, gateway, script, broker=FakeBroker({"env:KIRO_API_KEY": key}),
+                path=f"{bin_dir}:{os.environ['PATH']}", agent={"kind": "kiro", **SUB}, verify=())
+    assert h.run() == 0
+    t1 = h.ingest.turns[1]
+    messages = [e.data["text"] for e in h.ingest.events.values() if e.type == "agent.message"]
+    assert messages == ["my key is [redacted]"], "the CLI saw the key; the event did not"
+    assert (t1.status, t1.patch, t1.reason) == ("agent_failed", None, SECRET_IN_PATCH)
+    assert h.ingest.final.patch is None and SECRET_IN_PATCH in h.ingest.final.digest.reason
+    assert in_runner_env and not any(in_runner_env) and key not in os.environ.values()
+    assert key not in h.everything() and key not in caplog.text
+
+
+def test_a_stored_subscription_without_a_broker_is_infra(tmp_path, git_url, gateway):
+    h = Harness(tmp_path, git_url, gateway, lambda f, cur: close(), agent=SUB)
+    assert h.run() == 4
+    assert "BROKER_URL" in h.ingest.final.digest.reason and h.ingest.polls == []
