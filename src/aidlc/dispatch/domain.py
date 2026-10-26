@@ -911,12 +911,12 @@ def _close_why(
 
 
 def last_activity(s: TaskSnapshot, latest: AttemptRow) -> datetime:
-    times = [t.created_at for t in s.turns]
-    times += [r.received_at for r in s.turn_runs if r.received_at is not None]
-    times += [x for x in (latest.runner_ready_at, s.controller_until, s.last_command_at) if x is not None]
-    if (blocked := blocked_run(latest.ref.attempt_no, s.turn_runs)) is not None and blocked.report.blocker.resets_at:
-        times.append(blocked.report.blocker.resets_at)
-    return max(times, default=latest.created_at)
+    turn_requests = [t.created_at for t in s.turns]
+    turn_reports = [r.received_at for r in s.turn_runs if r.received_at is not None]
+    blocked = blocked_run(latest.ref.attempt_no, s.turn_runs)
+    limit_reset = blocked.report.blocker.resets_at if blocked is not None else None
+    marks = (latest.runner_ready_at, s.controller_until, s.last_command_at, limit_reset)
+    return max([*turn_requests, *turn_reports, *(m for m in marks if m is not None)], default=latest.created_at)
 
 
 def _mirror(task: TaskRow, phase: TaskPhase) -> list[Action]:
@@ -1002,7 +1002,8 @@ def _turn_directive(view: AttemptView, current: int | None, now: datetime) -> tu
     running = next((r for r in mine if r.report is None), None)
     if running is not None:
         turn = next(t for t in turns if t.turn_no == running.turn_no)
-        if current != running.turn_no:
+        runner_lost_it = current != running.turn_no
+        if runner_lost_it:
             return _run(spec, turn, turns, runs, mine), None
         later_interrupt = any(t.interrupt and t.turn_no > running.turn_no for t in turns)
         if attempt.close_reason is CloseReason.DEADLINE or later_interrupt or turn.interrupt_requested_at is not None:
