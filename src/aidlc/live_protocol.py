@@ -40,7 +40,6 @@ CLOSE_BAD_FRAME = 4400  # a bad frame, or the wrong subprotocol
 CLOSE_BAD_CREDENTIAL = 4401  # a bad ticket or token
 CLOSE_FORBIDDEN = 4403  # not allowed to read this task
 CLOSE_UNKNOWN_TASK = 4404
-CLOSE_TOO_MANY = 4429  # too many sockets for this actor
 # A finished task does not close the socket: the client sees the terminal state frame and closes itself.
 
 # --------------------------------------------------------------------------- commands (a person's intent)
@@ -115,6 +114,7 @@ DenialCode = Literal[
     "already_answered",
     "expired",  # the agent that asked is gone
     "bad_answer",  # the answer does not fit the request
+    "id_taken",  # another person's command already has this id
 ]
 
 # POST /commands answers a denied Receipt with this status; an accepted one is 202.
@@ -130,6 +130,7 @@ DENIAL_STATUS: Mapping[DenialCode, int] = MappingProxyType({
     "already_answered": 409,
     "expired": 409,
     "bad_answer": 422,
+    "id_taken": 409,
 })
 
 # --------------------------------------------------------------------------- client -> server
@@ -268,10 +269,11 @@ class Receipt(BaseModel):
 
 class Error(BaseModel):
     """A protocol problem with this socket. lagged = the server dropped frames for a slow reader: subscribe again
-    with your cursor."""
+    with your cursor. internal = the server failed on this frame and the socket stays open: a command may be resent
+    with the same id."""
 
     type: Literal["error"] = "error"
-    code: Literal["bad_frame", "not_subscribed", "lagged"]
+    code: Literal["bad_frame", "not_subscribed", "lagged", "internal"]
     detail: str = ""
 
 

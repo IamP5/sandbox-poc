@@ -492,8 +492,8 @@ class ApiStore:
                      cmd: Command, now: datetime) -> Receipt:
         """The one path for a person's command, from the client socket, POST /commands and POST /turns.
 
-        Under the task row lock, the same lock ReconcilerStore.request_close takes: a resent command id returns its
-        stored receipt and writes nothing. Otherwise load the CommandContext, run plan_command, apply its effects in
+        Under the task row lock, the same lock ReconcilerStore.request_close takes: a command id resent by the person
+        who sent it returns its stored receipt and writes nothing, and anyone else's is refused id_taken. Otherwise load the CommandContext, run plan_command, apply its effects in
         order, and store the receipt, accepted or refused, as the audit. Raises UnknownTask."""
         async with self.pool.acquire() as conn, conn.transaction():
             task = await conn.fetchrow(
@@ -503,11 +503,13 @@ class ApiStore:
             )
             if task is None:
                 raise UnknownTask(task_id)
-            stored = await conn.fetchval(
-                "SELECT receipt FROM live_command WHERE task_id = $1 AND command_id = $2", task_id, command_id
+            stored = await conn.fetchrow(
+                "SELECT actor, receipt FROM live_command WHERE task_id = $1 AND command_id = $2", task_id, command_id
             )
+            if stored is not None and stored["actor"] != actor.id:
+                return Receipt(id=command_id, ok=False, error="id_taken", detail="another person's command has this id")
             if stored is not None:
-                return Receipt.model_validate(stored)
+                return Receipt.model_validate(stored["receipt"])
             ctx, lease = await _command_context(conn, task_id, task, cmd)
             planned = plan_command(ctx, actor, cmd, now)
             if isinstance(planned, Denied):
@@ -968,8 +970,8 @@ async def _command_context(conn: asyncpg.Connection, task_id: str, task: asyncpg
 
 async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor: str, effect: Effect,
                  lease: DriverLease | None) -> int | None:
-    """One planned Effect as SQL. Returns the turn it concerns, for the receipt. The command id is the steer's,
-    the answer's and the new turn's idempotency key."""
+    """One planned Effect as SQL. Returns the turn it concerns, for the receipt. The command id is the steer's and
+    the answer's id, and, prefixed cmd:, the new turn's idempotency key, which cannot then meet turn 1's turn-1."""
     match effect:
         case SetLease(actor=holder, until=until):
             await conn.execute(
@@ -987,7 +989,7 @@ async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor:
                 """INSERT INTO turn (task_id, turn_no, instruction, actor, interrupt, idempotency_key)
                    SELECT $1, coalesce(max(turn_no), 0) + 1, $2, $3, $4, $5 FROM turn WHERE task_id = $1
                    RETURNING turn_no""",
-                task_id, text, actor, interrupt, command_id,
+                task_id, text, actor, interrupt, f"cmd:{command_id}",
             )
         case InsertSteer(turn_no=turn_no, text=text):
             await conn.execute(

@@ -663,6 +663,69 @@ async def test_commands_over_the_socket_are_receipted_once_and_need_a_subscripti
         await client.close()
 
 
+async def test_a_command_id_equal_to_a_turn_key_is_still_a_new_turn(api_pool, gateway, database, api, admin):
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+        client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        await client.subscribe()
+        receipt = await client.command({"kind": "send", "text": "two"}, "turn-1")
+        assert (receipt["ok"], receipt["turn_no"]) == (True, 2)
+        await client.close()
+    assert await admin.fetchval("SELECT count(*) FROM turn WHERE task_id = $1", task["id"]) == 2
+
+
+async def test_a_command_id_resent_by_another_person_is_refused_not_answered_with_their_receipt(api, admin):
+    task = await new_task(api)
+    assert (await command(api, task["id"], {"kind": "send", "text": "mine"}, ANA, command_id="c-1")).status_code == 202
+    stolen = await command(api, task["id"], {"kind": "send", "text": "mine"}, BEN, command_id="c-1")
+    assert stolen.status_code == 409 and stolen.json()["error"] == "id_taken"
+    assert stolen.json()["receipt"]["turn_no"] is None
+    assert await admin.fetchval("SELECT count(*) FROM live_command") == 1
+
+
+async def test_a_server_failure_on_a_command_is_an_error_frame_and_the_socket_stays_open(api_pool, gateway, database, api,
+                                                                                         monkeypatch):
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (deps, _ingest, public):
+        client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        await client.subscribe()
+
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("the database went away")
+
+        monkeypatch.setattr(deps.store, "submit", broken)
+        await client.send({"type": "command", "id": "c-1", "cmd": {"kind": "send", "text": "x"}})
+        error, _ = await client.until("error")
+        assert error["code"] == "internal"
+        await client.send({"type": "ping"})
+        assert (await client.until("pong"))[0] == {"type": "pong"}
+        await client.close()
+
+
+async def test_only_the_drivers_socket_renews_the_lease(api_pool, gateway, database, api, monkeypatch):
+    monkeypatch.setattr(live, "LEASE_RENEW_S", 0.05)
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (deps, _ingest, public):
+        renewed: list[str] = []
+        renew = deps.store.renew_driver
+
+        async def spy(task_id: str, actor: str) -> None:
+            renewed.append(actor)
+            await renew(task_id, actor)
+
+        monkeypatch.setattr(deps.store, "renew_driver", spy)
+        ana = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        ben = await Client.open(live_url(public, task["id"]), headers={**ACME, **BEN})
+        await ana.subscribe()
+        await ben.subscribe()
+        assert (await ana.command({"kind": "send", "text": "one"}, "a-1"))["ok"]
+        await ana.until("control")
+        await asyncio.sleep(0.5)
+        assert "ana" in renewed and "ben" not in renewed
+        await ana.close()
+        await ben.close()
+
+
 async def test_take_control_sends_a_control_frame_to_the_old_driver(api_pool, gateway, database, api):
     task = await new_task(api)
     async with both_served(api_pool, gateway, database) as (_, _ingest, public):

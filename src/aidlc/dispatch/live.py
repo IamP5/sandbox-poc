@@ -19,8 +19,8 @@ The client socket (live_protocol.py) subscribes to the Hub first, then sends a S
 durable events after the client's cursor up to high_water (or Error lagged and none when that is more than
 REPLAY_MAX), and Synced. From then on: event frames on task_events, delta frames on task_live, state frames on
 task_status and task_changed, control frames on driver_lease, and a Receipt for every command, which goes through
-ApiStore.submit like POST /commands. While the socket is open its person's driver lease is renewed every
-LEASE_RENEW_S.
+ApiStore.submit like POST /commands. A frame the server fails on is answered Error internal and the socket stays
+open. While the socket's person holds the driver lease, the socket renews it every LEASE_RENEW_S.
 """
 from __future__ import annotations
 
@@ -270,6 +270,7 @@ class _Client:
         self.run_id = ""
         self.cursor: int | None = None  # None until subscribed
         self.client_id = ""
+        self.driving = False  # this person holds the driver lease, as of the last snapshot or control frame
 
     async def send(self, frame) -> None:
         await self.ws.send_text(frame.model_dump_json())
@@ -279,7 +280,9 @@ class _Client:
         if rows is None:
             raise UnknownTask(self.task_id)
         self.run_id, self.client_id = rows.task.run_id, sub.client_id
-        await self.send(SnapshotFrame(snapshot=session_snapshot(rows, self.actor, self.view, datetime.now(UTC))))
+        snapshot = session_snapshot(rows, self.actor, self.view, datetime.now(UTC))
+        self.driving = snapshot.driver.you == "driver"
+        await self.send(SnapshotFrame(snapshot=snapshot))
         cursor = sub.after or 0
         if await self.store.count_events(self.task_id, cursor, rows.high_water) > REPLAY_MAX:
             await self.send(Error(code="lagged", detail=f"more than {REPLAY_MAX} events behind; the snapshot stands in"))
@@ -303,7 +306,9 @@ class _Client:
             await self.send(StateFrame(task=self.view(task)))
 
     async def control(self) -> None:
-        await self.send(ControlFrame(driver=driver_view(await self.store.driver(self.task_id), self.actor, datetime.now(UTC))))
+        driver = driver_view(await self.store.driver(self.task_id), self.actor, datetime.now(UTC))
+        self.driving = driver.you == "driver"
+        await self.send(ControlFrame(driver=driver))
 
     async def note(self, channel: str, payload: str) -> None:
         if self.cursor is None:
@@ -332,6 +337,15 @@ class _Client:
         except ValidationError as exc:
             await self.send(Error(code="bad_frame", detail=str(exc)[:200]))
             return
+        try:
+            await self._handle(frame)
+        except (UnknownTask, WebSocketDisconnect):
+            raise
+        except Exception:
+            log.exception("task %s: a %s frame failed", self.task_id, frame.type)
+            await self.send(Error(code="internal", detail=f"the server failed on this {frame.type}; resend it"))
+
+    async def _handle(self, frame: ClientFrame) -> None:
         match frame:
             case Ping():
                 await self.send(Pong())
@@ -369,7 +383,8 @@ async def serve_client(ws: WebSocket, store: ApiStore, hub, tenant_id: str, task
                     await client.frame(message.get("text"))
                     frames = asyncio.create_task(ws.receive())
                 if loop.time() >= renew_at:
-                    await store.renew_driver(task_id, actor.id)
+                    if client.driving:
+                        await store.renew_driver(task_id, actor.id)
                     renew_at = loop.time() + LEASE_RENEW_S
         except UnknownTask:
             await _close(ws, CLOSE_UNKNOWN_TASK, "task not found")
