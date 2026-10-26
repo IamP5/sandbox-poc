@@ -85,7 +85,7 @@ class Live:
     def __init__(self, task_id: str, who: str) -> None:
         self.task_id, self.who = task_id, who
         self.frames: list[tuple[float, dict]] = []
-        self.start = 0
+        self.connection_start = 0
         self.cursor: int | None = None
         self.snapshot: dict = {}
         self.ws = None
@@ -97,7 +97,7 @@ class Live:
             r = await http.post(f"{API}/v1/tasks/{self.task_id}/live", headers=actor(self.who), json={})
         assert r.status_code == 201, r.text
         body = r.json()
-        self.start = len(self.frames)
+        self.connection_start = len(self.frames)
         self.ws = await websockets.connect(body["url"], subprotocols=[LIVE_PROTOCOL], max_size=None)
         await self.ws.send(json.dumps({"type": "auth", "ticket": body["ticket"]}))
         await self.ws.send(json.dumps({"type": "subscribe", "after": after, "client_id": f"e2e-{self.who}"}))
@@ -118,11 +118,11 @@ class Live:
         self._new.set()
 
     def seen(self) -> list[dict]:
-        return [f for _, f in self.frames[self.start:]]
+        return [f for _, f in self.frames[self.connection_start:]]
 
     async def until_at(self, pred, timeout: float = 60) -> tuple[float, dict]:
         deadline = time.monotonic() + timeout
-        checked = self.start
+        checked = self.connection_start
         while True:
             for i in range(checked, len(self.frames)):
                 if pred(self.frames[i][1]):
