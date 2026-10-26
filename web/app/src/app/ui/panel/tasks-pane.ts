@@ -23,7 +23,7 @@ export class TasksPane {
   protected readonly runs = computed<RunView[]>(() =>
     commands(this.state()).map((c) => ({
       id: c.id, title: `$ ${c.command}`, mono: true, badge: c.background ? 'background' : null, status: c.status, startedAt: c.startedAt,
-      doneAt: c.doneAt, ask: '', output: c.output,
+      doneAt: c.doneAt, ask: '', work: null, output: c.output,
     })),
   );
 }

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 from aidlc.contracts import (
     LIVE_CAPS,
@@ -117,6 +117,19 @@ def no_key(call: AgentToolCall) -> str | None:
     return None
 
 
+ParentOf = Callable[[dict[str, Any] | None], str | None]
+
+
+def claude_parent(meta: dict[str, Any] | None) -> str | None:
+    """claude-agent-acp 0.95.0 stamps a subagent's tool calls with the Task/Agent call that started it."""
+    parent = ((meta or {}).get("claudeCode") or {}).get("parentToolUseId")
+    return parent if isinstance(parent, str) and parent else None
+
+
+def no_parent(meta: dict[str, Any] | None) -> str | None:
+    return None
+
+
 @dataclass(frozen=True)
 class Dialect:
     kind: AgentKind
@@ -129,6 +142,7 @@ class Dialect:
     model_config_id: str | None = "model"
     steer_method: str | None = "session/steering"  # an ACP extension method: on the wire, _session/steering
     rule_key: RuleKey = tool_key
+    parent_of: ParentOf = no_parent
     classify: Classify = classify_claude_shaped
     prepare: Prepare | None = None
     verified: bool = False
@@ -196,13 +210,15 @@ _CODEX_PLAN: dict[Mode, dict[str, str]] = {m: {"collaboration_mode": "plan" if m
 DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
     d.kind: d
     for d in (
+        # The stub stamps a subagent's calls as claude-agent-acp does (`[stub:subagent]`).
         _D(AgentKind.STUB, _stub_argv, lambda ctx: {},
-           native_mode={"auto": "auto", "ask": "ask", "edits": "edits", "plan": "plan"}, verified=True),
+           native_mode={"auto": "auto", "ask": "ask", "edits": "edits", "plan": "plan"}, parent_of=claude_parent,
+           verified=True),
         # claude-agent-acp 0.95.0: modes are the SDK's PermissionMode ids; models are its aliases (opus, sonnet). It
         # runs without --hide-claude-auth, so the SDK runs on the owner's own /login.
         _D(AgentKind.CLAUDE_CODE, lambda ctx: ["claude-agent-acp"], _claude_env,
            native_mode={"auto": "bypassPermissions", "ask": "default", "edits": "acceptEdits", "plan": "plan"},
-           verified=True),
+           parent_of=claude_parent, verified=True),
         # codex-acp 2.2.2 over the image's codex: the mode is an approval and sandbox preset, and plan is the separate
         # collaboration_mode option. read-only runs read-only commands in Codex's own sandbox without asking.
         # No edits: its only edit preset, workspace-write, also runs every shell command in that sandbox without

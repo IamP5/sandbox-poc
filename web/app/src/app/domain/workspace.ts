@@ -1,4 +1,5 @@
 import { diffStat, DiffLine, lineDiff } from './diff';
+import { isSubagentCall, subagentWork, WorkRow } from './rows';
 import { SessionState, timeline, TimelineItem } from './session';
 import { between, duration } from './time';
 import { DiffContent, ToolCall, ToolStatus } from './wire';
@@ -36,6 +37,8 @@ export interface AgentRun {
   readonly title: string;
   readonly agentType: string;
   readonly prompt: string;
+  /** The tool calls the subagent made, as the chat draws a work group; null until it makes one. */
+  readonly work: WorkRow | null;
   readonly status: RunStatus;
   readonly turn: number | null;
   readonly startedAt: string;
@@ -175,9 +178,9 @@ const RUN_STATUS: Record<ToolStatus, RunStatus> = {
 
 type RunKind = 'agent' | 'command';
 
-/** Which runs a tool call is: Claude Code's Task/Agent tool carries `subagent_type`; a command is `execute`. */
+/** Which runs a tool call is: a subagent's Task/Agent call, or a command (`execute`). */
 function runKind(call: ToolCall): RunKind | null {
-  if (typeof call.input['subagent_type'] === 'string') return 'agent';
+  if (isSubagentCall(call)) return 'agent';
   if (call.kind === 'execute') return 'command';
   return null;
 }
@@ -222,12 +225,13 @@ export function elapsed(run: { readonly status: RunStatus; readonly startedAt: s
 const text = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
 
 export function agents(state: SessionState): AgentRun[] {
+  const work = subagentWork(state);
   return byRecency(tools(state).flatMap((t) => {
     if (runKind(t.call) !== 'agent') return [];
     const input = t.call.input;
     return [{
       ...runBase(state, t), title: text(input['description']) ?? t.call.title, agentType: text(input['subagent_type']) ?? '',
-      prompt: text(input['prompt']) ?? '',
+      prompt: text(input['prompt']) ?? '', work: work.get(t.call.tool_call_id) ?? null,
     }];
   }));
 }

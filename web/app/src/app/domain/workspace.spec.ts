@@ -92,13 +92,29 @@ describe('workspace selectors', () => {
       tool('typed', { kind: 'execute', input: { subagent_type: 7 } }),
     ]);
     expect(agents(s)).toEqual([{
-      id: 'tool:task', title: 'Find the refund code', agentType: 'Explore', prompt: 'Look for refunds', status: 'running', turn: 1,
+      id: 'tool:task', title: 'Find the refund code', agentType: 'Explore', prompt: 'Look for refunds', work: null, status: 'running', turn: 1,
       startedAt: '2026-10-26T10:00:01Z', doneAt: null, output: '',
     }]);
     expect(commands(s).map((c) => [c.id, c.command, c.background, c.status])).toEqual([
       ['tool:bash', 'npm run dev', true, 'running'],
       ['tool:typed', 'typed', false, 'done'],
     ]);
+  });
+
+  it('nests each subagent\'s own calls under its run, in the order it made them', () => {
+    const s = fold([
+      turnStarted(1),
+      tool('t1', { status: 'in_progress', input: { subagent_type: 'Explore', description: 'Find refunds' } }),
+      tool('t2', { status: 'completed', input: { subagent_type: 'Plan', description: 'Plan it' } }),
+      tool('r1', { kind: 'read', title: 'Read refunds.py', parent_tool_call_id: 't1' }),
+      tool('own', { kind: 'read', title: 'Read README.md' }),
+      tool('g1', { kind: 'search', title: 'grep refund', parent_tool_call_id: 't1' }),
+      tool('c1', { kind: 'execute', title: 'make plan', parent_tool_call_id: 't2' }),
+    ]);
+    const work = new Map(agents(s).map((a) => [a.id, a.work?.entries.map((e) => e.label)]));
+    expect(work).toEqual(new Map([['tool:t1', ['Read refunds.py', 'grep refund']], ['tool:t2', ['make plan']]]));
+    expect(agents(s)[0]?.work?.summary).toBe('Read 1 file and searched code 1 time');
+    expect(commands(s).map((c) => c.id)).toEqual(['tool:c1']);
   });
 
   it('orders runs running first, then newest first, and maps tool status to run status', () => {

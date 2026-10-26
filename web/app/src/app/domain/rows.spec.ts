@@ -5,8 +5,8 @@ import { parseServerFrame, TaskId } from './wire';
 let id = 0;
 const ev = (event: string, data: object, turn_no = 1, ts = '2026-10-26T10:00:00Z') =>
   parseServerFrame(JSON.stringify({ type: 'event', id: ++id, attempt: 1, turn_no, ts, event, data }))!;
-const tool = (tool_call_id: string, kind: string, status = 'completed') =>
-  ev('agent.tool_call', { tool_call_id, title: tool_call_id, kind, status });
+const tool = (tool_call_id: string, kind: string, status = 'completed', extra: object = {}) =>
+  ev('agent.tool_call', { tool_call_id, title: tool_call_id, kind, status, ...extra });
 
 describe('timeline rows', () => {
   it('collapses a finished turn into one work summary and closes it with how long it took', () => {
@@ -22,6 +22,23 @@ describe('timeline rows', () => {
     expect(r.map((x) => x.kind)).toEqual(['user', 'work', 'assistant', 'turn-end', 'user']);
     expect(r[1]?.kind === 'work' && r[1].summary).toBe('Read 2 files, ran 1 command, and performed 2 other actions');
     expect(r[3]?.kind === 'turn-end' && r[3].text).toBe('Worked for 1m 12s · 2 files changed');
+  });
+
+  it('folds a subagent\'s calls under the call that started it, and keeps a call of an unknown parent', () => {
+    const s = [
+      ev('turn.started', {}),
+      tool('task', 'think', 'in_progress', { title: 'Find refunds', input: { subagent_type: 'Explore' } }),
+      tool('r1', 'read', 'completed', { parent_tool_call_id: 'task' }),
+      tool('c1', 'execute', 'in_progress', { parent_tool_call_id: 'task' }),
+      tool('lost', 'read', 'completed', { parent_tool_call_id: 'gone' }),
+    ].reduce(apply, initialSession('t' as TaskId));
+    const [work, ...rest] = rows(s, 0);
+    expect(rest).toEqual([]);
+    expect(work?.kind === 'work' && work.entries.map((e) => e.id)).toEqual(['tool:task', 'tool:lost']);
+    expect(work?.kind === 'work' && work.summary).toBe('Ran 1 subagent and read 1 file');
+    const task = work?.kind === 'work' ? work.entries[0] : undefined;
+    const nested = task?.kind === 'tool' ? task.work : null;
+    expect([task?.icon, nested?.entries.map((e) => e.id), nested?.live]).toEqual(['agent', ['tool:r1', 'tool:c1'], true]);
   });
 
   it('labels the running tool with what it is doing', () => {

@@ -1,7 +1,9 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input, signal } from '@angular/core';
 import { Clock } from '../../data/clock';
+import { WorkRow } from '../../domain/rows';
 import { elapsed, RunStatus } from '../../domain/workspace';
 import { Follow } from '../chat/follow';
+import { toggled, WorkGroup } from '../chat/work-group';
 import { Icon, IconName } from '../icon';
 
 /** One row of the Agents or Tasks pane, as the pane words it. */
@@ -15,6 +17,8 @@ export interface RunView {
   readonly doneAt: string | null;
   /** What the run was asked, shown above its output. */
   readonly ask: string;
+  /** The tool calls the run made, as the chat draws them: a subagent's transcript. */
+  readonly work: WorkRow | null;
   readonly output: string;
 }
 
@@ -23,7 +27,7 @@ const STATUS_LABEL: Record<RunStatus, string> = { running: 'Running', done: 'Don
 /** Runs in two groups, running and finished; a row opens to what it was asked and its output, following the tail. */
 @Component({
   selector: 'app-run-list',
-  imports: [Icon, Follow],
+  imports: [Icon, Follow, WorkGroup],
   template: `
     @for (group of groups(); track group.label) {
       <div class="run-group-head">
@@ -41,6 +45,9 @@ const STATUS_LABEL: Record<RunStatus, string> = { running: 'Running', done: 'Don
         @if (opened().has(run.id)) {
           <div class="run-body">
             @if (run.ask) { <pre class="detail-pre">{{ run.ask }}</pre> }
+            @if (run.work) {
+              <app-work-group [row]="run.work" [open]="!closedWork().has(run.id)" (toggled)="toggleWork(run.id)" data-role="subagent-work" />
+            }
             @if (run.output) {
               <pre class="cmd-output" [appFollow]="run.output">{{ run.output }}</pre>
             } @else {
@@ -61,6 +68,7 @@ export class RunList {
   private readonly clock = inject(Clock);
   protected readonly label = STATUS_LABEL;
   protected readonly opened = signal<ReadonlySet<string>>(new Set());
+  protected readonly closedWork = signal<ReadonlySet<string>>(new Set());
 
   protected readonly groups = computed(() => {
     const now = this.clock.now();
@@ -74,10 +82,10 @@ export class RunList {
   });
 
   protected toggle(id: string): void {
-    this.opened.update((s) => {
-      const next = new Set(s);
-      if (!next.delete(id)) next.add(id);
-      return next;
-    });
+    this.opened.update((s) => toggled(s, id));
+  }
+
+  protected toggleWork(id: string): void {
+    this.closedWork.update((s) => toggled(s, id));
   }
 }

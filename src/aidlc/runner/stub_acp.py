@@ -234,6 +234,27 @@ class StubAgent:
                             "content": {"type": "text", "text": part}})
             await self.nap(s, pause_s)
 
+    async def subagent(self, s: Session, turn: int) -> None:
+        """A Task call and the calls its subagent made, stamped as claude-agent-acp 0.95.0 stamps them."""
+        task = f"tc-{turn}-task"
+        child = {"claudeCode": {"toolName": "Read", "parentToolUseId": task}}
+        self.update(s, {"sessionUpdate": "tool_call", "toolCallId": task, "title": "Find the README", "kind": "think",
+                        "status": "in_progress", "_meta": {"claudeCode": {"toolName": "Agent"}},
+                        "rawInput": {"subagent_type": "Explore", "description": "Find the README",
+                                     "prompt": "Where is the README, and what does it say?"}})
+        await self.nap(s, 0.05)
+        self.update(s, {"sessionUpdate": "tool_call", "toolCallId": f"{task}-read", "title": "Read README.md",
+                        "kind": "read", "status": "in_progress", "locations": [{"path": "README.md"}], "_meta": child})
+        await self.nap(s, 0.05)
+        self.update(s, {"sessionUpdate": "tool_call_update", "toolCallId": f"{task}-read", "status": "completed",
+                        "rawOutput": "# demo"})
+        self.update(s, {"sessionUpdate": "tool_call", "toolCallId": f"{task}-ls", "title": "ls", "kind": "execute",
+                        "status": "completed", "rawInput": {"command": "ls"}, "rawOutput": "README.md",
+                        "_meta": {"claudeCode": {"toolName": "Bash", "parentToolUseId": task}}})
+        await self.nap(s, 0.05)
+        self.update(s, {"sessionUpdate": "tool_call_update", "toolCallId": task, "status": "completed",
+                        "content": [{"type": "content", "content": {"type": "text", "text": "README.md says: # demo"}}]})
+
     async def turn(self, s: Session, turn: int, markers: set[str]) -> str:
         args = self.args
         if "infra" in markers:
@@ -286,6 +307,8 @@ class StubAgent:
                             "kind": "execute", "status": "completed", "rawInput": {"command": "env", "shown": shown},
                             "rawOutput": text})
             await self.say(s, f"env: {text}\n", 1)
+        if "subagent" in markers:
+            await self.subagent(s, turn)
         if "slow" in markers:
             for i in range(SLOW_S * 10):
                 await self.say(s, f"tick {i} ", 1, pause_s=0.1)

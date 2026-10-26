@@ -145,6 +145,9 @@ describe('ChatPage over a scripted live session', () => {
         input: { subagent_type: 'Explore', description: 'Find the payment client', prompt: 'Where do we call the payment API?' },
       }),
       ev('agent.tool_call', {
+        tool_call_id: 'r1', title: 'Read src/payments.py', kind: 'read', status: 'completed', parent_tool_call_id: 't1',
+      }),
+      ev('agent.tool_call', {
         tool_call_id: 'b1', title: 'npm run dev', kind: 'execute', status: 'in_progress', input_summary: 'npm run dev',
         input: { command: 'npm run dev', run_in_background: true }, output: 'listening on :3000',
       }),
@@ -152,6 +155,8 @@ describe('ChatPage over a scripted live session', () => {
     await settle(fixture);
     const el = fixture.nativeElement as HTMLElement;
     expect(q(el, '[data-role=side-panel]')).toBeNull();
+    expect(q(el, '[data-role=work]')?.textContent).toContain('Changed 1 file, ran 1 subagent, and performed 1 other action');
+    expect(q(el, '[data-role=work]')?.textContent).not.toContain('Read');
     expect(q(el, '[data-action=open-changes]')?.textContent?.replace(/\s/g, '')).toBe('+2−2');
 
     q(el, '[data-action=toggle-panel]')?.click();
@@ -177,6 +182,7 @@ describe('ChatPage over a scripted live session', () => {
     agent?.click();
     await settle(fixture);
     expect(q(el, '[data-role=agents-pane]')?.textContent).toContain('Where do we call the payment API?');
+    expect(q(el, '[data-role=agents-pane] [data-role=subagent-work]')?.textContent).toContain('Read src/payments.py');
 
     await tab('tasks');
     const command = q(el, '[data-role=tasks-pane] [data-role=run-row]');

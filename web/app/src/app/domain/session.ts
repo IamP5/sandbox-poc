@@ -199,6 +199,7 @@ function event(state: SessionState, f: EventFrame): SessionState {
         call: {
           tool_call_id: `verify:${f.id}`, title: e.data.command, kind: 'execute', status: e.data.exit_code === 0 ? 'completed' : 'failed',
           input_summary: e.data.command, input: {}, locations: [], content: [], output: `${e.data.output_tail}${e.data.exit_code === 0 ? '' : `\nexit ${e.data.exit_code}`}`,
+          parent_tool_call_id: null,
         },
       });
     case 'agent.usage':
@@ -214,7 +215,7 @@ function event(state: SessionState, f: EventFrame): SessionState {
     case 'agent.tool_use':
       return upsert(state, {
         kind: 'tool', id: `tool:${e.data.id || f.id}`, turn, at: f.ts, doneAt: f.ts,
-        call: { tool_call_id: e.data.id, title: e.data.tool, kind: 'other', status: 'completed', input_summary: e.data.input_summary, input: {}, locations: [], content: [], output: '' },
+        call: { tool_call_id: e.data.id, title: e.data.tool, kind: 'other', status: 'completed', input_summary: e.data.input_summary, input: {}, locations: [], content: [], output: '', parent_tool_call_id: null },
       });
     case 'unreadable':
       return upsert(state, { kind: 'notice', id: `n:${f.id}`, turn, tone: 'info', text: `Skipped a ${e.event} event this page cannot read.`, at: f.ts });

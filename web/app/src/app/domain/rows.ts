@@ -5,10 +5,10 @@ import { PlanEntry, RequestInfo, ToolCall, ToolKind } from './wire';
 // The timeline as the chat view draws it, t3code-style: user bubbles, assistant prose, and the agent's work
 // (tools, thoughts, requests) gathered into work groups that collapse to one summary line once finished.
 
-export type WorkIcon = 'read' | 'edit' | 'command' | 'search' | 'web' | 'tool' | 'reasoning' | 'question' | 'error';
+export type WorkIcon = 'read' | 'edit' | 'command' | 'search' | 'web' | 'tool' | 'agent' | 'reasoning' | 'question' | 'error';
 
 export type WorkEntry =
-  | { readonly kind: 'tool'; readonly id: string; readonly icon: WorkIcon; readonly label: string; readonly failed: boolean; readonly running: boolean; readonly call: ToolCall }
+  | { readonly kind: 'tool'; readonly id: string; readonly icon: WorkIcon; readonly label: string; readonly failed: boolean; readonly running: boolean; readonly call: ToolCall; readonly work: WorkRow | null }
   | { readonly kind: 'thought'; readonly id: string; readonly icon: 'reasoning'; readonly label: string; readonly failed: false; readonly running: boolean; readonly text: string }
   | { readonly kind: 'request'; readonly id: string; readonly icon: 'question'; readonly label: string; readonly failed: boolean; readonly running: boolean; readonly request: RequestInfo; readonly outcome: string };
 
@@ -20,11 +20,14 @@ export type Row =
   | { readonly kind: 'turn-end'; readonly id: string; readonly text: string; readonly failed: boolean }
   | { readonly kind: 'notice'; readonly id: string; readonly tone: 'info' | 'error'; readonly text: string };
 
+export type WorkRow = Extract<Row, { kind: 'work' }>;
+type ToolItem = Extract<TimelineItem, { kind: 'tool' }>;
+
 const ICON: Record<ToolKind, WorkIcon> = {
   read: 'read', edit: 'edit', delete: 'edit', move: 'edit', search: 'search', execute: 'command', think: 'reasoning', fetch: 'web', other: 'tool',
 };
 
-type Category = 'read' | 'edit' | 'command' | 'web' | 'search' | 'tool' | 'reasoning' | 'question';
+type Category = 'read' | 'edit' | 'command' | 'web' | 'search' | 'tool' | 'agent' | 'reasoning' | 'question';
 const CATEGORY_COPY: Record<Category, (n: number) => string> = {
   read: (n) => `Read ${n} file${n === 1 ? '' : 's'}`,
   edit: (n) => `Changed ${n} file${n === 1 ? '' : 's'}`,
@@ -32,6 +35,7 @@ const CATEGORY_COPY: Record<Category, (n: number) => string> = {
   web: (n) => `Searched the web ${n} time${n === 1 ? '' : 's'}`,
   search: (n) => `Searched code ${n} time${n === 1 ? '' : 's'}`,
   tool: (n) => `Used ${n} tool${n === 1 ? '' : 's'}`,
+  agent: (n) => `Ran ${n} subagent${n === 1 ? '' : 's'}`,
   reasoning: (n) => (n === 1 ? 'Thought' : `Thought (×${n})`),
   question: (n) => `Answered ${n} request${n === 1 ? '' : 's'}`,
 };
@@ -71,14 +75,50 @@ function outcomeText(status: string, r: Resolution | null): string {
   return status === 'open' ? 'waiting for you' : status === 'answered' ? 'answer sent' : 'no longer open';
 }
 
-function workEntry(item: TimelineItem, running: boolean): WorkEntry | null {
+/** Claude Code's Task/Agent tool, which starts a subagent, carries `subagent_type`. */
+export function isSubagentCall(call: ToolCall): boolean {
+  return typeof call.input['subagent_type'] === 'string';
+}
+
+function toolEntry(item: ToolItem, running: boolean, work: WorkRow | null): WorkEntry {
+  const failed = item.call.status === 'failed';
+  const live = item.call.status === 'in_progress' || item.call.status === 'pending' || item.call.status === 'awaiting_answer';
+  const label = live && running ? `${VERB[item.call.kind]} ${item.call.title}` : item.call.title || item.call.input_summary || item.call.kind;
+  const icon = failed ? 'error' : isSubagentCall(item.call) ? 'agent' : ICON[item.call.kind];
+  return { kind: 'tool', id: item.id, icon, label, failed, running: live && running, call: item.call, work };
+}
+
+function workRow(entries: readonly WorkEntry[]): WorkRow {
+  const last = entries[entries.length - 1];
+  return {
+    kind: 'work', id: `work:${entries[0]?.id}`, entries, live: entries.some((e) => e.running && e.kind !== 'request'),
+    summary: entries.length === 1 && last ? last.label : summarize(entries), icon: entries.length === 1 && last ? last.icon : 'tool',
+  };
+}
+
+const isRunning = (state: SessionState, item: TimelineItem) => item.turn !== null && item.turn === state.runningTurn;
+
+/**
+ * Each subagent's own tool calls as one work row, by the tool_call_id of the call that started it. A call whose
+ * parent is not in the timeline stays the session's own, so nothing the agent did goes unshown.
+ */
+export function subagentWork(state: SessionState, items: readonly TimelineItem[] = timeline(state)): Map<string, WorkRow> {
+  const calls = new Set(items.flatMap((i) => (i.kind === 'tool' ? [i.call.tool_call_id] : [])));
+  const byParent = new Map<string, WorkEntry[]>();
+  for (const item of items) {
+    const parent = item.kind === 'tool' ? item.call.parent_tool_call_id : null;
+    if (item.kind !== 'tool' || parent === null || !calls.has(parent)) continue;
+    const entries = byParent.get(parent) ?? [];
+    entries.push(toolEntry(item, isRunning(state, item), null));
+    byParent.set(parent, entries);
+  }
+  return new Map([...byParent].map(([parent, entries]) => [parent, workRow(entries)]));
+}
+
+function workEntry(item: TimelineItem, running: boolean, nested: ReadonlyMap<string, WorkRow>): WorkEntry | null {
   switch (item.kind) {
-    case 'tool': {
-      const failed = item.call.status === 'failed';
-      const live = item.call.status === 'in_progress' || item.call.status === 'pending' || item.call.status === 'awaiting_answer';
-      const label = live && running ? `${VERB[item.call.kind]} ${item.call.title}` : item.call.title || item.call.input_summary || item.call.kind;
-      return { kind: 'tool', id: item.id, icon: failed ? 'error' : ICON[item.call.kind], label, failed, running: live && running, call: item.call };
-    }
+    case 'tool':
+      return toolEntry(item, running, nested.get(item.call.tool_call_id) ?? null);
     case 'text':
       if (item.role !== 'thought') return null;
       return { kind: 'thought', id: item.id, icon: 'reasoning', label: running && !item.final ? 'Thinking' : 'Thought', failed: false, running: running && !item.final, text: blockText(item.chars) };
@@ -114,12 +154,7 @@ export function rows(state: SessionState, now: number): Row[] {
   let groupTurn: number | null = null;
   const flush = () => {
     if (group.length === 0) return;
-    const entries = group;
-    const last = entries[entries.length - 1];
-    out.push({
-      kind: 'work', id: `work:${entries[0]?.id}`, entries, live: entries.some((e) => e.running && e.kind !== 'request'),
-      summary: entries.length === 1 && last ? last.label : summarize(entries), icon: entries.length === 1 && last ? last.icon : 'tool',
-    });
+    out.push(workRow(group));
     group = [];
   };
   // A turn's item sits where it started; its closing line belongs after the last thing the turn did.
@@ -130,10 +165,14 @@ export function rows(state: SessionState, now: number): Row[] {
     flush();
     out.push(...ends.splice(0));
   };
-  for (const item of timeline(state)) {
+  const items = timeline(state);
+  // A subagent's calls fold under the call that started it.
+  const nested = subagentWork(state, items);
+  for (const item of items) {
+    if (item.kind === 'tool' && item.call.parent_tool_call_id !== null && nested.has(item.call.parent_tool_call_id)) continue;
     closeTurns(item.turn);
-    const running = item.turn !== null && item.turn === state.runningTurn;
-    const entry = workEntry(item, running);
+    const running = isRunning(state, item);
+    const entry = workEntry(item, running, nested);
     if (entry) {
       // Requests stand alone: a person's answer is worth its own line. Work never spans turns.
       if (entry.kind === 'request' || groupTurn !== item.turn) flush();

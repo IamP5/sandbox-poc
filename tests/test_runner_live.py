@@ -283,6 +283,19 @@ async def test_driver_plan_mode_describes_and_writes_nothing(tmp_path):
     assert not bad.applied and "gpt-nope" in bad.reason and "claude-opus-5-5" in bad.available_models
 
 
+async def test_the_stubs_subagent_calls_reach_the_log_under_their_task_call(tmp_path):
+    host = Host()
+    driver = await start_driver(tmp_path, host, mode="auto")
+    try:
+        await driver.prompt("[stub:subagent]", 1)
+    finally:
+        await driver.close()
+    calls = {u.call.tool_call_id: u.call for u in host.updates if isinstance(u, ToolUpdate)}
+    assert {i: c.parent_tool_call_id for i, c in calls.items() if i.startswith("tc-1-task")} == {
+        "tc-1-task": None, "tc-1-task-read": "tc-1-task", "tc-1-task-ls": "tc-1-task"}
+    assert calls["tc-1-task-read"].status == "completed"
+
+
 async def test_driver_failure_is_an_error_result_the_dialect_classifies(tmp_path):
     host = Host()
     driver = await start_driver(tmp_path, host)
@@ -308,6 +321,28 @@ async def test_driver_tells_every_change_to_a_tool_call_not_only_its_status(tmp_
     calls = [u.call for u in updates if isinstance(u, ToolUpdate)]
     assert [(c.status, len(c.content)) for c in calls] == [("pending", 0), ("pending", 1), ("completed", 1)]
     assert calls[1].content[0].new_text == "x = 1\n", "the diff reaches the log before the tool completes"
+
+
+async def test_a_claude_subagents_tool_call_names_the_task_call_that_made_it():
+    updates: list = []
+    driver = AcpDriver(DIALECTS[AgentKind.CLAUDE_CODE], None, updates.append, None, learn=lambda m: None)
+    child = {"claudeCode": {"toolName": "Read", "parentToolUseId": "toolu_task"}}
+    for update in ({"sessionUpdate": "tool_call", "toolCallId": "toolu_task", "title": "Task", "kind": "think",
+                    "status": "pending", "_meta": {"claudeCode": {"toolName": "Agent"}}},
+                   {"sessionUpdate": "tool_call", "toolCallId": "toolu_read", "title": "Read a.py", "kind": "read",
+                    "status": "pending", "_meta": child},
+                   {"sessionUpdate": "tool_call_update", "toolCallId": "toolu_read", "status": "completed"}):
+        await driver.session_update("s", SessionNotification.model_validate({"sessionId": "s", "update": update}).update)
+    calls = {u.call.tool_call_id: u.call for u in updates if isinstance(u, ToolUpdate)}
+    assert calls["toolu_task"].parent_tool_call_id is None
+    assert calls["toolu_read"].parent_tool_call_id == "toolu_task", "an update without the meta keeps the parent"
+    assert calls["toolu_read"].status == "completed"
+
+
+def test_only_claude_reads_a_parent_from_the_vendor_meta():
+    meta = {"claudeCode": {"parentToolUseId": "toolu_task"}}
+    assert {k for k, d in DIALECTS.items() if d.parent_of(meta)} == {AgentKind.CLAUDE_CODE, AgentKind.STUB}
+    assert DIALECTS[AgentKind.CLAUDE_CODE].parent_of(None) is None
 
 
 def test_dialects_cover_every_agent_and_map_exactly_their_modes():

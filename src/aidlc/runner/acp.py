@@ -442,6 +442,8 @@ class AcpDriver:
             fields["content"] = tuple(c for c in map(_tool_content, u.content) if c is not None)
         if (output := _tool_output(u)) is not None:
             fields["output"] = output
+        if (parent := self.dialect.parent_of(u.field_meta)) is not None:
+            fields["parent_tool_call_id"] = parent
         if old is None:
             call = AgentToolCall.model_validate({"tool_call_id": u.tool_call_id, "title": "", "kind": "other",
                                                  "status": "pending", **fields})

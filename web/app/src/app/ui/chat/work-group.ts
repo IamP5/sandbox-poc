@@ -1,11 +1,11 @@
 import { NgComponentOutlet } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input, output, signal, Type } from '@angular/core';
-import { Row, WorkEntry, WorkIcon } from '../../domain/rows';
+import { WorkEntry, WorkIcon, WorkRow } from '../../domain/rows';
 import { Icon, IconName } from '../icon';
 import { cardFor } from './tool-cards';
 
 const ICON: Record<WorkIcon, IconName> = {
-  read: 'eye', edit: 'square-pen', command: 'terminal', search: 'search', web: 'globe', tool: 'wrench', reasoning: 'brain',
+  read: 'eye', edit: 'square-pen', command: 'terminal', search: 'search', web: 'globe', tool: 'wrench', agent: 'bot', reasoning: 'brain',
   question: 'message-circle', error: 'circle-alert',
 };
 
@@ -19,9 +19,9 @@ interface EntryView {
   readonly card: Type<unknown> | null;
   readonly inputs: Record<string, unknown>;
   readonly text: string;
+  /** A subagent's own calls, drawn as a work group of their own. */
+  readonly work: WorkRow | null;
 }
-
-type WorkRow = Extract<Row, { kind: 'work' }>;
 
 /** The agent's work between two messages: one line per group, opened on demand to its entries and their cards. */
 @Component({
@@ -48,6 +48,9 @@ type WorkRow = Extract<Row, { kind: 'work' }>;
               </button>
             }
             @if (entry.open) {
+              @if (entry.work) {
+                <app-work-group [row]="entry.work" [open]="!closedWork().has(entry.id)" (toggled)="toggleWork(entry.id)" data-role="subagent-work" />
+              }
               @if (entry.card) {
                 <ng-container *ngComponentOutlet="entry.card; inputs: entry.inputs" />
               } @else if (entry.text) {
@@ -66,6 +69,8 @@ export class WorkGroup {
   readonly open = input(false);
   readonly toggled = output<void>();
   private readonly openEntries = signal<ReadonlySet<string>>(new Set());
+  /** A subagent's work shows as soon as its call opens, the way Claude Code shows a subagent's transcript. */
+  protected readonly closedWork = signal<ReadonlySet<string>>(new Set());
 
   protected readonly single = computed(() => this.row().entries.length === 1);
   protected readonly icon = computed(() => ICON[this.row().icon]);
@@ -77,22 +82,28 @@ export class WorkGroup {
   });
 
   protected toggleEntry(id: string): void {
-    this.openEntries.update((s) => {
-      const next = new Set(s);
-      if (!next.delete(id)) next.add(id);
-      return next;
-    });
+    this.openEntries.update((s) => toggled(s, id));
   }
+
+  protected toggleWork(id: string): void {
+    this.closedWork.update((s) => toggled(s, id));
+  }
+}
+
+export function toggled(s: ReadonlySet<string>, id: string): ReadonlySet<string> {
+  const next = new Set(s);
+  if (!next.delete(id)) next.add(id);
+  return next;
 }
 
 function view(e: WorkEntry, open: boolean): EntryView {
   const base = { id: e.id, icon: ICON[e.icon], label: e.label, failed: e.failed, running: e.running, open };
   switch (e.kind) {
     case 'tool':
-      return { ...base, card: cardFor(e.call.kind), inputs: { call: e.call }, text: '' };
+      return { ...base, card: cardFor(e.call.kind), inputs: { call: e.call }, text: '', work: e.work };
     case 'thought':
-      return { ...base, card: null, inputs: {}, text: e.text };
+      return { ...base, card: null, inputs: {}, text: e.text, work: null };
     case 'request':
-      return { ...base, card: null, inputs: {}, text: `${e.request.title}\n\n${e.outcome}` };
+      return { ...base, card: null, inputs: {}, text: `${e.request.title}\n\n${e.outcome}`, work: null };
   }
 }

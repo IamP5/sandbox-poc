@@ -651,6 +651,7 @@ class AgentToolCall(BaseModel):
     locations: tuple[str, ...] = ()
     content: tuple[Annotated[DiffContent | TextContent, Field(discriminator="type")], ...] = ()
     output: str = Field("", max_length=16_000)  # the tool's raw output, else its text content; the tail when longer
+    parent_tool_call_id: str | None = None  # the subagent call (Claude Code's Task/Agent) that made this one
 
 
 class PlanEntry(BaseModel):

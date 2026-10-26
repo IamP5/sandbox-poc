@@ -23,7 +23,7 @@ export class AgentsPane {
   protected readonly runs = computed<RunView[]>(() =>
     agents(this.state()).map((a) => ({
       id: a.id, title: a.title, mono: false, badge: a.agentType || null, status: a.status, startedAt: a.startedAt, doneAt: a.doneAt,
-      ask: a.prompt, output: a.output,
+      ask: a.prompt, work: a.work, output: a.output,
     })),
   );
 }

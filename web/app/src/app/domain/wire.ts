@@ -183,6 +183,8 @@ export interface ToolCall {
   readonly locations: readonly string[];
   readonly content: readonly (DiffContent | TextContent)[];
   readonly output: string;
+  /** The subagent call (Claude Code's Task/Agent) that made this one; null for the session's own calls. */
+  readonly parent_tool_call_id: string | null;
 }
 
 export interface PlanEntry {
@@ -469,6 +471,7 @@ function parseToolCall(o: Obj): ToolCall {
     tool_call_id: str(o, 'tool_call_id'), title: optStr(o, 'title'), kind: (optStr(o, 'kind', 'other') as ToolKind),
     status: (optStr(o, 'status', 'pending') as ToolStatus), input_summary: optStr(o, 'input_summary'), input: plain(o['input']),
     locations: arr(o, 'locations').filter((s): s is string => typeof s === 'string'), content, output: optStr(o, 'output'),
+    parent_tool_call_id: nullStr(o, 'parent_tool_call_id'),
   };
 }
 
