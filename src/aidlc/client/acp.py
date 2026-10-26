@@ -379,7 +379,8 @@ class Bridge:
         tool = tool_update(call) if call else {"toolCallId": request.tool_call_id or request.request_id,
                                                "title": request.title, "status": "pending"}
         tool["title"] = request.title
-        options = [{"optionId": o.option_id, "name": o.label or o.kind, "kind": o.kind} for o in request.options]
+        options = [{"optionId": c.option.option_id, "name": c.text, "kind": c.option.kind}
+                   for c in client.transcript.choices(request)]
         try:
             result = await self.peer.request("session/request_permission",
                                              {"sessionId": self.session_id, "toolCall": tool, "options": options})

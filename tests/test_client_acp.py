@@ -183,7 +183,8 @@ async def test_a_permission_round_trips_and_survives_a_reconnect_without_a_secon
         await r.emit("agent.tool_call", tool_call_id="tc1", title="Edit app.py", kind="edit", status="pending")
         await r.emit("request.opened", request_id="r-1", **PERMISSION)
         asked = await editor.until(lambda m: m.get("method") == "session/request_permission")
-        assert [o["optionId"] for o in asked["params"]["options"]] == ["ok1", "okA", "no1"]
+        assert [(o["optionId"], o["name"]) for o in asked["params"]["options"]] == [
+            ("ok1", "Allow"), ("okA", "always allow edit `Edit`"), ("no1", "Reject")]
         assert asked["params"]["toolCall"]["toolCallId"] == "tc1"
         proxy.cut()
         await r.emit("agent.text", stream="m:1", offset=14, text=" Waiting on you.")

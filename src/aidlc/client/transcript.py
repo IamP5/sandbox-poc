@@ -23,6 +23,7 @@ from aidlc.contracts import (
     LiveCaps,
     LiveSettings,
     RequestOpened,
+    RequestOption,
     RequestResolved,
     SessionSettingsApplied,
     UserMessage,
@@ -95,6 +96,14 @@ class Prompt:
     request: RequestView
     pending: bool
     history: bool = False
+
+
+@dataclass(frozen=True)
+class Choice:
+    """One option a person can pick, worded as what picking it does."""
+
+    option: RequestOption
+    text: str
 
 
 @dataclass(frozen=True)
@@ -207,6 +216,7 @@ class Transcript:
     blocks: dict[str, Block] = field(default_factory=dict)
     tools: dict[str, AgentToolCall] = field(default_factory=dict)
     requests: dict[str, RequestView] = field(default_factory=dict)  # pending ones, oldest first
+    opened: dict[str, RequestOpened] = field(default_factory=dict)  # what each request.opened said, for its grant
     synced_once: bool = False
     _catching_up: bool = False
     _lagged: bool = False  # this subscribe's catch-up skipped events
@@ -227,6 +237,25 @@ class Transcript:
     @property
     def terminal(self) -> bool:
         return self.task.get("state") in TERMINAL
+
+    def choices(self, request: RequestView) -> list[Choice]:
+        """The options to show, in order. "Allow always" says the rule it stores. One that stores no rule is left
+        out beside "allow once": the runner still hands the agent its sticky option, so it is not "just this
+        once" either, and nothing here can say what the agent will remember."""
+        opened = self.opened.get(request.request_id)
+        once = any(o.kind == "allow_once" for o in request.options)
+        out = []
+        for o in request.options:
+            text = o.label or o.kind
+            if o.kind == "allow_always" and opened is not None:
+                if opened.tool_kind and opened.rule_prefix:
+                    text = f"always allow {opened.tool_kind} `{opened.rule_prefix}`"
+                elif once:
+                    continue
+                else:
+                    text = f"{text} (aidlc stores no rule for it)"
+            out.append(Choice(o, text))
+        return out
 
     def apply(self, frame: ServerFrame) -> list[Change]:
         match frame:
@@ -328,6 +357,7 @@ class Transcript:
         return []
 
     def _opened(self, e: EventFrame, opened: RequestOpened) -> list[Change]:
+        self.opened[opened.request_id] = opened
         # In the first catch-up, the snapshot (as of high_water) says whether it is still open; live, it is.
         pending = not self._catching_up or opened.request_id in self._listed
         request = RequestView(

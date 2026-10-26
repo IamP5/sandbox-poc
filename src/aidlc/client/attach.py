@@ -186,14 +186,15 @@ class Controls:
         if not pending:
             return "no prompt is waiting"
         request = pending[0]
+        choices = self.t.choices(request)
         if action.deny:
             cmd = AnswerRequest(request_id=request.request_id, decision="deny", reason=action.reason)
         elif request.kind == "question":
             return "this prompt is a question: answer it in the AIDLC app"
-        elif action.option is None or not 1 <= action.option <= len(request.options):
-            return f"pick an option from 1 to {len(request.options)}"
+        elif action.option is None or not 1 <= action.option <= len(choices):
+            return f"pick an option from 1 to {len(choices)}"
         else:
-            cmd = AnswerRequest(request_id=request.request_id, option_id=request.options[action.option - 1].option_id)
+            cmd = AnswerRequest(request_id=request.request_id, option_id=choices[action.option - 1].option.option_id)
         return refusal(await self.client.command(cmd), self.t)
 
     async def _mode(self, mode: str | None) -> str | None:
@@ -285,14 +286,15 @@ def prompt_lines(p: Prompt, t: Transcript, watch: bool, s: Style) -> list[str]:
     head = f"{s('?', '33;1')} {s(r.kind, '33;1')} {r.title}"
     if r.kind == "question":
         return [head, s.dim("  a question: answer it in the AIDLC app")]
-    options = "   ".join(f"{s(str(i), '1')}. {o.label or o.kind}" for i, o in enumerate(r.options, 1))
+    choices = t.choices(r)
+    options = "   ".join(f"{s(str(i), '1')}. {c.text}" for i, c in enumerate(choices, 1))
     lines = [head, f"  {options}"]
     if watch:
         lines.append(s.dim("  watching: the driver answers"))
     elif t.driver and t.driver.actor and t.driver.you != "driver":
         lines.append(s.dim(f"  {t.driver.actor} drives; /take to answer it yourself"))
     else:
-        lines.append(s.dim(f"  press 1-{len(r.options)}, or /deny <reason>"))
+        lines.append(s.dim(f"  press 1-{len(choices)}, or /deny <reason>"))
     return lines
 
 
@@ -616,7 +618,7 @@ async def run_tui(client: LiveClient, watch: bool) -> int:
             parts.append(s("watching ", "2"))
         if t.pending:
             mine = not watch and (t.driving or not (t.driver and t.driver.actor))
-            n = len(t.pending[0].options)
+            n = len(t.choices(t.pending[0]))
             parts.append(s(f"waiting on you: 1-{n} answers · " if mine else "waiting on the driver · ", "33;1"))
         if t.running_turn is not None:
             parts.append(s(f"turn {t.running_turn} running", "36") + s(" · esc to interrupt · ", "2"))

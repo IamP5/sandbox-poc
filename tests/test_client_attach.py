@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import stat
 import sys
@@ -26,9 +27,11 @@ from test_api import (  # noqa: F401 - fixtures
 from test_live_api import PERMISSION, both_served, linked
 
 from aidlc.client import config as client_config
-from aidlc.client.attach import Answer, SendText, parse_line
+from aidlc.client.attach import Answer, Controls, SendText, Style, parse_line, prompt_lines
+from aidlc.client.transcript import Prompt, Transcript, parse
 from aidlc.client.cli import main as cli_main
 from aidlc.contracts import DirectiveSet, LinkState, TurnReport
+from aidlc.live_protocol import Receipt
 
 pytest_plugins = ["test_cp_pg"]
 TOKEN = ACME["Authorization"].removeprefix("Bearer ")
@@ -279,3 +282,52 @@ def test_a_bare_number_answers_a_prompt_and_is_never_sent_as_a_turn():
     assert isinstance(parse_line("2", prompt_open=False), str)
     assert parse_line("/queue 2", prompt_open=False) == SendText("2", "queue")
     assert parse_line("add refunds", prompt_open=True) == SendText("add refunds")
+
+
+class Recorder:
+    """A LiveClient as Controls sees it: the transcript, and every command it sends."""
+
+    def __init__(self) -> None:
+        self.transcript, self.sent = Transcript(), []
+
+    async def command(self, cmd):
+        self.sent.append(cmd)
+        return Receipt(id="c1", ok=True)
+
+
+def opened_live(client: Recorder, **request) -> Prompt:
+    t = client.transcript
+    t.apply(parse(json.dumps({"type": "snapshot", "snapshot": {
+        "task": {"id": "t1", "state": "working"}, "attempt": 1, "caps": None, "settings": {"mode": "ask"},
+        "settings_rev": 0, "settings_applied_rev": 0, "running_turn": 1, "queued_turns": [], "requests": [],
+        "missed_steers": [], "driver": {"actor": "ana", "until": None, "you": "driver"}, "high_water": 0}})))
+    t.apply(parse(json.dumps({"type": "synced", "high_water": 0})))
+    [prompt] = t.apply(parse(json.dumps({"type": "event", "id": 1, "attempt": 1, "turn_no": 1,
+                                         "ts": "2026-10-26T12:00:00Z", "event": "request.opened",
+                                         "data": {"request_id": "r-1", **request}})))
+    return prompt
+
+
+def options_line(client: Recorder, prompt: Prompt) -> str:
+    return prompt_lines(prompt, client.transcript, watch=False, s=Style(False))[1].strip()
+
+
+async def test_the_prompt_says_which_rule_allow_always_stores():
+    client = Recorder()
+    prompt = opened_live(client, **PERMISSION)
+    assert options_line(client, prompt) == "1. Allow   2. always allow edit `Edit`   3. Reject"
+
+
+async def test_an_allow_always_that_stores_no_rule_is_left_out_and_the_digits_follow_what_is_shown():
+    client = Recorder()
+    prompt = opened_live(client, **{**PERMISSION, "rule_prefix": None})
+    assert options_line(client, prompt) == "1. Allow   2. Reject"
+    await Controls(client, watch=False).do(Answer(option=2))
+    assert [c.option_id for c in client.sent] == ["no1"]
+
+
+async def test_an_allow_always_alone_says_it_stores_no_rule():
+    client = Recorder()
+    only = [o for o in PERMISSION["options"] if o["kind"] != "allow_once"]
+    prompt = opened_live(client, **{**PERMISSION, "tool_kind": None, "options": only})
+    assert options_line(client, prompt) == "1. Always (aidlc stores no rule for it)   2. Reject"
