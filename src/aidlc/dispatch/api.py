@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import HTTPConnection
 
 from aidlc.contracts import (
+    LINK_KEY_HEADER,
     LINK_PATH,
     SUBSCRIPTIONS,
     AgentKind,
@@ -963,8 +964,11 @@ def build_ingest_app(deps: Deps) -> FastAPI:
 
     @app.websocket(LINK_PATH)
     async def runner_link(ws: WebSocket, task_id: str, attempt_no: int) -> None:
+        """The grant, and the link key only the runner holds: the agent holds the grant too."""
         try:
             await grant_for(ws, task_id, attempt_no)
+            if not await store.link_key_matches(task_id, attempt_no, ws.headers.get(LINK_KEY_HEADER, "")):
+                raise HTTPException(401, "invalid link key")
         except HTTPException as exc:
             await ws.send_denial_response(JSONResponse({"detail": exc.detail}, status_code=exc.status_code))
             return

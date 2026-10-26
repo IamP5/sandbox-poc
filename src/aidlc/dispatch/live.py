@@ -1,7 +1,8 @@
 """Live sessions on dispatch-api: the runner link on ingest :8081, and the aidlc.session.v1 client socket on :8080.
 
-The runner dials one WebSocket per attempt (contracts.LINK_PATH) with its grant on the upgrade. Ingest answers
-401 or 403 for a bad grant and 410 when the attempt is not the task's live one, before accepting. Then:
+The runner dials one WebSocket per attempt (contracts.LINK_PATH) with its grant and its link key on the upgrade.
+Ingest answers 401 or 403 for a bad grant, 401 for a missing or wrong link key (the agent holds the grant, never the
+key), and 410 when the attempt is not the task's live one, before accepting. Then:
 
   runner -> ingest   Hello first (else 4400), LinkState on change, Events batches, Delta frames
   ingest -> runner   Directives (the whole DirectiveSet) after Hello, after every LinkState, and whenever a row

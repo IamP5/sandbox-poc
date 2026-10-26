@@ -26,6 +26,7 @@ from test_api import (  # noqa: F401 - fixtures
     get_task,
     grant,
     ingest,
+    link_key,
     listening,
     new_task,
     rec,
@@ -34,7 +35,7 @@ from test_api import (  # noqa: F401 - fixtures
     websocket_session,
 )
 
-from aidlc.contracts import LINK_GONE, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
+from aidlc.contracts import LINK_GONE, LINK_KEY_HEADER, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed
@@ -57,7 +58,8 @@ def link_path(task_id: str, attempt_no: int = 1) -> str:
 
 @asynccontextmanager
 async def linked(link_url: str, task_id: str, attempt_no: int = 1, **hello):
-    runner = await LinkRunner.connect(link_url + link_path(task_id, attempt_no), grant(task_id, attempt_no), **hello)
+    runner = await LinkRunner.connect(link_url + link_path(task_id, attempt_no), grant(task_id, attempt_no),
+                                      link_key(task_id, attempt_no), **hello)
     try:
         yield runner
     finally:
@@ -75,25 +77,41 @@ async def live_world(api_pool, gateway, database):
 # --------------------------------------------------------------------------- the link: upgrade and hello
 
 
-async def test_the_link_upgrade_checks_the_grant_and_that_the_attempt_is_live(link_url, api, rec):
+def link_headers(task_id: str, attempt_no: int = 1, key: str | None = None) -> dict[str, str]:
+    return {**grant(task_id, attempt_no), LINK_KEY_HEADER: link_key(task_id, attempt_no) if key is None else key}
+
+
+async def test_the_link_upgrade_checks_the_grant_the_link_key_and_that_the_attempt_is_live(link_url, api, rec):
     task = await new_task(api)
     other = await new_task(api, key="other")
     ref = await bound(rec, task["id"])
     url = link_url + link_path(task["id"])
     assert await upgrade_status(url, {}) == 401
-    assert await upgrade_status(url, {"Authorization": "Bearer garbage"}) == 401
-    assert await upgrade_status(url, grant(task["id"], key=OTHER_PRIVATE)) == 401
-    assert await upgrade_status(url, grant(other["id"])) == 403
-    assert await upgrade_status(link_url + link_path(task["id"], 2), grant(task["id"], 2)) == 404
-    assert await upgrade_status(url, grant(task["id"])) == 101
+    assert await upgrade_status(url, {"Authorization": "Bearer garbage", LINK_KEY_HEADER: link_key(task["id"])}) == 401
+    assert await upgrade_status(url, {**grant(task["id"], key=OTHER_PRIVATE), LINK_KEY_HEADER: link_key(task["id"])}) == 401
+    assert await upgrade_status(url, link_headers(other["id"])) == 403
+    assert await upgrade_status(link_url + link_path(task["id"], 2), link_headers(task["id"], 2)) == 404
+    assert await upgrade_status(url, grant(task["id"])) == 401, "the grant alone, which the agent holds, is not enough"
+    assert await upgrade_status(url, link_headers(task["id"], key="guessed")) == 401
+    assert await upgrade_status(url, link_headers(task["id"], key=link_key(other["id"]))) == 401
+    assert await upgrade_status(url, link_headers(task["id"])) == 101
     await rec.finalize(ref, Outcome(kind=OutcomeKind.LOST))
-    assert await upgrade_status(url, grant(task["id"])) == 410
+    assert await upgrade_status(url, link_headers(task["id"])) == 410
+
+
+async def test_the_agent_holding_the_grant_cannot_supersede_the_runners_link(link_url, api, rec):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with linked(link_url, task["id"]) as runner:
+        await runner.directives()
+        assert await upgrade_status(link_url + link_path(task["id"]), grant(task["id"])) == 401
+        assert (await runner.state(current=1)).turn is None, "the runner's link is still the attempt's"
 
 
 async def test_the_runner_says_hello_first(link_url, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    ws = await websockets.connect(link_url + link_path(task["id"]), additional_headers=grant(task["id"]))
+    ws = await websockets.connect(link_url + link_path(task["id"]), additional_headers=link_headers(task["id"]))
     await ws.send(LinkState(current=None, ready=True).model_dump_json())
     with pytest.raises(websockets.ConnectionClosed):
         await asyncio.wait_for(ws.recv(), 5)

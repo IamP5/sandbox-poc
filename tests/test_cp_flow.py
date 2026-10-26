@@ -5,6 +5,8 @@ before any cluster is involved.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import subprocess
 from datetime import timedelta
@@ -18,7 +20,19 @@ import websockets
 from live_kit import LinkRunner, event, serving
 from test_cp_pg import token_header
 
-from aidlc.contracts import LINK_GONE, LINK_PATH, AgentKind, Blocker, Checkpoint, ExitCode, FinalReport, GatewayHealth, OutcomeDigest, TurnReport
+from aidlc.contracts import (
+    LINK_GONE,
+    LINK_KEY_ENV,
+    LINK_PATH,
+    AgentKind,
+    Blocker,
+    Checkpoint,
+    ExitCode,
+    FinalReport,
+    GatewayHealth,
+    OutcomeDigest,
+    TurnReport,
+)
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.backend import PoolBusy
 from aidlc.dispatch.domain import AttemptRef, RunnerState, SandboxObservation, SandboxPhase
@@ -46,6 +60,7 @@ class FakeOpenSandbox:
         self.envs: dict[str, dict[str, str]] = {}  # sandbox_id -> runner env (a started runner)
         self.exit_codes: dict[str, int] = {}
         self.lose_next_create_response = False
+        self.lose_next_start_response = False
         self.pool_capacity: int | None = None
         self.n = 0
 
@@ -68,7 +83,10 @@ class FakeOpenSandbox:
         return sid
 
     async def start_runner(self, sandbox_id: str, env: dict[str, str]) -> None:
-        self.envs.setdefault(sandbox_id, env)
+        self.envs.setdefault(sandbox_id, env)  # a second start finds the runner's lock taken and exits
+        if self.lose_next_start_response:
+            self.lose_next_start_response = False
+            raise ConnectionError("response lost after the runner started")
 
     async def runner_state(self, sandbox_id: str) -> RunnerState:
         code = self.exit_codes.get(sandbox_id)
@@ -90,6 +108,7 @@ class FakeRunner:
     def __init__(self, ingest: httpx.AsyncClient, link_url: str, env: dict[str, str], git_url: str, workdir: Path) -> None:
         self.ingest = ingest
         self.grant_token = env["AIDLC_GRANT"]
+        self.link_key = env[LINK_KEY_ENV]
         self.grant = verify(self.grant_token, PUBLIC)
         self.base = f"/internal/v1/attempts/{self.grant.task_id}/{self.grant.attempt_no}"
         self.link_url = link_url + LINK_PATH.format(task_id=self.grant.task_id, attempt_no=self.grant.attempt_no)
@@ -116,7 +135,8 @@ class FakeRunner:
         after that. {"kind": "gone"} once ingest refuses the attempt (410 at the upgrade, or LINK_GONE)."""
         try:
             if self.link is None:
-                self.link = await LinkRunner.connect(self.link_url, self.h, current=self.current, signed_in=self.signed_in)
+                self.link = await LinkRunner.connect(self.link_url, self.h, self.link_key, current=self.current,
+                                                     signed_in=self.signed_in)
                 dset = await self.link.directives()
             else:
                 dset = await self.link.state(self.current, signed_in=self.signed_in)
@@ -390,13 +410,26 @@ async def test_pool_busy_keeps_the_task_queued(world) -> None:
     assert (await world.task(tid))["state"] == "working" and len(world.backend.envs) == 1
 
 
-async def test_runner_env_holds_only_the_grant_and_service_urls(world) -> None:
+async def test_runner_env_holds_only_the_grant_the_link_key_and_service_urls(world) -> None:
     await world.post("orders")
     await world.settle()
     [env] = world.backend.envs.values()
-    assert set(env) == {"AIDLC_GRANT", "INGEST_URL", "GATEWAY_URL", "GIT_URL", "HOME", "WORKSPACE"}
+    assert set(env) == {"AIDLC_GRANT", "AIDLC_LINK_KEY", "INGEST_URL", "GATEWAY_URL", "GIT_URL", "HOME", "WORKSPACE"}
     grant = verify(env["AIDLC_GRANT"], PUBLIC)
     assert grant.agent is AgentKind.STUB and not grant.vendor_key and grant.storage is None
+    assert len(base64.urlsafe_b64decode(env["AIDLC_LINK_KEY"] + "=")) == 32
+    stored = await world.db.fetchval("SELECT link_key_sha256 FROM attempt")
+    assert stored == hashlib.sha256(env["AIDLC_LINK_KEY"].encode()).hexdigest(), "only the key's hash is stored"
+
+
+async def test_a_runner_started_twice_keeps_a_link_key_that_works(world) -> None:
+    """The start response is lost, so the next tick starts the runner again; the first one holds the lock and is
+    the one that dials ingest, with the key from the first start."""
+    world.backend.lose_next_start_response = True
+    [tid] = await world.post("orders", interactive=True)
+    r = await world.runner()
+    assert (await r.poll())["kind"] == "run"
+    assert (await world.task(tid))["turns"][0]["state"] == "running"
 
 
 async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world, reconciler_pool) -> None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -327,6 +328,10 @@ def _task_record(row: asyncpg.Record) -> TaskRecord:
 
 def ticket_sha256(ticket: str) -> str:
     return hashlib.sha256(ticket.encode()).hexdigest()
+
+
+def link_key_sha256(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 async def take_seat_lock(conn: asyncpg.Connection, seat: SeatKey) -> None:
@@ -776,6 +781,14 @@ class ApiStore:
                            start_sha=row["start_sha"], context=spec.context, verify_commands=spec.verify_commands,
                            agent=spec.agent, live=live_policy(spec))
 
+    async def link_key_matches(self, task_id: str, attempt_no: int, presented: str) -> bool:
+        """The runner's link key, checked against the hash the reconciler stored at StartRunner, in constant time.
+        False for an attempt that has none."""
+        stored = await self.pool.fetchval(
+            "SELECT link_key_sha256 FROM attempt WHERE task_id = $1 AND attempt_no = $2", task_id, attempt_no
+        )
+        return stored is not None and hmac.compare_digest(link_key_sha256(presented), stored)
+
     async def open_link(self, task_id: str, attempt_no: int) -> int:
         """A runner link connected: it takes the attempt's next epoch. The NOTIFY wakes an older link of the same
         attempt on any replica, which sees the epoch move on and closes itself."""
@@ -1184,6 +1197,12 @@ class ReconcilerStore:
     async def record_phase(self, ref: AttemptRef, phase: SandboxPhase) -> None:
         await self.pool.execute(
             "UPDATE attempt SET phase = $3 WHERE task_id = $1 AND attempt_no = $2", ref.task_id, ref.attempt_no, phase.value
+        )
+
+    async def set_link_key(self, ref: AttemptRef, key_sha256: str) -> None:
+        await self.pool.execute(
+            "UPDATE attempt SET link_key_sha256 = $3 WHERE task_id = $1 AND attempt_no = $2",
+            ref.task_id, ref.attempt_no, key_sha256,
         )
 
     async def set_runner_started(self, ref: AttemptRef) -> None:

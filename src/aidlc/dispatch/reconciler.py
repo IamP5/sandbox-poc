@@ -10,12 +10,15 @@ attempt, and the sandbox bind is a compare-and-set.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import logging
 import os
 import time
 from datetime import UTC, datetime
 
-from aidlc.contracts import GRANT_ENV, Credential, EgressRule
+from aidlc.contracts import GRANT_ENV, LINK_KEY_ENV, Credential, EgressRule
 from aidlc.dispatch.backend import BackendUnavailable, PoolBusy, SandboxBackend
 from aidlc.dispatch.domain import (
     Action,
@@ -41,7 +44,7 @@ from aidlc.dispatch.domain import (
     seat_of,
 )
 from aidlc.dispatch.publisher import Publisher, PublishError
-from aidlc.dispatch.store import LoadedTask, ReconcilerStore, create_pool, listen_forever
+from aidlc.dispatch.store import LoadedTask, ReconcilerStore, create_pool, link_key_sha256, listen_forever
 from aidlc.egress_render import SANDBOX_HOME, runner_env
 from aidlc.grant import AttemptGrant, sign
 
@@ -50,15 +53,17 @@ SANDBOX_TTL_SLACK_S = 300  # the provider's own expiry, a backstop behind decide
 
 
 class RunnerEnv:
-    """The env a runner daemon starts with. The grant is the only credential; the pool's proxy port and broker
-    reach come from EGRESS, the same table its NetworkPolicy is rendered from."""
+    """The env a runner daemon starts with. Its credentials are the grant, which the agent also holds as its API key,
+    and the link key, which only the runner holds; the pool's proxy port and broker reach come from EGRESS, the same
+    table its NetworkPolicy is rendered from."""
 
     def __init__(self, ingest_url: str, gateway_url: str, git_url: str) -> None:
         self.ingest_url, self.gateway_url, self.git_url = ingest_url, gateway_url, git_url
 
-    def for_attempt(self, grant: str, rule: EgressRule) -> dict[str, str]:
+    def for_attempt(self, grant: str, link_key: str, rule: EgressRule) -> dict[str, str]:
         return {
             GRANT_ENV: grant,
+            LINK_KEY_ENV: link_key,
             "INGEST_URL": self.ingest_url,
             "GATEWAY_URL": self.gateway_url,
             "GIT_URL": self.git_url,
@@ -66,6 +71,14 @@ class RunnerEnv:
             "WORKSPACE": "/workspace/repo",
             **runner_env(rule),
         }
+
+
+def link_key(signing_key: bytes, ref: AttemptRef, sandbox_id: str) -> str:
+    """The attempt's link key: 32 bytes only its runner holds, required on the link upgrade, so the agent, which
+    holds the grant, cannot open or supersede the link. An HMAC under the grant signing key rather than random bytes:
+    a repeated StartRunner (its start response lost) hands the same key to the runner that already holds the lock."""
+    message = f"aidlc link key\0{ref.task_id}\0{ref.attempt_no}\0{sandbox_id}".encode()
+    return base64.urlsafe_b64encode(hmac.new(signing_key, message, hashlib.sha256).digest()).decode().rstrip("=")
 
 
 def snapshots(loaded: list[LoadedTask], observed: list[SandboxObservation]) -> list[TaskSnapshot]:
@@ -181,7 +194,8 @@ class Reconciler:
                     log.info("task %s -> %s %s", task.task_id, phase.value, reason)
 
     async def _start_runner(self, loaded: LoadedTask, ref: AttemptRef) -> None:
-        """The grant is minted here, after the bind, and names the bound sandbox: a duplicate never gets one."""
+        """The grant and the link key are minted here, after the bind, for the bound sandbox: a duplicate never gets
+        them. The key's hash is stored before the runner starts, so the runner's first upgrade finds it."""
         task = loaded.task
         sandbox_id = await self.store.bound_sandbox(ref)
         assert sandbox_id is not None, "StartRunner before the bind"
@@ -194,7 +208,9 @@ class Reconciler:
             vendor_key=route.credential is Credential.VENDOR_KEY, max_budget_usd=spec.agent.max_budget_usd,
             exp=int(time.time()) + grant_ttl_s(spec),
         )
-        env = self.runner_env.for_attempt(sign(grant, self.signing_key), route.rule)
+        key = link_key(self.signing_key, ref, sandbox_id)
+        await self.store.set_link_key(ref, link_key_sha256(key))
+        env = self.runner_env.for_attempt(sign(grant, self.signing_key), key, route.rule)
         await self.backend.start_runner(sandbox_id, env)
         await self.store.set_runner_started(ref)
 

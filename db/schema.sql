@@ -74,6 +74,7 @@ CREATE TABLE attempt (
   signed_in_changed_at timestamptz,        -- ingest, when signed_in last flipped
   settings_applied_rev int NOT NULL DEFAULT -1,  -- ingest: GREATEST of the runner's session.settings{applied} revs
   link_epoch          int  NOT NULL DEFAULT 0,  -- ingest: bumped by each runner link; an older link closes 4409
+  link_key_sha256     text,                -- reconciler, at StartRunner: the runner's link key, hashed; ingest checks it
   close_reason        text,                -- set once: user | idle | deadline | batch_done | signin_timeout
   closed_at           timestamptz,
   terminate_reason    text,                -- set once, before a hard delete
@@ -403,7 +404,7 @@ GRANT USAGE ON SEQUENCE event_id_seq TO aidlc_api;
 GRANT SELECT ON terminal_audit TO aidlc_api;
 GRANT INSERT ON attempt TO aidlc_reconciler;
 GRANT UPDATE (sandbox_id, bound_at, phase, runner_started_at, runner_exit_code, close_reason, closed_at,
-              terminate_reason, outcome, final_published_sha, finished_at) ON attempt TO aidlc_reconciler;
+              terminate_reason, outcome, final_published_sha, finished_at, link_key_sha256) ON attempt TO aidlc_reconciler;
 GRANT UPDATE (published_sha) ON turn TO aidlc_reconciler;
 GRANT UPDATE (phase, phase_reason, terminal_at) ON task TO aidlc_reconciler;
 GRANT SELECT ON tenant, task, attempt, attach_ticket, terminal, terminal_lease, driver_lease TO aidlc_attach;

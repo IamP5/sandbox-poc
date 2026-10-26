@@ -431,11 +431,11 @@ def test_the_reconciler_hands_each_runner_its_own_proxy_port_and_the_broker_only
     from aidlc.dispatch.reconciler import RunnerEnv
 
     env = RunnerEnv("http://ingest", "http://gw", "http://git").for_attempt
-    claude_like = env("g", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION, stub_in_session=True).route.rule)
+    claude_like = env("g", "k", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION, stub_in_session=True).route.rule)
     assert claude_like["EGRESS_PROXY_URL"].endswith(":3129") and "BROKER_URL" not in claude_like
-    codex = env("g", AgentSpec(kind=AgentKind.CODEX, auth=AuthMode.SUBSCRIPTION).route.rule)
+    codex = env("g", "k", AgentSpec(kind=AgentKind.CODEX, auth=AuthMode.SUBSCRIPTION).route.rule)
     assert codex["EGRESS_PROXY_URL"].endswith(":3130") and codex["BROKER_URL"].startswith("https://credential-broker.")
-    stub = env("g", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION).route.rule)
+    stub = env("g", "k", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION).route.rule)
     assert "EGRESS_PROXY_URL" not in stub and "BROKER_CA_FILE" in stub
-    company = env("g", AgentSpec(kind=AgentKind.CLAUDE_CODE).route.rule)
+    company = env("g", "k", AgentSpec(kind=AgentKind.CLAUDE_CODE).route.rule)
     assert not {"EGRESS_PROXY_URL", "BROKER_URL"} & set(company)

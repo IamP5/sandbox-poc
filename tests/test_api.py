@@ -18,7 +18,7 @@ from aidlc.contracts import LIVE_CAPS, AgentKind, AgentSpec, AuthMode, Directive
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
 from aidlc.dispatch.domain import AttemptRef, CloseReason, EventRow, Outcome, OutcomeKind, TaskPhase, TaskSpec
-from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool
+from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool, link_key_sha256
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
 pytest_plugins = ["test_cp_pg"]
@@ -98,10 +98,16 @@ async def new_task(api, *, interactive: bool = True, headers=ACME, key: str = "o
     return response.json()["tasks"][0]
 
 
+def link_key(task_id: str, attempt_no: int = 1) -> str:
+    """The link key `bound` stores the hash of, as the reconciler does at StartRunner."""
+    return f"link-key-{task_id}-{attempt_no}"
+
+
 async def bound(rec: ReconcilerStore, task_id: str, attempt_no: int = 1, sandbox_id: str = "sb-1", start_sha: str | None = None) -> AttemptRef:
     ref = AttemptRef(task_id, attempt_no)
     await rec.insert_attempt(ref, start_sha)
     assert await rec.bind(ref, sandbox_id)
+    await rec.set_link_key(ref, link_key_sha256(link_key(task_id, attempt_no)))
     return ref
 
 
