@@ -455,17 +455,20 @@ class LiveSession(Session):
         for answer in dset.answers:
             self.broker.answer(answer)
         self.broker.set_rules(dset.rules)
-        for steer in dset.steers:
-            if steer.steer_id not in self.steered and steer.steer_id not in self.stashed:
-                self.stashed[steer.steer_id] = steer
-                self.steer_wake.set()
-        self.want(dset.settings)
+        self.stash_steers(dset.steers)
+        self.record_settings(dset.settings)
         if (code := await self.apply_turn(dset.turn)) is not None:
             return code
         await self.configure()
         return None
 
-    def want(self, settings: ApplySettings) -> None:
+    def stash_steers(self, steers: tuple[Steer, ...]) -> None:
+        for steer in steers:
+            if steer.steer_id not in self.steered and steer.steer_id not in self.stashed:
+                self.stashed[steer.steer_id] = steer
+                self.steer_wake.set()
+
+    def record_settings(self, settings: ApplySettings) -> None:
         assert self.broker
         if self.settings is not None and settings.rev <= self.settings.rev:
             return
@@ -658,14 +661,18 @@ class LiveSession(Session):
         assert self.driver
         while True:
             await self.driver.prompting.wait()
-            self.steer_wake.clear()
-            for steer in [s for s in self.stashed.values() if s.turn_no == n]:
-                del self.stashed[steer.steer_id]
-                self.steered.add(steer.steer_id)
-                if await self.driver.steer(steer.text):
-                    self.link.emit("user.message", UserMessage(source="steer", steer_id=steer.steer_id,
-                                                               actor=steer.actor, text=steer.text).model_dump(), n)
+            await self.send_stashed_steers(n)
             await self.steer_wake.wait()
+
+    async def send_stashed_steers(self, n: int) -> None:
+        assert self.driver
+        self.steer_wake.clear()
+        for steer in [s for s in self.stashed.values() if s.turn_no == n]:
+            del self.stashed[steer.steer_id]
+            self.steered.add(steer.steer_id)
+            if await self.driver.steer(steer.text):
+                self.link.emit("user.message", UserMessage(source="steer", steer_id=steer.steer_id,
+                                                           actor=steer.actor, text=steer.text).model_dump(), n)
 
 
 def clip_patch(patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Patch | None, str, TurnStatus]:
