@@ -25,6 +25,7 @@ from aidlc.contracts import (
     RunnerInput,
     RunTurn,
     SubscriptionProfile,
+    TurnBrief,
     TurnStatus,
 )
 
@@ -67,13 +68,17 @@ class TurnContext:
 
     @property
     def prompt(self) -> str:
-        parts: list[str] = []
-        if self.turn.history:
-            parts.append("Earlier turns of this task. Their changes are already in the working tree.")
-            parts += [f"Turn {b.turn_no}. Instruction: {b.instruction}\nOutcome: {b.summary}" for b in self.turn.history]
-            parts.append("Current instruction:")
-        parts += [self.turn.instruction, TASK_POINTER]
-        return "\n\n".join(parts)
+        return prompt_text(self.turn.instruction, self.turn.history)
+
+
+def prompt_text(instruction: str, history: tuple[TurnBrief, ...]) -> str:
+    parts: list[str] = []
+    if history:
+        parts.append("Earlier turns of this task. Their changes are already in the working tree.")
+        parts += [f"Turn {b.turn_no}. Instruction: {b.instruction}\nOutcome: {b.summary}" for b in history]
+        parts.append("Current instruction:")
+    parts += [instruction, TASK_POINTER]
+    return "\n\n".join(parts)
 
 
 @dataclass(frozen=True)
@@ -91,19 +96,19 @@ class AgentInfra(Exception):
     """The turn cannot start for a reason outside the agent (missing key, unreachable gateway)."""
 
 
-async def wait_for_gateway(ctx: TurnContext) -> None:
-    """Any HTTP answer counts as reachable; only connection errors for gateway_wait_s are infra."""
+async def wait_for_gateway(gateway: str, wait_s: float) -> None:
+    """Any HTTP answer counts as reachable; only connection errors for wait_s are infra."""
     loop = asyncio.get_running_loop()
-    give_up, delay = loop.time() + ctx.gateway_wait_s, 0.25
+    give_up, delay = loop.time() + wait_s, 0.25
     async with httpx.AsyncClient(timeout=10) as http:
         while True:
             try:
-                await http.get(f"{ctx.gateway}/healthz")
+                await http.get(f"{gateway}/healthz")
                 return
             except httpx.HTTPError:
                 pass
             if loop.time() + delay > give_up:
-                raise AgentInfra(f"gateway unreachable for {ctx.gateway_wait_s:.0f}s")
+                raise AgentInfra(f"gateway unreachable for {wait_s:.0f}s")
             await asyncio.sleep(delay)
             delay = min(delay * 2, 5.0)
 
@@ -140,7 +145,7 @@ class CliAdapter:
         which would read as timed_out, so the gateway is checked here first. A plan never uses the gateway.
         """
         if self.ctx.subscription is None:
-            await wait_for_gateway(self.ctx)
+            await wait_for_gateway(self.ctx.gateway, self.ctx.gateway_wait_s)
 
     def argv(self) -> list[str]:
         raise NotImplementedError
