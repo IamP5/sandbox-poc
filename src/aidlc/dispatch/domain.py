@@ -10,7 +10,21 @@
 
 Batch is not a second lifecycle: it is a task with interactive=False, whose policy is "close as soon
 as turn 1 is done, publish only if it succeeded". `decide` holds every rule the reconciler applies,
-`directive_for` every answer ingest gives the runner, and `admit` the cross-task rules.
+`directives_for` the whole desired state ingest pushes to the runner, `plan_command` what a person's
+command writes, and `admit` the cross-task rules.
+
+A live session adds rows with one writer each, and no second lifecycle: the live features project from rows.
+
+  Thing            Row                          Writer   Notes
+  queued message   turn                         API      a turn not yet handed out is the queue
+  interrupt        turn.interrupt_requested_at  API      bare interrupt: the session survives, the queue runs on
+  steer            steer; delivered_*           API; ingest  joins the running turn and its commit
+  pending request  permission_request           ingest   projected from request.opened / request.resolved
+  answer           permission_answer            API      one per request; the runner decides the outcome
+  allow rule       allow_rule                   API      a person's "allow always", kept across attempts
+  settings         task.settings, settings_rev  API      desired; attempt.settings_applied_rev (ingest) is applied
+  driver           driver_lease                 API      one person at a time sends, answers and configures
+  command receipt  live_command                 API      idempotency for every command, and the audit
 
 Subscription mode (AgentSpec.auth) adds an owner, and `authorize` is the only function that says who may
 do what to the task. Its runner reports `signed_in`; while that is false no turn is handed out. A turn
@@ -29,28 +43,56 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aidlc.contracts import (
     AgentKind,
     AgentSpec,
+    AllowRule,
+    Answer,
+    ApplySettings,
     AuthMode,
     Blocker,
     Checkpoint,
     Close,
     Connect,
     ContextFile,
+    Decision,
     Directive,
+    DirectiveSet,
     FinalReport,
     Interrupt,
+    LivePolicy,
+    LiveSettings,
+    OptionKind,
     Purpose,
     RepoRef,
+    RequestOpened,
+    RequestOption,
+    RequestResolved,
+    RunnerEvent,
     RunTurn,
+    SessionSettingsApplied,
+    Steer,
     Storage,
+    ToolKind,
     TurnBrief,
+    TurnDirective,
     TurnReport,
+    UserMessage,
     Wait,
+)
+from aidlc.live_protocol import (
+    AnswerRequest,
+    Command,
+    Configure,
+    InterruptTurn,
+    Release,
+    RequestFate,
+    Send,
+    TakeControl,
 )
 
 _ATTEMPT_NAME = re.compile(r"^t-([0-9a-z]{26})-a([1-9][0-9]?)$")
@@ -60,6 +102,7 @@ LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing fr
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives
 POLL_WAIT_S = 20  # how long ingest parks a long poll
+DRIVER_LEASE_S = 30  # renewed by each of the driver's commands, and every 10 s by any of their live sockets
 APP_ACTOR = "app"  # a service run with no person behind it, so never a subscription
 
 # --------------------------------------------------------------------------- identity
@@ -117,6 +160,7 @@ class TaskSpec(BaseModel):
     interactive: bool = False  # False = batch: close after turn 1, publish only if it succeeded
     limits: Limits = Limits()
     max_attempts: int | None = Field(None, ge=1, le=5)  # sandboxes per task; None = see attempts_allowed
+    live: LivePolicy = LivePolicy()
 
     @model_validator(mode="after")
     def _subscription_rules(self) -> TaskSpec:
@@ -138,6 +182,20 @@ class TaskSpec(BaseModel):
             raise ValueError(f"{kind} on a subscription is interactive only: nothing is stored to run unattended")
         if sub.storage is Storage.NONE and self.max_attempts not in (None, 1):
             raise ValueError(f"{kind} on a subscription runs one attempt: a retry would need a new sign-in")
+        return self
+
+    @model_validator(mode="after")
+    def _live_rules(self) -> TaskSpec:
+        mode = self.live.mode
+        if mode is None:
+            return self
+        if not self.interactive and mode != "auto":
+            raise ValueError("a batch task runs auto: nobody is there to answer")
+        caps = self.agent.live_caps
+        if caps is None:
+            raise ValueError(f"{self.agent.kind.value} on a subscription runs turn by turn: it has no live mode")
+        if mode not in caps.modes:
+            raise ValueError(f"{self.agent.kind.value} has no {mode} mode")
         return self
 
     @property
@@ -274,6 +332,7 @@ class TurnRow(BaseModel):
     interrupt: bool  # stop the running turn and run this one next
     created_at: datetime
     published_sha: str | None = None
+    interrupt_requested_at: datetime | None = None  # API, set once: a bare interrupt of this turn
 
 
 class TurnRunRow(BaseModel):
@@ -301,6 +360,58 @@ class TaskRow(BaseModel):
     resume_requested_at: datetime | None = None  # API, the owner's latest resume. Re-runs a blocked turn reported before it
 
 
+class SteerRow(BaseModel):
+    """API inserts; ingest stamps the delivery from the runner's user.message{source: steer}. A re-run of the turn
+    in a later attempt is a cold agent that never heard it, so delivery is per attempt."""
+
+    steer_id: str  # the command id
+    turn_no: int  # the turn running when the API accepted it; delivered only while that turn runs
+    text: str
+    actor: str
+    created_at: datetime
+    delivered_at: datetime | None = None
+    delivered_attempt: int | None = None  # the newest attempt it reached
+
+
+class PermissionRequestRow(BaseModel):
+    """Ingest: one per request.opened, closed by request.resolved, stamped with ingest's clock."""
+
+    attempt_no: int
+    request_id: str
+    kind: Literal["permission", "question"]
+    turn_no: int
+    title: str
+    tool_call_id: str | None = None
+    tool_kind: ToolKind | None = None
+    rule_prefix: str | None = None
+    options: tuple[RequestOption, ...] = ()
+    question_schema: dict | None = None
+    opened_at: datetime
+    deadline: datetime | None = None  # the runner denies it by itself here
+    resolved_at: datetime | None = None
+    resolution: RequestResolved | None = None
+
+
+class PermissionAnswerRow(BaseModel):
+    """API: a person's answer, one per request (the primary key), so a second answer loses at insert."""
+
+    attempt_no: int
+    request_id: str
+    answer_id: str  # the command id
+    decision: Decision
+    option_id: str | None = None
+    values: dict | None = None
+    reason: str = ""
+    actor: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DriverLease:
+    actor: str
+    until: datetime
+
+
 @dataclass(frozen=True)
 class TaskSnapshot:
     task: TaskRow
@@ -311,6 +422,9 @@ class TaskSnapshot:
     sandboxes: tuple[SandboxObservation, ...]  # every observed sandbox labelled with this task
     admitted: bool  # from `admit`: may the latest attempt claim a sandbox now
     controller_until: datetime | None = None  # terminal lease; a live controller counts as activity
+    driver_until: datetime | None = None  # driver lease; a live driver counts as activity too
+    last_command_at: datetime | None = None  # the newest accepted live command: answers, steers, settings, control
+    requests: tuple[PermissionRequestRow, ...] = ()  # the latest attempt's; waiting on a person pauses the turn clock
 
 
 # --------------------------------------------------------------------------- actions
@@ -469,6 +583,9 @@ class Act(StrEnum):
     READ = "read"  # state, events, patch, branch: company work product, events redacted in the sandbox
     REVOKE_SEAT = "revoke_seat"
     READ_AUDIT = "read_audit"  # a seat's credential audit, never values
+    ANSWER = "answer"  # answer a permission prompt or a question
+    CONFIGURE = "configure"  # switch the live agent's mode or model
+    DRIVE = "drive"  # hold the driver lease, which every live command but release needs
 
 
 class Who(StrEnum):
@@ -492,6 +609,9 @@ SUBSCRIPTION_RULES: Mapping[Act, Who] = MappingProxyType({
     Act.READ: Who.TENANT,
     Act.REVOKE_SEAT: Who.OWNER_OR_ADMIN,
     Act.READ_AUDIT: Who.OWNER_OR_ADMIN,
+    Act.ANSWER: Who.OWNER,
+    Act.CONFIGURE: Who.OWNER,
+    Act.DRIVE: Who.OWNER,
 })
 
 
@@ -721,7 +841,7 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
       I1 at most one bound attempt without an outcome per task (also a unique index), and only a bound
          sandbox ever holds a grant. Duplicates from a lost create response are inert and reaped.
       I2 a terminal task phase never changes; terminal tasks only get sandbox deletes.
-      I3 turns run strictly in turn_no order, one at a time per task (directive_for).
+      I3 turns run strictly in turn_no order, one at a time per task (directives_for).
       I4 SUCCEEDED only after every publishable checkpoint is published, in order.
       I5 cancel is hard and publishes nothing further; close is graceful and publishes the final snapshot.
     """
@@ -757,7 +877,7 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
     want = latest.terminate_reason
     if want is None and cancelled:
         want = TerminateReason.CANCELLED
-    if want is None and running is not None and running.started_at + timedelta(seconds=limits.turn_timeout_s) + TURN_GRACE < now:
+    if want is None and running is not None and turn_deadline(running, s.requests, limits.turn_timeout_s, now) + TURN_GRACE < now:
         want = TerminateReason.TURN_DEADLINE
     if want is None and session_end + CLOSE_GRACE < now:
         want = TerminateReason.SESSION_DEADLINE
@@ -788,7 +908,7 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
     closing = latest.close_reason is not None
     if not closing:
         why = _close_why(s, latest, running, pending, session_end, now)
-        # A graceful close waits for the running turn. A deadline interrupts it (directive_for does that).
+        # A graceful close waits for the running turn. A deadline interrupts it (directives_for does that).
         if why is not None and (running is None or why is CloseReason.DEADLINE):
             acts.append(RequestClose(latest.ref, why))
             closing = True
@@ -825,11 +945,12 @@ def _close_why(
 
 
 def last_activity(s: TaskSnapshot, latest: AttemptRow) -> datetime:
-    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a controller lease,
-    and a blocked turn's reset time, which may lie in the future: waiting for a limit to reset is not idling."""
+    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a terminal controller or
+    driver lease, a live command, and a blocked turn's reset time, which may lie in the future: waiting for a limit
+    to reset is not idling."""
     times = [t.created_at for t in s.turns]
     times += [r.received_at for r in s.turn_runs if r.received_at is not None]
-    times += [x for x in (latest.runner_ready_at, s.controller_until) if x is not None]
+    times += [x for x in (latest.runner_ready_at, s.controller_until, s.driver_until, s.last_command_at) if x is not None]
     if (blocked := blocked_run(latest.ref.attempt_no, s.turn_runs)) is not None and blocked.report.blocker.resets_at:
         times.append(blocked.report.blocker.resets_at)
     return max(times, default=latest.created_at)
@@ -876,6 +997,80 @@ class Handout:
     retry: bool = False
 
 
+@dataclass(frozen=True)
+class AttemptView:
+    """Everything directives_for reads about one attempt, loaded in one transaction by the runner's link."""
+
+    spec: TaskSpec
+    attempt: AttemptRow
+    turns: tuple[TurnRow, ...]
+    runs: tuple[TurnRunRow, ...]  # every attempt's
+    resume_requested_at: datetime | None
+    settings: LiveSettings  # task.settings
+    settings_rev: int = 0
+    rules: tuple[AllowRule, ...] = ()  # the task's
+    steers: tuple[SteerRow, ...] = ()  # the task's
+    requests: tuple[PermissionRequestRow, ...] = ()  # this attempt's
+    answers: tuple[PermissionAnswerRow, ...] = ()  # this attempt's
+
+
+def directives_for(view: AttemptView, current: int | None, *, now: datetime) -> tuple[DirectiveSet, Handout | None]:
+    """The attempt's whole desired state, and the hand-out ingest must record (if any).
+
+    `current` is the turn the runner says it is running (None = none). A projection of rows, never a policy of its
+    own: close and deadlines are decided by `decide`. The set carries the desired settings, every allow rule, the
+    answers to this attempt's open requests, the undelivered steers for the running turn, and the turn slot:
+    Interrupt, RunTurn or Close, or None (wait). A subscription attempt that is not signed in gets no new turn;
+    one it already runs is still re-sent.
+    """
+    n = view.attempt.ref.attempt_no
+    turn, handout = _turn_directive(view, current, now)
+    running = next((r for r in view.runs if r.attempt_no == n and r.report is None), None)
+    open_ids = {r.request_id for r in view.requests if r.attempt_no == n and r.resolved_at is None}
+    answers = tuple(
+        Answer(answer_id=a.answer_id, request_id=a.request_id, decision=a.decision, option_id=a.option_id,
+               values=a.values, reason=a.reason, actor=a.actor)
+        for a in view.answers if a.attempt_no == n and a.request_id in open_ids
+    )
+    steers = tuple(
+        Steer(steer_id=s.steer_id, turn_no=s.turn_no, text=s.text, actor=s.actor)
+        for s in sorted(view.steers, key=lambda s: s.created_at)
+        if running is not None and s.turn_no == running.turn_no and (s.delivered_attempt or 0) < n
+    )
+    dset = DirectiveSet(settings=ApplySettings(rev=view.settings_rev, settings=view.settings), rules=view.rules,
+                        answers=answers, steers=steers, turn=turn)
+    return dset, handout
+
+
+def _turn_directive(view: AttemptView, current: int | None, now: datetime) -> tuple[TurnDirective | None, Handout | None]:
+    spec, attempt, turns, runs = view.spec, view.attempt, view.turns, view.runs
+    done = {r.turn_no for r in runs if _finishes(r)}
+    mine = [r for r in runs if r.attempt_no == attempt.ref.attempt_no]
+    running = next((r for r in mine if r.report is None), None)
+    if running is not None:
+        turn = next(t for t in turns if t.turn_no == running.turn_no)
+        later_interrupt = any(t.interrupt and t.turn_no > running.turn_no for t in turns)
+        if attempt.close_reason is CloseReason.DEADLINE or later_interrupt or turn.interrupt_requested_at is not None:
+            return Interrupt(turn_no=running.turn_no), None
+        if current != running.turn_no:  # the runner lost it (restart, lost response): hand it out again
+            return _run(spec, turn, turns, runs, mine), None
+        return None, None
+    if attempt.close_reason is not None:
+        return Close(reason=attempt.close_reason.value), None
+    if spec.agent.auth is AuthMode.SUBSCRIPTION and not attempt.signed_in:
+        return None, None
+    if (blocked := blocked_run(attempt.ref.attempt_no, mine)) is not None:
+        if not unblocked(blocked, now, view.resume_requested_at):
+            return None, None
+        turn = next(t for t in turns if t.turn_no == blocked.turn_no)
+        return _run(spec, turn, turns, runs, mine), Handout(turn.turn_no, retry=True)
+    handed = {r.turn_no for r in mine}
+    nxt = next((t for t in turns if t.turn_no not in done and t.turn_no not in handed), None)
+    if nxt is None:
+        return None, None
+    return _run(spec, nxt, turns, runs, mine), Handout(nxt.turn_no)
+
+
 def directive_for(
     spec: TaskSpec,
     attempt: AttemptRow,
@@ -886,37 +1081,11 @@ def directive_for(
     now: datetime,
     resume_requested_at: datetime | None,
 ) -> tuple[Directive, Handout | None]:
-    """What the runner's poll gets, and the hand-out ingest must record (if any).
-
-    `runs` are every attempt's runs; `current` is the turn the runner says it is running (None = none).
-    A projection of rows, never a policy of its own: close and deadlines are decided by `decide`. A
-    subscription attempt that is not signed in gets no new turn; one it already runs is still re-sent.
-    """
-    done = {r.turn_no for r in runs if _finishes(r)}
-    mine = [r for r in runs if r.attempt_no == attempt.ref.attempt_no]
-    running = next((r for r in mine if r.report is None), None)
-    if running is not None:
-        later_interrupt = any(t.interrupt and t.turn_no > running.turn_no for t in turns)
-        if attempt.close_reason is CloseReason.DEADLINE or later_interrupt:
-            return Interrupt(turn_no=running.turn_no), None
-        if current != running.turn_no:  # the runner lost it (restart, lost response): hand it out again
-            turn = next(t for t in turns if t.turn_no == running.turn_no)
-            return _run(spec, turn, turns, runs, mine), None
-        return Wait(), None
-    if attempt.close_reason is not None:
-        return Close(reason=attempt.close_reason.value), None
-    if spec.agent.auth is AuthMode.SUBSCRIPTION and not attempt.signed_in:
-        return Wait(), None
-    if (blocked := blocked_run(attempt.ref.attempt_no, mine)) is not None:
-        if not unblocked(blocked, now, resume_requested_at):
-            return Wait(), None
-        turn = next(t for t in turns if t.turn_no == blocked.turn_no)
-        return _run(spec, turn, turns, runs, mine), Handout(turn.turn_no, retry=True)
-    handed = {r.turn_no for r in mine}
-    nxt = next((t for t in turns if t.turn_no not in done and t.turn_no not in handed), None)
-    if nxt is None:
-        return Wait(), None
-    return _run(spec, nxt, turns, runs, mine), Handout(nxt.turn_no)
+    """The long poll's answer: the turn slot of directives_for. Only store.poll calls it, until the link
+    replaces the long poll; delete it with that caller."""
+    view = AttemptView(spec, attempt, turns, runs, resume_requested_at, initial_settings(spec))
+    dset, handout = directives_for(view, current, now=now)
+    return dset.turn or Wait(), handout
 
 
 def _run(spec: TaskSpec, turn: TurnRow, turns: tuple[TurnRow, ...], runs: tuple[TurnRunRow, ...], mine: list[TurnRunRow]) -> RunTurn:
@@ -948,6 +1117,350 @@ def accepts_follow_up(spec: TaskSpec, phase: TaskPhase, cancel_requested: bool, 
 def grant_ttl_s(spec: TaskSpec) -> int:
     """Seconds from StartRunner until the grant expires: the session deadline plus slack."""
     return spec.limits.session_timeout_s + int(CLOSE_GRACE.total_seconds()) + 600
+
+
+# --------------------------------------------------------------------------- live sessions
+
+
+def live_policy(spec: TaskSpec) -> LivePolicy | None:
+    """RunnerInput.live, its mode resolved. None = the turn-by-turn CLI path: an enrollment, or an agent whose plan
+    keeps the CLI (subscription Claude)."""
+    if spec.purpose is Purpose.ENROLL or spec.agent.live_caps is None:
+        return None
+    return LivePolicy(mode=initial_settings(spec).mode, permission_timeout_s=spec.live.permission_timeout_s)
+
+
+def initial_settings(spec: TaskSpec) -> LiveSettings:
+    """task.settings at creation. Batch is auto, always: TaskSpec refuses anything else."""
+    return LiveSettings(mode=spec.live.mode or ("ask" if spec.interactive else "auto"), model=spec.agent.model)
+
+
+def turn_deadline(run: TurnRunRow, requests: Iterable[PermissionRequestRow], turn_timeout_s: int, now: datetime) -> datetime:
+    """The run's soft deadline. Its clock stops while the agent waits on a person: each of the run's requests adds
+    its wait, an open one up to now, none past its own deadline (the runner denies it there), and none before the
+    run started (an earlier try of a blocked turn). Overlapping waits count once."""
+    spans = sorted(
+        (max(r.opened_at, run.started_at), min(t for t in (r.resolved_at or now, r.deadline) if t is not None))
+        for r in requests
+        if (r.attempt_no, r.turn_no) == (run.attempt_no, run.turn_no)
+    )
+    paused, until = timedelta(), run.started_at
+    for start, end in spans:
+        start = max(start, until)
+        if end > start:
+            paused += end - start
+            until = end
+    return run.started_at + timedelta(seconds=turn_timeout_s) + paused
+
+
+def request_fate(req: PermissionRequestRow, answer: PermissionAnswerRow | None, attempt_live: bool) -> RequestFate:
+    """pending -> answered -> resolved, and pending or answered -> expired. Derived, never written: `expired` means
+    its attempt ended with the request open, so the agent that asked is gone and nothing can answer it. If the
+    re-run asks again, that is a new request with a new id."""
+    if req.resolved_at is not None:
+        return "resolved"
+    if not attempt_live:
+        return "expired"
+    return "pending" if answer is None else "answered"
+
+
+SteerFate = Literal["pending", "delivered", "missed"]
+
+
+def steer_fate(steer: SteerRow, runs: Iterable[TurnRunRow]) -> SteerFate:
+    """missed = its turn finished before the agent heard it. The client offers to send it as the next turn."""
+    if steer.delivered_at is not None:
+        return "delivered"
+    return "missed" if any(r.turn_no == steer.turn_no and _finishes(r) for r in runs) else "pending"
+
+
+def needs_of(requests: Iterable[PermissionRequestRow], answers: Iterable[PermissionAnswerRow],
+             live_attempt: int | None) -> Literal["answer"] | None:
+    """The task view's `needs`: the agent waits on a person, so a task list can show it with no live socket."""
+    by_request = {a.request_id: a for a in answers}
+    fates = (request_fate(r, by_request.get(r.request_id), r.attempt_no == live_attempt) for r in requests)
+    return "answer" if "pending" in fates else None
+
+
+def allow_rule_for(req: PermissionRequestRow) -> AllowRule | None:
+    """What an "allow always" answer to this request remembers. None = the runner named no rule for it."""
+    if req.tool_kind is None or req.rule_prefix is None:
+        return None
+    return AllowRule(tool_kind=req.tool_kind, title_prefix=req.rule_prefix)
+
+
+def terminal_control_allowed(driver: DriverLease | None, actor: Actor, now: datetime) -> bool:
+    """Control of the shared terminal follows the driver: dispatch-attach asks this at redeem. Viewers are never
+    affected."""
+    return driver is None or driver.until <= now or driver.actor == actor.id
+
+
+def acts_for(cmd: Command) -> tuple[Act, ...]:
+    """What `authorize` must allow for a command. Every command but release drives the agent."""
+    match cmd:
+        case Send(dispatch="interrupt") | InterruptTurn():
+            return (Act.DRIVE, Act.INTERRUPT)
+        case Send():
+            return (Act.DRIVE, Act.FOLLOW_UP)
+        case AnswerRequest():
+            return (Act.DRIVE, Act.ANSWER)
+        case Configure():
+            return (Act.DRIVE, Act.CONFIGURE)
+        case TakeControl():
+            return (Act.DRIVE, Act.TAKEOVER)
+        case Release():
+            return ()
+
+
+# What a command writes. The store applies them in order, in the transaction that inserts the receipt.
+
+
+@dataclass(frozen=True)
+class SetLease:
+    """Take or renew the driver lease. The store NOTIFYs driver_lease when the holder changes."""
+
+    actor: str
+    until: datetime
+
+
+@dataclass(frozen=True)
+class DropLease:
+    pass
+
+
+@dataclass(frozen=True)
+class InsertTurn:
+    text: str
+    interrupt: bool
+
+
+@dataclass(frozen=True)
+class InsertSteer:
+    turn_no: int
+    text: str
+
+
+@dataclass(frozen=True)
+class MarkInterrupt:
+    """Set turn.interrupt_requested_at once."""
+
+    turn_no: int
+
+
+@dataclass(frozen=True)
+class InsertAnswer:
+    attempt_no: int
+    request_id: str
+    decision: Decision
+    option_id: str | None
+    values: dict | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class InsertAllowRule:
+    rule: AllowRule
+
+
+@dataclass(frozen=True)
+class SetSettings:
+    """task.settings and settings_rev, compare-and-set on rev - 1."""
+
+    settings: LiveSettings
+    rev: int
+
+
+Effect = SetLease | DropLease | InsertTurn | InsertSteer | MarkInterrupt | InsertAnswer | InsertAllowRule | SetSettings
+
+
+@dataclass(frozen=True)
+class CommandContext:
+    """What plan_command reads, under the task row lock, so two commands never plan against the same state."""
+
+    spec: TaskSpec
+    phase: TaskPhase
+    cancel_requested: bool
+    close_requested: bool
+    closing: bool  # the live attempt has a close reason
+    settings: LiveSettings
+    settings_rev: int
+    lease: DriverLease | None
+    live_attempt: int | None  # the attempt without an outcome
+    running_turn: int | None  # the live attempt's outstanding turn
+    requests: tuple[PermissionRequestRow, ...] = ()  # at least the live attempt's, and the one an answer names
+    answers: tuple[PermissionAnswerRow, ...] = ()  # for those requests
+
+
+def plan_command(ctx: CommandContext, actor: Actor, cmd: Command, now: datetime) -> tuple[Effect, ...] | Denied:
+    """What a person's command writes, or why it is refused, the way `decide` says what the reconciler does.
+
+    Owner rules first, then the driver lease: a free or expired lease goes to the sender, the holder renews it, and
+    anyone else is not_driver unless they take control (TAKEOVER). A refused command writes nothing, the lease
+    included. Release drops the lease if the sender holds it, and is otherwise a no-op.
+    """
+    for act in acts_for(cmd):
+        if (denied := authorize(ctx.spec, actor, act)) is not None:
+            return denied
+    held = ctx.lease is not None and ctx.lease.until > now
+    mine = held and ctx.lease.actor == actor.id
+    if isinstance(cmd, Release):
+        return (DropLease(),) if mine else ()
+    if not ctx.spec.interactive:
+        return Denied("batch", "a batch task has nobody to drive it; watch it instead")
+    if ctx.phase.terminal:
+        return Denied("refused", f"task is {ctx.phase.value}")
+    if held and not mine and not isinstance(cmd, TakeControl):
+        return Denied("not_driver", f"{ctx.lease.actor} is driving; take control first")
+    planned = _plan(ctx, cmd)
+    if isinstance(planned, Denied):
+        return planned
+    return (SetLease(actor.id, now + timedelta(seconds=DRIVER_LEASE_S)), *planned)
+
+
+def _plan(ctx: CommandContext, cmd: Command) -> tuple[Effect, ...] | Denied:
+    refusal = accepts_follow_up(ctx.spec, ctx.phase, ctx.cancel_requested, ctx.close_requested, ctx.closing)
+    live = live_policy(ctx.spec) is not None
+    match cmd:
+        case Send(dispatch="steer"):
+            if ctx.running_turn is None:
+                return Denied("not_running", "nothing is running; send it as the next turn")
+            if not live or not ctx.spec.agent.live_caps.steer:
+                return Denied("steer_unsupported", f"{ctx.spec.agent.kind.value} cannot join a running turn here")
+            if refusal is not None:
+                return Denied("refused", refusal)
+            return (InsertSteer(ctx.running_turn, cmd.text),)
+        case Send():
+            if refusal is not None:
+                return Denied("refused", refusal)
+            return (InsertTurn(cmd.text, interrupt=cmd.dispatch == "interrupt"),)
+        case InterruptTurn():
+            if ctx.running_turn is None or cmd.turn_no not in (None, ctx.running_turn):
+                return Denied("not_running", f"turn {cmd.turn_no} is not running" if cmd.turn_no else "nothing is running")
+            return (MarkInterrupt(ctx.running_turn),)
+        case AnswerRequest():
+            return _plan_answer(ctx, cmd)
+        case Configure():
+            caps = ctx.spec.agent.live_caps
+            if not live or caps is None:
+                return Denied("unsupported", "this session runs turn by turn: it has no live agent to configure")
+            if cmd.mode is not None and cmd.mode not in caps.modes:
+                return Denied("unsupported", f"{ctx.spec.agent.kind.value} has no {cmd.mode} mode")
+            if cmd.model is not None and not caps.model_switch:
+                return Denied("unsupported", f"{ctx.spec.agent.kind.value} cannot switch models")
+            want = LiveSettings(mode=cmd.mode or ctx.settings.mode, model=cmd.model or ctx.settings.model)
+            return () if want == ctx.settings else (SetSettings(want, ctx.settings_rev + 1),)
+        case TakeControl():
+            return ()
+
+
+_DECISION_OF: Mapping[OptionKind, Decision] = MappingProxyType({
+    "allow_once": "allow_once", "allow_always": "allow_always", "reject_once": "deny", "reject_always": "deny",
+})
+_OPTIONS_FOR: Mapping[Decision, tuple[OptionKind, ...]] = MappingProxyType({
+    "allow_once": ("allow_once",), "allow_always": ("allow_always",), "deny": ("reject_once", "reject_always"),
+})
+
+
+def _plan_answer(ctx: CommandContext, cmd: AnswerRequest) -> tuple[Effect, ...] | Denied:
+    req = next((r for r in ctx.requests if r.request_id == cmd.request_id), None)
+    if req is None:
+        return Denied("unknown_request", f"no request {cmd.request_id}")
+    answer = next((a for a in ctx.answers if a.request_id == req.request_id), None)
+    fate = request_fate(req, answer, req.attempt_no == ctx.live_attempt)
+    if fate == "expired":
+        return Denied("expired", "the agent that asked is gone; the turn runs again in the next attempt")
+    if fate != "pending":
+        by = f" by {req.resolution.by}" if req.resolution is not None else ""
+        return Denied("already_answered", f"{req.request_id} was already answered{by}")
+    if req.kind == "question":
+        if cmd.decision not in ("answer", "deny"):
+            return Denied("bad_answer", "a question takes an answer or a deny")
+        decision, option_id = cmd.decision, None
+    elif cmd.option_id is not None:
+        option = next((o for o in req.options if o.option_id == cmd.option_id), None)
+        if option is None:
+            return Denied("bad_answer", f"{req.request_id} offers no option {cmd.option_id!r}")
+        decision, option_id = _DECISION_OF[option.kind], option.option_id
+    elif cmd.decision == "answer":
+        return Denied("bad_answer", "a permission prompt takes an option, not an answer")
+    else:
+        decision = cmd.decision
+        option = next((o for kind in _OPTIONS_FOR[decision] for o in req.options if o.kind == kind), None)
+        if option is None and decision != "deny":
+            return Denied("bad_answer", f"{req.request_id} offers no {decision} option")
+        option_id = option.option_id if option is not None else None
+    effects: list[Effect] = [InsertAnswer(req.attempt_no, req.request_id, decision, option_id, cmd.values, cmd.reason)]
+    if decision == "allow_always" and (rule := allow_rule_for(req)) is not None:
+        effects.append(InsertAllowRule(rule))
+    return tuple(effects)
+
+
+# What ingest writes beside the event rows, in the same transaction, so the projection never drifts from the log.
+
+
+@dataclass(frozen=True)
+class OpenRequest:
+    """INSERT .. ON CONFLICT DO NOTHING."""
+
+    row: PermissionRequestRow
+
+
+@dataclass(frozen=True)
+class ResolveRequest:
+    """UPDATE .. WHERE resolved_at IS NULL."""
+
+    request_id: str
+    resolved_at: datetime
+    resolution: RequestResolved
+
+
+@dataclass(frozen=True)
+class SteerDelivered:
+    """UPDATE .. WHERE delivered_attempt IS NULL OR delivered_attempt < attempt_no."""
+
+    steer_id: str
+    attempt_no: int
+    at: datetime
+
+
+@dataclass(frozen=True)
+class SettingsApplied:
+    """attempt.settings_applied_rev = GREATEST(settings_applied_rev, rev)."""
+
+    rev: int
+
+
+RowEffect = OpenRequest | ResolveRequest | SteerDelivered | SettingsApplied
+
+
+def ingest_effects(attempt_no: int, events: Iterable[RunnerEvent], now: datetime) -> list[RowEffect]:
+    """The rows a batch of runner events projects into. Every effect is a conditional write, so a replayed batch
+    changes nothing. Times are ingest's clock (`now`), the clock the turn_run rows use. Raises ValueError on a
+    payload that does not parse: the boundary refuses the batch."""
+    out: list[RowEffect] = []
+    for e in events:
+        match e.type:
+            case "request.opened":
+                if e.turn_no is None:
+                    raise ValueError("request.opened needs a turn_no")
+                p = RequestOpened.model_validate(e.data)
+                deadline = now + timedelta(seconds=p.timeout_s) if p.timeout_s is not None else None
+                out.append(OpenRequest(PermissionRequestRow(
+                    attempt_no=attempt_no, request_id=p.request_id, kind=p.kind, turn_no=e.turn_no, title=p.title,
+                    tool_call_id=p.tool_call_id, tool_kind=p.tool_kind, rule_prefix=p.rule_prefix, options=p.options,
+                    question_schema=p.question_schema, opened_at=now, deadline=deadline)))
+            case "request.resolved":
+                r = RequestResolved.model_validate(e.data)
+                out.append(ResolveRequest(r.request_id, now, r))
+            case "user.message":
+                m = UserMessage.model_validate(e.data)
+                if m.steer_id is not None:
+                    out.append(SteerDelivered(m.steer_id, attempt_no, now))
+            case "session.settings":
+                applied = SessionSettingsApplied.model_validate(e.data)
+                if applied.applied:
+                    out.append(SettingsApplied(applied.rev))
+    return out
 
 
 # --------------------------------------------------------------------------- read-side views

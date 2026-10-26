@@ -1,9 +1,13 @@
-"""Random crash histories against `decide` and `directive_for`, with a model of the world they drive.
+"""Random crash histories against `decide` and `directives_for`, with a model of the world they drive.
 
 Each tick the reconciler may crash after any action, and a sandbox create may land while its response is
 lost (so a later claim makes a duplicate). The fake runner pulls directives exactly as ingest serves them.
 Checks: one live attempt per task, grants only for bound sandboxes, no stray outlives the session, and
 every history converges to the right terminal phase with every checkpoint published in order.
+
+Live histories add people and the link: a turn marked [stub:ask] blocks its agent on a permission prompt,
+two people answer, steer, interrupt, switch modes and pass the driver lease through `plan_command`, and the
+runner's link drops events and acks, so ingest replays batches and the runner sees directive sets again.
 
 Subscription histories add the owner and the vendor: a turn marked [stub:limit] or [stub:401] ends blocked,
 a 401 also signs the runner out, and the owner signs in again and resumes. A fleet of tasks on one rotating
@@ -12,7 +16,7 @@ seat goes through the reconciler's own admission.
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 
 from hypothesis import given, settings
@@ -21,35 +25,59 @@ from hypothesis import strategies as st
 from aidlc.contracts import (
     AgentKind,
     AgentSpec,
+    AllowRule,
     AuthMode,
     Blocker,
     Close,
+    DirectiveSet,
     ExitCode,
     FinalReport,
     Interrupt,
+    LivePolicy,
     OutcomeDigest,
     Purpose,
     RepoRef,
+    RunnerEvent,
     RunTurn,
     TurnReport,
 )
 from aidlc.dispatch.domain import (
+    Actor,
     AttemptRef,
     AttemptRow,
+    AttemptView,
+    CommandContext,
     DeleteSandbox,
+    Denied,
+    DriverLease,
+    DropLease,
     EnsureSandbox,
     Finalize,
+    InsertAllowRule,
+    InsertAnswer,
     InsertAttempt,
+    InsertSteer,
+    InsertTurn,
     Limits,
+    MarkInterrupt,
+    OpenRequest,
+    PermissionAnswerRow,
+    PermissionRequestRow,
     ProbeRunner,
     Publish,
     RecordPhase,
     RequestClose,
+    ResolveRequest,
     SandboxObservation,
     SeatKey,
     SandboxPhase,
+    SetLease,
+    SetSettings,
     SetTaskPhase,
+    SettingsApplied,
     StartRunner,
+    SteerDelivered,
+    SteerRow,
     TaskPhase,
     TaskRow,
     TaskSnapshot,
@@ -58,10 +86,17 @@ from aidlc.dispatch.domain import (
     TurnRow,
     TurnRunRow,
     decide,
-    directive_for,
+    directives_for,
+    ingest_effects,
+    initial_settings,
+    needs_of,
+    outstanding_run,
+    plan_command,
+    request_fate,
     seat_of,
     task_blocker,
 )
+from aidlc.live_protocol import AnswerRequest, Command, Configure, InterruptTurn, Release, Send, TakeControl
 from aidlc.dispatch.reconciler import snapshots
 from aidlc.dispatch.store import LoadedTask
 from aidlc.seats import GrantFacts, Seat, SeatEvent, SeatState, Step, checkin, checkout, expire, next_state
@@ -71,18 +106,38 @@ T0 = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 OWNER = "u-17"
 OWNER_ACCOUNT = ("acct-FAKE-u-17", None, None)
 SUB = AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION)  # rotating, one live attempt per seat
+ALICE, BOB = Actor("alice"), Actor("bob")
+ASK_TITLE = "Run `npm test`"  # what a [stub:ask] turn asks to do; an allow-always answer remembers "Run `npm"
+
+
+@dataclass
+class FakeRunner:
+    """One runner daemon's live state. It keys every directive item by its identity, like the real one."""
+
+    turn: int | None = None
+    mode: str = "auto"
+    applied_rev: int = -1
+    rules: tuple[AllowRule, ...] = ()
+    asked: set[int] = field(default_factory=set)
+    open: dict[str, datetime] = field(default_factory=dict)  # request_id -> when it denies by itself
+    resolved: set[str] = field(default_factory=set)
+    steered: set[str] = field(default_factory=set)
+    seq: int = 0
+    unacked: list[RunnerEvent] = field(default_factory=list)
 
 
 class World:
     def __init__(self, rng: random.Random, interactive: bool, follow_ups: int, lose_sandbox_at: int | None,
                  *, agent: AgentSpec = AgentSpec(), markers: tuple[str, ...] = (), signin_after: int | None = 0,
                  limits: Limits = Limits(idle_timeout_s=60, session_timeout_s=3600), task_id: str = TASK,
-                 resets_in_s: tuple[int, ...] = (20, 60), owner_resumes: bool = True) -> None:
+                 resets_in_s: tuple[int, ...] = (20, 60), owner_resumes: bool = True, live: bool = False,
+                 permission_timeout_s: int | None = None, answer_p: float = 0.4, interrupts: bool = False) -> None:
         self.rng = rng
         self.now = T0
         sub = agent.auth is AuthMode.SUBSCRIPTION
         self.spec = TaskSpec(key="k", repo=RepoRef(name="demo"), instruction=self._instruction(1, markers), interactive=interactive,
-                             limits=limits, max_attempts=3, agent=agent, owner=OWNER if sub else "app")
+                             limits=limits, max_attempts=3, agent=agent, owner=OWNER if sub else "app",
+                             live=LivePolicy(permission_timeout_s=permission_timeout_s))
         self.task = TaskRow(task_id=task_id, run_id="r", tenant="acme", spec=self.spec, cancel_requested_at=None,
                             close_requested_at=None, phase=TaskPhase.QUEUED, phase_reason="", created_at=T0)
         self.attempts: list[AttemptRow] = []
@@ -102,7 +157,21 @@ class World:
         self.sandboxes: dict[str, SandboxObservation] = {}
         self.visible_at: dict[str, datetime] = {}  # the server's list lags a create by up to one tick
         self.granted: set[str] = set()
-        self.runner: dict[str, int | None] = {}  # sandbox_id -> turn it is running
+        self.runner: dict[str, FakeRunner] = {}  # sandbox_id -> its daemon
+        # live rows, each with the one writer the schema gives it: commands (API) or ingest_effects (ingest)
+        self.live = live
+        self.answer_p = answer_p
+        self.interrupts = interrupts
+        self.settings, self.settings_rev = initial_settings(self.spec), 0
+        self.steers: list[SteerRow] = []
+        self.requests: list[PermissionRequestRow] = []
+        self.answers: list[PermissionAnswerRow] = []
+        self.rules: list[AllowRule] = []
+        self.applied_rev: dict[int, int] = {}
+        self.lease: DriverLease | None = None
+        self.last_command_at: datetime | None = None
+        self.commands = 0
+        self.denials: list[str] = []
         self.follow_ups = follow_ups
         self.lose_sandbox_at = lose_sandbox_at
         self.ids = 0
@@ -124,7 +193,15 @@ class World:
             task=self.task, attempts=tuple(self.attempts), turns=tuple(self.turns), turn_runs=tuple(self.runs),
             final_report=self.finals.get(latest.ref.attempt_no) if latest else None,
             sandboxes=tuple(self.listed()), admitted=admitted,
+            driver_until=self.lease.until if self.lease else None, last_command_at=self.last_command_at,
+            requests=tuple(r for r in self.requests if latest and r.attempt_no == latest.ref.attempt_no),
         )
+
+    def view(self, a: AttemptRow) -> AttemptView:
+        n = a.ref.attempt_no
+        return AttemptView(self.spec, a, tuple(self.turns), tuple(self.runs), self.task.resume_requested_at, self.settings,
+                           self.settings_rev, tuple(self.rules), tuple(self.steers),
+                           tuple(r for r in self.requests if r.attempt_no == n), tuple(x for x in self.answers if x.attempt_no == n))
 
     def loaded(self) -> LoadedTask:
         latest = self.attempts[-1] if self.attempts else None
@@ -164,7 +241,7 @@ class World:
                 sid = self._attempt(ref.attempt_no).sandbox_id
                 assert sid is not None, "grant minted for an unbound attempt"
                 self.granted.add(sid)
-                self.runner.setdefault(sid, None)
+                self.runner.setdefault(sid, FakeRunner())
                 if self.rng.random() < crash_p:
                     return False
                 if self._attempt(ref.attempt_no).runner_started_at is None:
@@ -208,7 +285,7 @@ class World:
     # ---------------------------------------------------------------- runner and user side
 
     def runners_poll(self) -> None:
-        for sid, current in list(self.runner.items()):
+        for sid, rn in list(self.runner.items()):
             a = next((a for a in self.attempts if a.sandbox_id == sid), None)
             if a is None or a.outcome is not None:
                 continue
@@ -216,39 +293,219 @@ class World:
             if self.subscription and a.signed_in != self.signed_in:
                 self._set(a.ref.attempt_no, signed_in=self.signed_in, signed_in_changed_at=self.now)
             a = self._attempt(a.ref.attempt_no)
-            if current is not None:  # finish the turn it was running
-                self._report(a.ref.attempt_no, current, self._outcome(current))
-                self.runner[sid] = None
-                continue
-            directive, handed = directive_for(self.spec, a, tuple(self.turns), tuple(self.runs), current,
-                                              now=self.now, resume_requested_at=self.task.resume_requested_at)
-            if handed is not None and self.subscription:
-                assert a.signed_in, "a turn was handed out with nobody signed in"
-            if handed is not None and handed.retry:
-                i, row = next((i, r) for i, r in enumerate(self.runs)
-                              if r.attempt_no == a.ref.attempt_no and r.turn_no == handed.turn_no)
-                assert row.report is not None and row.report.status == "blocked", "re-handed a turn that was not blocked"
-                resumed = self.task.resume_requested_at is not None and self.task.resume_requested_at > row.received_at
-                assert resumed or self.now >= row.report.blocker.resets_at, "re-handed before resets_at without a resume"
-                self.runs[i] = row.model_copy(update={"report": None, "received_at": None, "started_at": self.now,
-                                                      "tries": row.tries + 1})
-                self.rehands += 1
-            elif handed is not None:
-                self.runs.append(TurnRunRow(turn_no=handed.turn_no, attempt_no=a.ref.attempt_no, started_at=self.now))
-            if isinstance(directive, RunTurn):
-                self.runner[sid] = directive.turn_no
-            elif isinstance(directive, Close):
+            dset, handed = directives_for(self.view(a), rn.turn, now=self.now)
+            if self.live:
+                self.apply_set(rn, dset)
+                if self.rng.random() < 0.2:  # the link reconnected and pushed the same set again
+                    assert self.apply_set(rn, dset) == 0, "a resent directive set did something"
+            if rn.turn is not None:
+                self.progress(a, rn, dset)
+            else:
+                self.idle(a, sid, rn, dset, handed)
+            self.ingest(a, rn)
+
+    def idle(self, a: AttemptRow, sid: str, rn: FakeRunner, dset: DirectiveSet, handed) -> None:
+        if handed is not None and self.subscription:
+            assert a.signed_in, "a turn was handed out with nobody signed in"
+        if handed is not None and handed.retry:
+            i, row = next((i, r) for i, r in enumerate(self.runs)
+                          if r.attempt_no == a.ref.attempt_no and r.turn_no == handed.turn_no)
+            assert row.report is not None and row.report.status == "blocked", "re-handed a turn that was not blocked"
+            resumed = self.task.resume_requested_at is not None and self.task.resume_requested_at > row.received_at
+            assert resumed or self.now >= row.report.blocker.resets_at, "re-handed before resets_at without a resume"
+            self.runs[i] = row.model_copy(update={"report": None, "received_at": None, "started_at": self.now,
+                                                  "tries": row.tries + 1})
+            self.rehands += 1
+        elif handed is not None:
+            self.runs.append(TurnRunRow(turn_no=handed.turn_no, attempt_no=a.ref.attempt_no, started_at=self.now))
+        match dset.turn:
+            case RunTurn(turn_no=no, instruction=text):
+                rn.turn = no
+                self.emit(rn, "user.message", {"source": "turn", "actor": "alice", "text": text}, no)
+            case Close():
                 self.finals[a.ref.attempt_no] = FinalReport(base_sha="b", patch="final",
                                                             digest=OutcomeDigest(exit_code=ExitCode.OK, status="closed"))
                 del self.runner[sid]
-            elif isinstance(directive, Interrupt):
-                raise AssertionError("no interrupts in these histories")
+            case Interrupt():
+                raise AssertionError("an interrupt for a turn nobody runs")
+
+    def progress(self, a: AttemptRow, rn: FakeRunner, dset: DirectiveSet) -> None:
+        """One poll of a running turn: finish it, or, live, ask a person first and wait for the answer."""
+        no = rn.turn
+        if self.live and dset.turn == Interrupt(turn_no=no):
+            return self.end_turn(a, rn, TurnReport(turn_no=no, status="interrupted", base_sha="b", patch=f"i{no}"))
+        instruction = next(t.instruction for t in self.turns if t.turn_no == no)
+        if self.live and "[stub:ask]" in instruction and no not in rn.asked:
+            rn.asked.add(no)
+            if rn.mode != "auto" and not any(r.matches("execute", ASK_TITLE) for r in rn.rules):
+                rid = f"r-{a.ref.attempt_no}-{no}"
+                timeout = self.spec.live.permission_timeout_s
+                rn.open[rid] = self.now + timedelta(seconds=timeout)
+                self.emit(rn, "request.opened", {
+                    "request_id": rid, "kind": "permission", "title": ASK_TITLE, "tool_kind": "execute",
+                    "rule_prefix": "Run `npm", "timeout_s": timeout,
+                    "options": [{"option_id": "y", "kind": "allow_once", "label": "Allow"},
+                                {"option_id": "yy", "kind": "allow_always", "label": "Always"},
+                                {"option_id": "n", "kind": "reject_once", "label": "Reject"}]}, no)
+                return None
+        for rid, deadline in list(rn.open.items()):
+            if self.now >= deadline:
+                self.resolve(rn, rid, {"outcome": "denied", "option_id": "n", "by": "timeout"})
+        if rn.open:
+            return None  # the agent waits on a person
+        return self.end_turn(a, rn, self._outcome(no))
+
+    def end_turn(self, a: AttemptRow, rn: FakeRunner, report: TurnReport) -> None:
+        for rid in list(rn.open):
+            self.resolve(rn, rid, {"outcome": "cancelled", "by": "turn_end"})
+        self._report(a.ref.attempt_no, report.turn_no, report)
+        rn.turn = None
+
+    def apply_set(self, rn: FakeRunner, dset: DirectiveSet) -> int:
+        """Apply the live items of one pushed set. Returns how many events that emitted."""
+        before = rn.seq
+        assert dset.settings.rev >= rn.applied_rev, "the desired settings rev went back"
+        if dset.settings.rev > rn.applied_rev:
+            rn.applied_rev, rn.mode = dset.settings.rev, dset.settings.settings.mode
+            self.emit(rn, "session.settings", {"rev": rn.applied_rev, "settings": dset.settings.settings.model_dump(),
+                                               "applied": True}, rn.turn)
+            if rn.mode == "auto":  # the policy runs again over what is open, and auto asks nobody
+                for rid in list(rn.open):
+                    self.resolve(rn, rid, {"outcome": "allowed", "option_id": "yy", "by": "policy"})
+        rn.rules = dset.rules
+        for answer in dset.answers:
+            assert answer.request_id in rn.open or answer.request_id in rn.resolved, "an answer to a request it never opened"
+            if answer.request_id in rn.open:
+                outcome = "denied" if answer.decision == "deny" else "allowed"
+                self.resolve(rn, answer.request_id, {"outcome": outcome, "option_id": answer.option_id, "by": "person",
+                                                     "answer_id": answer.answer_id, "actor": answer.actor})
+        for steer in dset.steers:
+            assert steer.turn_no == rn.turn, "a steer for a turn the runner is not running"
+            if steer.steer_id not in rn.steered:
+                rn.steered.add(steer.steer_id)
+                self.emit(rn, "user.message", {"source": "steer", "steer_id": steer.steer_id, "actor": steer.actor,
+                                               "text": steer.text}, rn.turn)
+        return rn.seq - before
+
+    def resolve(self, rn: FakeRunner, rid: str, how: dict) -> None:
+        assert rid not in rn.resolved, "a request resolved twice"
+        turn_no = int(rid.rsplit("-", 1)[1])
+        del rn.open[rid]
+        rn.resolved.add(rid)
+        self.emit(rn, "request.resolved", {"request_id": rid, **how}, turn_no)
+
+    def emit(self, rn: FakeRunner, type_: str, data: dict, turn_no: int | None) -> None:
+        rn.unacked.append(RunnerEvent(seq=rn.seq, ts=self.now.isoformat(), type=type_, turn_no=turn_no, data=data))
+        rn.seq += 1
+
+    def ingest(self, a: AttemptRow, rn: FakeRunner) -> None:
+        """The link up: a batch commits with its projection, or the link is down and the runner keeps its buffer.
+        A lost ack makes the runner send the same batch again, which must project to nothing new."""
+        if not rn.unacked or self.rng.random() < 0.15:
+            return
+        n = a.ref.attempt_no
+        for effect in ingest_effects(n, rn.unacked, self.now):
+            match effect:
+                case OpenRequest(row) if all(r.request_id != row.request_id for r in self.requests):
+                    self.requests.append(row)
+                case ResolveRequest(rid, at, resolution):
+                    self.requests = [r.model_copy(update={"resolved_at": at, "resolution": resolution})
+                                     if r.request_id == rid and r.resolved_at is None else r for r in self.requests]
+                case SteerDelivered(steer_id, attempt_no, at):
+                    self.steers = [x.model_copy(update={"delivered_at": at, "delivered_attempt": attempt_no})
+                                   if x.steer_id == steer_id and (x.delivered_attempt or 0) < attempt_no else x
+                                   for x in self.steers]
+                case SettingsApplied(rev):
+                    self.applied_rev[n] = max(self.applied_rev.get(n, -1), rev)
+        if self.rng.random() < 0.7:
+            rn.unacked = []
+
+    # ---------------------------------------------------------------- people, through plan_command
+
+    def live_attempt(self) -> AttemptRow | None:
+        latest = self.attempts[-1] if self.attempts else None
+        return latest if latest is not None and latest.outcome is None else None
+
+    def command(self, actor: Actor, cmd: Command):
+        """POST /commands: plan under the row lock, then apply every effect in one transaction."""
+        live = self.live_attempt()
+        snap = self.snapshot()
+        running = outstanding_run(snap) if live else None
+        ctx = CommandContext(
+            spec=self.spec, phase=self.task.phase, cancel_requested=False,
+            close_requested=self.task.close_requested_at is not None, closing=bool(live and live.close_reason),
+            settings=self.settings, settings_rev=self.settings_rev, lease=self.lease,
+            live_attempt=live.ref.attempt_no if live else None, running_turn=running.turn_no if running else None,
+            requests=tuple(self.requests), answers=tuple(self.answers))
+        result = plan_command(ctx, actor, cmd, self.now)
+        if isinstance(result, Denied):
+            self.denials.append(result.code)
+            if result.code == "not_driver":
+                assert self.lease.actor != actor.id and self.lease.until > self.now
+            return result
+        self.commands += 1
+        self.last_command_at = self.now
+        for effect in result:
+            match effect:
+                case SetLease(holder, until):
+                    self.lease = DriverLease(holder, until)
+                case DropLease():
+                    self.lease = None
+                case InsertTurn(text, interrupt):
+                    self.turns.append(TurnRow(turn_no=len(self.turns) + 1, instruction=text, actor=actor.id,
+                                              interrupt=interrupt, created_at=self.now))
+                case InsertSteer(turn_no, text):
+                    self.steers.append(SteerRow(steer_id=f"s{self.commands}", turn_no=turn_no, text=text, actor=actor.id,
+                                                created_at=self.now))
+                case MarkInterrupt(turn_no):
+                    self.turns = [t.model_copy(update={"interrupt_requested_at": self.now})
+                                  if t.turn_no == turn_no and t.interrupt_requested_at is None else t for t in self.turns]
+                case InsertAnswer(attempt_no, rid, decision, option_id, values, reason):
+                    assert all(x.request_id != rid for x in self.answers), "two answers to one request"
+                    self.answers.append(PermissionAnswerRow(attempt_no=attempt_no, request_id=rid, answer_id=f"c{self.commands}",
+                                                            decision=decision, option_id=option_id, values=values,
+                                                            reason=reason, actor=actor.id, created_at=self.now))
+                case InsertAllowRule(rule) if rule not in self.rules:
+                    self.rules.append(rule)
+                case SetSettings(settings, rev):
+                    assert rev == self.settings_rev + 1, "a settings write skipped a rev"
+                    self.settings, self.settings_rev = settings, rev
+        return result
+
+    def people(self) -> None:
+        live = self.live_attempt()
+        if not self.live or live is None:
+            return
+        rng = self.rng
+        driver = self.lease.actor if self.lease and self.lease.until > self.now else "alice"
+        anyone = rng.choice([ALICE, ALICE, BOB])
+        by_request = {x.request_id: x for x in self.answers}
+        for r in self.requests:
+            fate = request_fate(r, by_request.get(r.request_id), r.attempt_no == live.ref.attempt_no)
+            if fate == "pending" and rng.random() < self.answer_p:
+                self.command(anyone, AnswerRequest(request_id=r.request_id,
+                                                   decision=rng.choice(["allow_once", "allow_always", "deny"])))
+            elif fate == "expired" and rng.random() < 0.2:
+                denied = self.command(Actor(driver), AnswerRequest(request_id=r.request_id, decision="allow_once"))
+                assert isinstance(denied, Denied) and denied.code in ("expired", "batch"), denied
+        running = outstanding_run(self.snapshot())
+        if running is not None and rng.random() < 0.15:
+            self.command(anyone, Send(text="also handle refunds", dispatch="steer"))
+        if rng.random() < 0.1:
+            self.command(anyone, Configure(mode=rng.choice(["auto", "ask", "edits", "plan"])))
+        if self.interrupts and running is not None and rng.random() < 0.05:
+            self.command(anyone, InterruptTurn())
+        if rng.random() < 0.05:
+            self.command(BOB, TakeControl())
+        if rng.random() < 0.05:
+            self.command(rng.choice([ALICE, BOB]), Release())
 
     def _outcome(self, turn_no: int) -> TurnReport:
         """The vendor's answer to one run of a turn: refused while the turn has blocks left, else succeeded."""
         instruction = next(t.instruction for t in self.turns if t.turn_no == turn_no)
         if turn_no not in self.blocks_left:
-            self.blocks_left[turn_no] = self.rng.choice([1, 2]) if "[stub:" in instruction else 0
+            blocks = "[stub:limit]" in instruction or "[stub:401]" in instruction
+            self.blocks_left[turn_no] = self.rng.choice([1, 2]) if blocks else 0
         if self.blocks_left[turn_no] > 0:
             self.blocks_left[turn_no] -= 1
             if "[stub:401]" in instruction:
@@ -281,9 +538,15 @@ class World:
         done = {r.turn_no for r in self.runs if r.report and r.report.status != "blocked"}
         if self.spec.interactive and self.follow_ups and latest and latest.close_reason is None and len(done) == len(self.turns):
             no = len(self.turns) + 1
-            self.turns.append(TurnRow(turn_no=no, instruction=self._instruction(no, self.markers), actor=self.spec.owner,
-                                      interrupt=False, created_at=self.now))
-            self.follow_ups -= 1
+            text = self._instruction(no, self.markers)
+            if not self.live:
+                self.turns.append(TurnRow(turn_no=no, instruction=text, actor=self.spec.owner, interrupt=False, created_at=self.now))
+                self.follow_ups -= 1
+            else:
+                driver = self.lease.actor if self.lease and self.lease.until > self.now else "alice"
+                if not isinstance(self.command(Actor(driver), Send(text=text)), Denied):
+                    self.follow_ups -= 1
+        self.people()
 
     def chaos(self) -> None:
         if self.lose_sandbox_at is not None and self.ticks == self.lose_sandbox_at and self.attempts:
@@ -343,6 +606,38 @@ def test_every_crash_history_converges(seed, interactive, follow_ups, lose, cras
         assert cur.endswith(f"<{prev}"), "checkpoints published out of order"
     if interactive:
         assert w.attempts[-1].final_published_sha is not None
+
+
+@settings(max_examples=300, deadline=None)
+@given(seed=st.integers(0, 2**32), interactive=st.booleans(), follow_ups=st.integers(0, 3),
+       lose=st.one_of(st.none(), st.integers(2, 25)), crash_p=st.sampled_from([0.0, 0.1, 0.3]),
+       answer_p=st.sampled_from([0.0, 0.4]), interrupts=st.booleans())
+def test_live_histories_converge(seed, interactive, follow_ups, lose, crash_p, answer_p, interrupts):
+    """answer_p 0 is a person who closed the laptop: every prompt waits out its 120 s, twice the turn's own budget,
+    so these histories converge only because waiting on a person stops the turn clock."""
+    w = World(random.Random(seed), interactive, follow_ups, lose, markers=("[stub:ask]",), live=True,
+              limits=Limits(turn_timeout_s=60, idle_timeout_s=60, session_timeout_s=3600), permission_timeout_s=120,
+              answer_p=answer_p, interrupts=interrupts)
+    w.run_to_end(crash_p)
+    assert w.task.phase is TaskPhase.SUCCEEDED, (w.task, w.attempts, w.runs)
+    assert not w.sandboxes
+    finished = {r.turn_no: r.report.status for r in w.runs if r.report is not None and r.report.status != "infra"}
+    assert set(finished) == {t.turn_no for t in w.turns}, "a turn never finished"
+    published = [t for t in w.turns if t.published_sha]
+    assert {t.turn_no for t in published} == {n for n, status in finished.items() if status == "succeeded"}
+    for prev, cur in zip(published, published[1:]):
+        assert cur.published_sha.endswith(f"<{prev.published_sha}"), "checkpoints published out of order"
+    outcomes = {a.ref.attempt_no: a.outcome for a in w.attempts}
+    for r in w.requests:
+        assert request_fate(r, None, attempt_live=False) in ("resolved", "expired")
+        if outcomes[r.attempt_no].kind.value == "closed":
+            assert r.resolved_at is not None, "a cleanly closed attempt left a prompt open"
+    assert needs_of(w.requests, w.answers, None) is None
+    for steer in w.steers:
+        assert steer.delivered_attempt is None or any(r.turn_no == steer.turn_no and r.attempt_no == steer.delivered_attempt
+                                                      for r in w.runs), "a steer reached an attempt that never ran its turn"
+    if not interactive:
+        assert set(w.denials) <= {"batch"} and not w.requests and not w.answers, "batch runs auto and takes no command"
 
 
 def _assert_published_in_order(w: World) -> None:

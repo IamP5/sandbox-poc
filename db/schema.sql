@@ -1,13 +1,17 @@
 -- Column ownership is part of the design: each column has one writer process,
 -- enforced with one Postgres role per process.
---   aidlc_api         run, task (INSERT; UPDATE cancel_requested_at, close_requested_at, resume_requested_at),
---                     turn (INSERT), attach_ticket (INSERT), tenant_subscription, seat_consent (INSERT),
---                     deposit_ticket (INSERT), the revoke (seat_credential state and shred, credential_audit INSERT);
---                     ingest: event, attempt_report, turn_run,
---                     attempt (UPDATE runner_ready_at, runner_seen_at, signed_in, signed_in_changed_at only)
+--   aidlc_api         run, task (INSERT; UPDATE cancel_requested_at, close_requested_at, resume_requested_at,
+--                     settings, settings_rev), turn (INSERT; UPDATE interrupt_requested_at), attach_ticket (INSERT),
+--                     tenant_subscription, seat_consent (INSERT), deposit_ticket (INSERT),
+--                     the revoke (seat_credential state and shred, credential_audit INSERT),
+--                     live: steer (INSERT), permission_answer, allow_rule, driver_lease, live_command;
+--                     ingest: event, attempt_report, turn_run, permission_request,
+--                     steer (UPDATE delivered_at, delivered_attempt),
+--                     attempt (UPDATE runner_ready_at, runner_seen_at, signed_in, signed_in_changed_at,
+--                     settings_applied_rev, link_epoch only)
 --   aidlc_reconciler  attempt (all other columns), turn (UPDATE published_sha),
 --                     task (UPDATE phase, phase_reason, terminal_at)
---   aidlc_attach      terminal, terminal_lease, terminal_audit, attach_ticket (UPDATE used_at)
+--   aidlc_attach      terminal, terminal_lease, terminal_audit, attach_ticket (UPDATE used_at); reads driver_lease
 --   aidlc_broker      seat_credential, seat_lease, credential_audit (INSERT), deposit_ticket (UPDATE used_at)
 --   aidlc_keda        SELECT on keda_active_attempts only
 -- No role but aidlc_broker can read a sealed credential.
@@ -43,6 +47,8 @@ CREATE TABLE task (
   cancel_requested_at timestamptz,        -- api, set once. Hard stop
   close_requested_at  timestamptz,        -- api, set once. Graceful
   resume_requested_at timestamptz,        -- api, the owner's latest resume: re-runs a blocked turn reported before it
+  settings            jsonb NOT NULL DEFAULT '{"mode": "auto"}',  -- api: LiveSettings the person wants, set at create
+  settings_rev        int   NOT NULL DEFAULT 0,  -- api: bumped by every settings change
   phase               text NOT NULL DEFAULT 'queued',  -- reconciler
   phase_reason        text NOT NULL DEFAULT '',
   terminal_at         timestamptz,
@@ -66,6 +72,8 @@ CREATE TABLE attempt (
   runner_seen_at      timestamptz,         -- ingest, every poll (heartbeat)
   signed_in           bool NOT NULL DEFAULT false,  -- ingest, subscription: the runner's report on every poll
   signed_in_changed_at timestamptz,        -- ingest, when signed_in last flipped
+  settings_applied_rev int NOT NULL DEFAULT -1,  -- ingest: GREATEST of the runner's session.settings{applied} revs
+  link_epoch          int  NOT NULL DEFAULT 0,  -- ingest: bumped by each runner link; an older link closes 4409
   close_reason        text,                -- set once: user | idle | deadline | batch_done | signin_timeout
   closed_at           timestamptz,
   terminate_reason    text,                -- set once, before a hard delete
@@ -93,6 +101,7 @@ CREATE TABLE turn (
   instruction     text NOT NULL,
   actor           text NOT NULL,           -- "app" for turn 1, else the app's user id
   interrupt       bool NOT NULL DEFAULT false,  -- stop the running turn and run this one next
+  interrupt_requested_at timestamptz,      -- api, set once: a bare interrupt of this turn
   idempotency_key text NOT NULL,
   created_at      timestamptz NOT NULL DEFAULT now(),
   published_sha   text,                    -- reconciler, set once: commit for this turn's checkpoint
@@ -123,6 +132,96 @@ CREATE TABLE event (                      -- ingest, append-only
   type        text NOT NULL,
   data        jsonb NOT NULL,
   UNIQUE (task_id, attempt_no, seq)       -- ON CONFLICT DO NOTHING: batch retries are free
+);
+
+-- Live sessions ------------------------------------------------------------------------------------------
+
+-- A message for the running turn. Not a turn: it lands in that turn's commit. Delivery is per attempt, because
+-- a re-run of the turn in a later attempt is a cold agent that never heard it.
+CREATE TABLE steer (                       -- api INSERT, ingest UPDATE delivered_*
+  task_id           text NOT NULL,
+  steer_id          text NOT NULL,         -- the command id
+  turn_no           int  NOT NULL,         -- running when accepted; delivered only while it runs
+  text              text NOT NULL,
+  actor             text NOT NULL,
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  delivered_at      timestamptz,
+  delivered_attempt int,                   -- the newest attempt it reached
+  PRIMARY KEY (task_id, steer_id),
+  FOREIGN KEY (task_id, turn_no) REFERENCES turn
+);
+
+-- What the agent waits on a person for: a projection of request.opened / request.resolved, written in the same
+-- transaction as those event rows. Pending, answered and expired are derived (domain.request_fate), never stored.
+CREATE TABLE permission_request (          -- ingest
+  task_id         text NOT NULL,
+  request_id      text NOT NULL,           -- runner-minted, unique within the task
+  attempt_no      int  NOT NULL,
+  turn_no         int  NOT NULL,
+  kind            text NOT NULL CHECK (kind IN ('permission', 'question')),
+  title           text NOT NULL,
+  tool_call_id    text,
+  tool_kind       text,                    -- with rule_prefix, what an "allow always" answer remembers
+  rule_prefix     text,
+  options         jsonb NOT NULL DEFAULT '[]',
+  question_schema jsonb,
+  opened_at       timestamptz NOT NULL,    -- ingest's clock, like turn_run.started_at
+  deadline        timestamptz,             -- the runner denies it by itself here
+  resolved_at     timestamptz,             -- set once
+  resolution      jsonb,                   -- RequestResolved: outcome, by, answer_id, actor
+  PRIMARY KEY (task_id, request_id),
+  FOREIGN KEY (task_id, attempt_no) REFERENCES attempt
+);
+CREATE INDEX permission_request_open ON permission_request (task_id) WHERE resolved_at IS NULL;
+
+-- A person's answer. The request is the key, so of two tabs answering at once the first insert wins and the
+-- second gets already_answered. The runner decides the outcome; this row is the person's intent.
+CREATE TABLE permission_answer (           -- api, append-only
+  task_id    text NOT NULL,
+  request_id text NOT NULL,
+  attempt_no int  NOT NULL,
+  answer_id  text NOT NULL,                -- the command id
+  decision   text NOT NULL CHECK (decision IN ('allow_once', 'allow_always', 'deny', 'answer')),
+  option_id  text,                         -- the agent's option the API picked
+  answer_values jsonb,                     -- a question's values, typed by a person and not redacted
+  reason     text NOT NULL DEFAULT '',
+  actor      text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (task_id, request_id),
+  UNIQUE (task_id, answer_id),
+  FOREIGN KEY (task_id, request_id) REFERENCES permission_request
+);
+
+-- A person's "allow always", kept for the task so a retried attempt does not ask again.
+CREATE TABLE allow_rule (                  -- api, append-only
+  task_id      text NOT NULL REFERENCES task,
+  tool_kind    text NOT NULL,
+  title_prefix text NOT NULL,
+  answer_id    text NOT NULL,              -- the answer that made it
+  actor        text NOT NULL,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (task_id, tool_kind, title_prefix)
+);
+
+-- One person drives a task at a time. Per person, not per socket: the driver's own tabs and local clients share
+-- it. Control of the terminal follows it (attach reads it); terminal_lease stays per PTY connection.
+CREATE TABLE driver_lease (                -- api
+  task_id     text PRIMARY KEY REFERENCES task,
+  actor       text NOT NULL,
+  lease_until timestamptz NOT NULL
+);
+
+-- Every command a person sent, accepted or refused: the idempotency receipt and the audit. A command's text is in
+-- turn or steer, not repeated here.
+CREATE TABLE live_command (                -- api, append-only
+  task_id     text NOT NULL REFERENCES task,
+  command_id  text NOT NULL,               -- client ULID
+  actor       text NOT NULL,
+  client_id   text,                        -- which tab or local client
+  kind        text NOT NULL,               -- send | answer | interrupt | configure | take_control | release
+  receipt     jsonb NOT NULL,              -- Receipt, returned verbatim on a resend
+  received_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (task_id, command_id)
 );
 
 -- Terminal attach -----------------------------------------------------------------------------------------
@@ -254,8 +353,12 @@ CREATE VIEW keda_active_attempts AS
 --   task_changed    api (run, cancel, close, turn), ingest (turn report, final report, ready) -> reconciler wakes
 --   task_status     reconciler, after a phase change            -> SSE pushes a state snapshot
 --   task_events     ingest, after event insert                  -> SSE pushes new events
---   attempt_inbox   api (turn), reconciler (close, publish)     -> ingest answers parked long polls
+--   attempt_inbox   api (turn, any live command), reconciler (close, publish), ingest (a projected row changed)
+--                                                                -> ingest answers parked long polls, links recompute
 --   terminal_lease  attach, after a takeover                     -> the evicted connection closes at once
+--   task_live       ingest, per Delta; payload "<task_id> <attempt_no> <json>", at most 7 KB -> client sockets
+--   driver_lease    api, after the lease changes hands           -> client sockets (control frame), attach evicts
+--                                                                   the old holder's terminal controller
 
 DO $$ BEGIN
   CREATE ROLE aidlc_api LOGIN;
@@ -273,11 +376,18 @@ DO $$ BEGIN
   CREATE ROLE aidlc_broker LOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
-GRANT SELECT ON tenant, run, task, attempt, attempt_report, turn, turn_run, event, terminal_lease
+GRANT SELECT ON tenant, run, task, attempt, attempt_report, turn, turn_run, event, terminal_lease,
+  steer, permission_request, permission_answer, allow_rule, driver_lease, live_command
   TO aidlc_api, aidlc_reconciler;
 GRANT INSERT ON run, task, turn, attach_ticket TO aidlc_api;
-GRANT UPDATE (cancel_requested_at, close_requested_at, resume_requested_at) ON task TO aidlc_api;
-GRANT UPDATE (runner_ready_at, runner_seen_at, signed_in, signed_in_changed_at) ON attempt TO aidlc_api;
+GRANT UPDATE (cancel_requested_at, close_requested_at, resume_requested_at, settings, settings_rev) ON task TO aidlc_api;
+GRANT UPDATE (interrupt_requested_at) ON turn TO aidlc_api;
+GRANT UPDATE (runner_ready_at, runner_seen_at, signed_in, signed_in_changed_at, settings_applied_rev, link_epoch)
+  ON attempt TO aidlc_api;
+GRANT INSERT, UPDATE (delivered_at, delivered_attempt) ON steer TO aidlc_api;
+GRANT INSERT, UPDATE (resolved_at, resolution) ON permission_request TO aidlc_api;
+GRANT INSERT ON permission_answer, allow_rule, live_command TO aidlc_api;
+GRANT INSERT, UPDATE, DELETE ON driver_lease TO aidlc_api;
 GRANT INSERT, UPDATE ON attempt_report, turn_run TO aidlc_api;
 GRANT INSERT ON event TO aidlc_api;
 GRANT USAGE ON SEQUENCE event_id_seq TO aidlc_api;
@@ -287,7 +397,7 @@ GRANT UPDATE (sandbox_id, bound_at, phase, runner_started_at, runner_exit_code, 
               terminate_reason, outcome, final_published_sha, finished_at) ON attempt TO aidlc_reconciler;
 GRANT UPDATE (published_sha) ON turn TO aidlc_reconciler;
 GRANT UPDATE (phase, phase_reason, terminal_at) ON task TO aidlc_reconciler;
-GRANT SELECT ON tenant, task, attempt, attach_ticket, terminal, terminal_lease TO aidlc_attach;
+GRANT SELECT ON tenant, task, attempt, attach_ticket, terminal, terminal_lease, driver_lease TO aidlc_attach;
 GRANT UPDATE (used_at) ON attach_ticket TO aidlc_attach;
 GRANT INSERT, UPDATE, DELETE ON terminal, terminal_lease TO aidlc_attach;
 GRANT INSERT ON terminal_audit TO aidlc_attach;
