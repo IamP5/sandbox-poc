@@ -8,7 +8,7 @@ import logging
 import httpx
 from pydantic import BaseModel
 
-from aidlc.contracts import GRANT_HEADER, FinalReport, RunnerInput, TurnReport
+from aidlc.contracts import GRANT_HEADER, LINK_KEY_HEADER, FinalReport, RunnerInput, TurnReport
 
 log = logging.getLogger("aidlc.runner")
 
@@ -39,13 +39,14 @@ def _clip(value: object) -> object:
 
 
 class Ingest:
-    """Client for the attempt's ingest endpoints. The grant is the only credential."""
+    """Client for the attempt's ingest endpoints. Every call carries the grant and the link key: the agent holds
+    the grant too, so the grant alone could forge a report."""
 
     def __init__(self, http: httpx.AsyncClient, base_url: str, task_id: str, attempt_no: int, grant: str,
-                 retry_s: float = 300) -> None:
+                 link_key: str, retry_s: float = 300) -> None:
         self._http = http
         self._base = f"{base_url.rstrip('/')}/internal/v1/attempts/{task_id}/{attempt_no}"
-        self._headers = {GRANT_HEADER: f"Bearer {grant}"}
+        self._headers = {GRANT_HEADER: f"Bearer {grant}", LINK_KEY_HEADER: link_key}
         self.retry_s = retry_s
 
     async def _call(self, method: str, path: str, *, within_s: float | None = None, body: BaseModel | dict | None = None,

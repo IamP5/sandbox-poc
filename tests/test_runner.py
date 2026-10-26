@@ -16,11 +16,12 @@ from pathlib import Path
 
 import pytest
 import uvicorn
-from fastapi import Body, FastAPI, Header, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter
 
 from aidlc.contracts import (
     LINK_GONE,
+    LINK_KEY_HEADER,
     SUBSCRIPTIONS,
     Ack,
     AgentKind,
@@ -49,6 +50,7 @@ PRIV, _PUB = new_keypair()
 TASK_ID = "01JBX3ORDERS"
 GRANT = sign(AttemptGrant(task_id=TASK_ID, attempt_no=1, sandbox_id="sb-1", tenant="acme", agent=AgentKind.STUB,
                           max_budget_usd=5, exp=int(time.time()) + 3600), PRIV)
+LINK_KEY = "link-key-0123456789abcdef"
 BASE = f"/internal/v1/attempts/{TASK_ID}/1"
 WAIT = {"kind": "wait"}
 GONE = object()
@@ -102,26 +104,28 @@ class FakeIngest:
         fake = self
         app = FastAPI()
 
-        def seen(authorization: str | None) -> None:
+        def seen(headers) -> None:
+            """Ingest refuses a call without the runner's link key, as the real one does."""
             fake.requests += 1
-            if authorization != f"Bearer {GRANT}":
+            if headers.get("authorization") != f"Bearer {GRANT}" or headers.get(LINK_KEY_HEADER) != LINK_KEY:
                 fake.bad_auth += 1
+                raise HTTPException(401, "grant and link key required")
 
         @app.get(f"{BASE}/input")
-        def get_input(authorization: str | None = Header(None)) -> dict:
-            seen(authorization)
+        def get_input(request: Request) -> dict:
+            seen(request.headers)
             return fake.inp
 
         @app.put(f"{BASE}/report")
-        def put_final(body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
-            seen(authorization)
+        def put_final(request: Request, body: dict = Body(...)) -> dict:
+            seen(request.headers)
             assert fake.final is None, "FinalReport is sent once"
             fake.final = FinalReport.model_validate(body)
             return {}
 
         @app.put(BASE + "/turns/{turn_no}/report")
-        def put_turn(turn_no: int, body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
-            seen(authorization)
+        def put_turn(turn_no: int, request: Request, body: dict = Body(...)) -> dict:
+            seen(request.headers)
             report = TurnReport.model_validate(body)
             assert report.turn_no == turn_no
             fake.turns[turn_no] = report
@@ -129,7 +133,7 @@ class FakeIngest:
 
         @app.websocket(f"{BASE}/link")
         async def link(ws: WebSocket) -> None:
-            seen(ws.headers.get("authorization"))
+            seen(ws.headers)
             await ws.accept()
             await fake.serve(ws)
 
@@ -263,7 +267,7 @@ class Harness:
             grant=GRANT, ingest_url=self.ingest.url, gateway_url=gateway.url, git_url=git_url, egress_proxy_url=None,
             home=tmp_path / "home", workspace=tmp_path / "repo", runner_dir=tmp_path / "runner",
             path=path or os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5, ingest_retry_s=3,
-            broker_url=broker.url if broker else None, seat_tick_s=0.2,
+            broker_url=broker.url if broker else None, seat_tick_s=0.2, link_key=LINK_KEY,
         )
         self.ingest.workspace = self.cfg.workspace
 
@@ -431,7 +435,7 @@ def test_sigterm_stops_agent_and_records_143(tmp_path, git_url, gateway):
     env = {
         "PATH": os.environ["PATH"], "AIDLC_GRANT": GRANT, "INGEST_URL": ingest.url, "GATEWAY_URL": gateway.url,
         "GIT_URL": git_url, "HOME": str(tmp_path / "home"), "WORKSPACE": str(tmp_path / "repo"),
-        "AIDLC_RUNNER_DIR": str(runner_dir),
+        "AIDLC_RUNNER_DIR": str(runner_dir), "AIDLC_LINK_KEY": LINK_KEY,
     }
 
     def status() -> dict:

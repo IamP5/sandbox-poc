@@ -30,6 +30,7 @@ from test_api import (  # noqa: F401 - fixtures
     listening,
     new_task,
     rec,
+    runner_headers,
     sub_task,
     turn_report,
     websocket_session,
@@ -60,12 +61,11 @@ def link_path(task_id: str, attempt_no: int = 1) -> str:
 
 @asynccontextmanager
 async def linked(link_url: str, task_id: str, attempt_no: int = 1, **hello):
-    runner = await LinkRunner.connect(link_url + link_path(task_id, attempt_no), grant(task_id, attempt_no),
-                                      link_key(task_id, attempt_no), **hello)
+    link = await LinkRunner.connect(link_url + link_path(task_id, attempt_no), runner_headers(task_id, attempt_no), **hello)
     try:
-        yield runner
+        yield link
     finally:
-        await runner.close()
+        await link.close()
 
 
 @asynccontextmanager
@@ -79,10 +79,6 @@ async def live_world(api_pool, gateway, database):
 # --------------------------------------------------------------------------- the link: upgrade and hello
 
 
-def link_headers(task_id: str, attempt_no: int = 1, key: str | None = None) -> dict[str, str]:
-    return {**grant(task_id, attempt_no), LINK_KEY_HEADER: link_key(task_id, attempt_no) if key is None else key}
-
-
 async def test_the_link_upgrade_checks_the_grant_the_link_key_and_that_the_attempt_is_live(link_url, api, rec):
     task = await new_task(api)
     other = await new_task(api, key="other")
@@ -91,14 +87,14 @@ async def test_the_link_upgrade_checks_the_grant_the_link_key_and_that_the_attem
     assert await upgrade_status(url, {}) == 401
     assert await upgrade_status(url, {"Authorization": "Bearer garbage", LINK_KEY_HEADER: link_key(task["id"])}) == 401
     assert await upgrade_status(url, {**grant(task["id"], key=OTHER_PRIVATE), LINK_KEY_HEADER: link_key(task["id"])}) == 401
-    assert await upgrade_status(url, link_headers(other["id"])) == 403
-    assert await upgrade_status(link_url + link_path(task["id"], 2), link_headers(task["id"], 2)) == 404
+    assert await upgrade_status(url, runner_headers(other["id"])) == 403
+    assert await upgrade_status(link_url + link_path(task["id"], 2), runner_headers(task["id"], 2)) == 404
     assert await upgrade_status(url, grant(task["id"])) == 401, "the grant alone, which the agent holds, is not enough"
-    assert await upgrade_status(url, link_headers(task["id"], key="guessed")) == 401
-    assert await upgrade_status(url, link_headers(task["id"], key=link_key(other["id"]))) == 401
-    assert await upgrade_status(url, link_headers(task["id"])) == 101
+    assert await upgrade_status(url, runner_headers(task["id"], link="guessed")) == 401
+    assert await upgrade_status(url, runner_headers(task["id"], link=link_key(other["id"]))) == 401
+    assert await upgrade_status(url, runner_headers(task["id"])) == 101
     await rec.finalize(ref, Outcome(kind=OutcomeKind.LOST))
-    assert await upgrade_status(url, link_headers(task["id"])) == 410
+    assert await upgrade_status(url, runner_headers(task["id"])) == 410
 
 
 async def test_the_agent_holding_the_grant_cannot_supersede_the_runners_link(link_url, api, rec):
@@ -113,7 +109,7 @@ async def test_the_agent_holding_the_grant_cannot_supersede_the_runners_link(lin
 async def test_the_runner_says_hello_first(link_url, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    ws = await websockets.connect(link_url + link_path(task["id"]), additional_headers=link_headers(task["id"]))
+    ws = await websockets.connect(link_url + link_path(task["id"]), additional_headers=runner_headers(task["id"]))
     await ws.send(LinkState(current=None, ready=True).model_dump_json())
     with pytest.raises(websockets.ConnectionClosed):
         await asyncio.wait_for(ws.recv(), 5)
@@ -266,7 +262,7 @@ async def test_a_follow_up_is_pushed_without_asking(api_pool, gateway, database,
         assert (await runner.directives()).turn.turn_no == 1
         await runner.send(LinkState(current=1, ready=True))
         assert (await runner.directives()).turn is None
-        put = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(1), headers=grant(task["id"]))
+        put = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(1), headers=runner_headers(task["id"]))
         assert put.status_code == 204
         added = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second"},
                                headers={**ACME, "Idempotency-Key": "t2"})

@@ -753,15 +753,16 @@ async def attempt(cfg: Config) -> int:
     # trust_env=False: a pool's HTTPS_PROXY is for the vendor CLI, never for ingest or the broker.
     async with httpx.AsyncClient(timeout=30, trust_env=False) as http, \
             httpx.AsyncClient(timeout=30, trust_env=False, verify=cfg.broker_ca or True) as broker_http:
-        ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.ingest_retry_s)
+        ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.link_key,
+                        cfg.ingest_retry_s)
         redactor = Redactor()
         # Both reach the agent's env or the runner's, and the live path publishes tool input and output.
         redactor.learn({GRANT_ENV: cfg.grant, LINK_KEY_ENV: cfg.link_key})
         link: Link | None = None
         try:
             inp = await ingest.get_input()
-            link = Link(cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, redactor.scrub, cfg.ingest_retry_s,
-                        link_key=cfg.link_key)
+            link = Link(cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.link_key, redactor.scrub,
+                        cfg.ingest_retry_s)
             link.start()
             session = Session(cfg, ingest, link, redactor) if inp.live is None else LiveSession(cfg, ingest, link, redactor)
             session.inp = inp

@@ -936,8 +936,9 @@ def build_ingest_app(deps: Deps) -> FastAPI:
     store = deps.store
     app.get("/healthz")(_healthz(deps))
 
-    async def grant_for(conn: HTTPConnection, task_id: str, attempt_no: int) -> AttemptGrant:
-        """Verify the grant, then require the attempt to be the task's live one (410 for a zombie)."""
+    async def runner_for(conn: HTTPConnection, task_id: str, attempt_no: int) -> AttemptGrant:
+        """Verify the grant, require the attempt to be the task's live one (410 for a zombie), then the link key.
+        The agent holds the grant too, as its gateway bearer; only the runner holds the link key."""
         scheme, _, token = conn.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise HTTPException(401, "grant required")
@@ -953,22 +954,21 @@ def build_ingest_app(deps: Deps) -> FastAPI:
             raise HTTPException(404, "unknown attempt") from None
         except AttemptGone:
             raise HTTPException(410, "attempt is no longer live") from None
+        if not await store.link_key_matches(task_id, attempt_no, conn.headers.get(LINK_KEY_HEADER, "")):
+            raise HTTPException(401, "invalid link key")
         return grant
 
     base = "/internal/v1/attempts/{task_id}/{attempt_no}"
 
     @app.get(base + "/input")
     async def get_input(task_id: str, attempt_no: int, request: Request) -> JSONResponse:
-        await grant_for(request, task_id, attempt_no)
+        await runner_for(request, task_id, attempt_no)
         return JSONResponse((await store.runner_input(task_id, attempt_no)).model_dump(mode="json"))
 
     @app.websocket(LINK_PATH)
     async def runner_link(ws: WebSocket, task_id: str, attempt_no: int) -> None:
-        """The grant, and the link key only the runner holds: the agent holds the grant too."""
         try:
-            await grant_for(ws, task_id, attempt_no)
-            if not await store.link_key_matches(task_id, attempt_no, ws.headers.get(LINK_KEY_HEADER, "")):
-                raise HTTPException(401, "invalid link key")
+            await runner_for(ws, task_id, attempt_no)
         except HTTPException as exc:
             await ws.send_denial_response(JSONResponse({"detail": exc.detail}, status_code=exc.status_code))
             return
@@ -976,7 +976,7 @@ def build_ingest_app(deps: Deps) -> FastAPI:
 
     @app.put(base + "/turns/{turn_no}/report", status_code=204)
     async def put_turn_report(task_id: str, attempt_no: int, turn_no: int, request: Request) -> None:
-        await grant_for(request, task_id, attempt_no)
+        await runner_for(request, task_id, attempt_no)
         try:
             report = TurnReport.model_validate_json(await request.body())
         except ValueError as exc:
@@ -992,7 +992,7 @@ def build_ingest_app(deps: Deps) -> FastAPI:
 
     @app.put(base + "/report", status_code=204)
     async def put_report(task_id: str, attempt_no: int, request: Request) -> None:
-        await grant_for(request, task_id, attempt_no)
+        await runner_for(request, task_id, attempt_no)
         try:
             report = FinalReport.model_validate_json(await request.body())
         except ValueError as exc:

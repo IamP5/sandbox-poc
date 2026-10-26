@@ -23,6 +23,7 @@ from test_cp_pg import token_header
 from aidlc.contracts import (
     LINK_GONE,
     LINK_KEY_ENV,
+    LINK_KEY_HEADER,
     LINK_PATH,
     AgentKind,
     Blocker,
@@ -109,12 +110,11 @@ class FakeRunner:
     def __init__(self, ingest: httpx.AsyncClient, link_url: str, env: dict[str, str], git_url: str, workdir: Path) -> None:
         self.ingest = ingest
         self.grant_token = env["AIDLC_GRANT"]
-        self.link_key = env[LINK_KEY_ENV]
         self.grant = verify(self.grant_token, PUBLIC)
         self.base = f"/internal/v1/attempts/{self.grant.task_id}/{self.grant.attempt_no}"
         self.link_url = link_url + LINK_PATH.format(task_id=self.grant.task_id, attempt_no=self.grant.attempt_no)
         self.link: LinkRunner | None = None
-        self.h = {"Authorization": f"Bearer {self.grant_token}"}
+        self.h = {"Authorization": f"Bearer {self.grant_token}", LINK_KEY_HEADER: env[LINK_KEY_ENV]}
         self.git_url = git_url
         self.workdir = workdir
         self.current: int | None = None
@@ -136,7 +136,7 @@ class FakeRunner:
         after that. {"kind": "gone"} once ingest refuses the attempt (410 at the upgrade, or LINK_GONE)."""
         try:
             if self.link is None:
-                self.link = await LinkRunner.connect(self.link_url, self.h, self.link_key, current=self.current,
+                self.link = await LinkRunner.connect(self.link_url, self.h, current=self.current,
                                                      signed_in=self.signed_in)
                 dset = await self.link.directives()
             else:

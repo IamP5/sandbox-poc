@@ -11,7 +11,7 @@ import uvicorn
 import websockets
 from pydantic import BaseModel
 
-from aidlc.contracts import LINK_KEY_HEADER, DirectiveSet, Events, Hello, LinkState, RunnerEvent
+from aidlc.contracts import DirectiveSet, Events, Hello, LinkState, RunnerEvent
 
 
 class _Server(uvicorn.Server):
@@ -50,10 +50,10 @@ class LinkRunner:
         self.ws = ws
 
     @classmethod
-    async def connect(cls, url: str, grant_header: dict[str, str], link_key: str, *, current: int | None = None,
+    async def connect(cls, url: str, credentials: dict[str, str], *, current: int | None = None,
                       ready: bool = True, signed_in: bool | None = None) -> LinkRunner:
-        """`link_key` is the one the reconciler put in the runner's env (LINK_KEY_ENV)."""
-        ws = await websockets.connect(url, additional_headers={**grant_header, LINK_KEY_HEADER: link_key}, open_timeout=5)
+        """`credentials` are what the runner sends on every ingest call: the grant and LINK_KEY_HEADER."""
+        ws = await websockets.connect(url, additional_headers=credentials, open_timeout=5)
         runner = cls(ws)
         await runner.send(Hello(current=current, ready=ready, signed_in=signed_in))
         return runner

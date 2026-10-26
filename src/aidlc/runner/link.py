@@ -80,13 +80,13 @@ def urgent(type_: EventType) -> bool:
 
 
 class Link:
-    def __init__(self, ingest_url: str, task_id: str, attempt_no: int, grant: str, scrub: Callable[[object], object],
-                 retry_s: float = 300, link_key: str = "") -> None:
+    def __init__(self, ingest_url: str, task_id: str, attempt_no: int, grant: str, link_key: str,
+                 scrub: Callable[[object], object], retry_s: float = 300) -> None:
         self.url = link_url(ingest_url, task_id, attempt_no)
         self.retry_s = retry_s
         self.gone = asyncio.Event()
         self.ended: Exception | None = None  # Gone, IngestFailed or IngestUnreachable once the link gave up
-        self._headers = {GRANT_HEADER: f"Bearer {grant}", **({LINK_KEY_HEADER: link_key} if link_key else {})}
+        self._headers = {GRANT_HEADER: f"Bearer {grant}", LINK_KEY_HEADER: link_key}
         self._scrub = scrub  # the redactor: no credential value the runner knows leaves in an event
         self._seq = 0
         self._unacked: list[RunnerEvent] = []

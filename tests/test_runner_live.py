@@ -660,7 +660,7 @@ async def wait_until(cond: Callable[[], bool], within_s: float = 10) -> None:
 
 
 def a_link(url: str) -> Link:
-    link = Link("http://unused", TASK_ID, 1, GRANT, Redactor().scrub, retry_s=3)
+    link = Link("http://unused", TASK_ID, 1, GRANT, LINK_KEY, Redactor().scrub, retry_s=3)
     link.url = url
     return link
 
@@ -845,13 +845,24 @@ class LiveHarness:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def refused(self) -> bool:
+                """Ingest refuses a call without the runner's link key, as the real one does."""
+                if self.headers.get("Authorization") == f"Bearer {GRANT}" and self.headers.get(LINK_KEY_HEADER) == LINK_KEY:
+                    return False
+                fake.link.bad_auth += 1
+                self._reply(401, {"detail": "grant and link key required"})
+                return True
+
             def do_GET(self):
                 assert urlparse(self.path).path == f"{BASE}/input"
-                self._reply(200, inp)
+                if not self.refused():
+                    self._reply(200, inp)
 
             def do_PUT(self):
                 path = urlparse(self.path).path.removeprefix(BASE)
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                if self.refused():
+                    return
                 if path == "/report":
                     fake.final = FinalReport.model_validate(body)
                 else:

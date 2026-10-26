@@ -26,8 +26,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 GRANT_ENV = "AIDLC_GRANT"
 GRANT_HEADER = "Authorization"  # value: "Bearer <grant>"
-# Per attempt, beside the grant. Only the runner holds it: the agent child, which holds the grant as its API key,
-# never sees it, so the agent cannot open or supersede the link.
+# Per attempt, beside the grant, on every ingest call: the link upgrade, GET /input and the report PUTs. Only the
+# runner holds it. The agent child holds the grant as its API key and never sees this, so it cannot open or
+# supersede the link, read the input, or PUT a forged report.
 LINK_KEY_ENV = "AIDLC_LINK_KEY"
 LINK_KEY_HEADER = "X-AIDLC-Link-Key"
 
@@ -877,7 +878,7 @@ class DirectiveSet(BaseModel):
 # The runner dials one WebSocket to ingest with "Authorization: Bearer <grant>" and LINK_KEY_HEADER on the upgrade.
 # 401 = a bad grant or link key.
 # 410 at the upgrade, or LINK_GONE later, = the attempt is no longer the task's live one: exit 0 without a
-# FinalReport, as today. GET /input and the report PUTs stay plain HTTP.
+# FinalReport, as today. GET /input and the report PUTs stay plain HTTP, with the same two headers.
 
 LINK_PATH = "/internal/v1/attempts/{task_id}/{attempt_no}/link"
 LINK_SUPERSEDED = 4409  # a newer link for this attempt took over (attempt.link_epoch moved on)

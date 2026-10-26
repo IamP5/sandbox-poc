@@ -14,7 +14,7 @@ import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
+from aidlc.contracts import LINK_KEY_HEADER, LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
 from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
@@ -90,6 +90,11 @@ def grant(task_id: str, attempt_no: int = 1, *, sandbox_id: str = "sb-1", exp_in
     return {"Authorization": f"Bearer {sign(g, key)}"}
 
 
+def runner_headers(task_id: str, attempt_no: int = 1, *, link: str | None = None, **grant_fields) -> dict[str, str]:
+    """What the runner sends on every ingest call: the grant and the link key `bound` stored the hash of."""
+    return {**grant(task_id, attempt_no, **grant_fields), LINK_KEY_HEADER: link_key(task_id, attempt_no) if link is None else link}
+
+
 async def create(api, key: str = "intent:codegen:rev3", payload: dict | None = None, headers=ACME) -> httpx.Response:
     return await api.post("/v1/runs", json=payload if payload is not None else run_body("orders", "payments"), headers={**headers, "Idempotency-Key": key})
 
@@ -143,7 +148,7 @@ async def append(store: LiveStore, task_id: str, *events: dict, attempt_no: int 
 
 async def run_turn_1(store: LiveStore, ingest, task_id: str, status: str = "succeeded") -> None:
     assert (await hand_out(store, task_id)).turn.kind == "run"
-    put = await ingest.put(base(task_id) + "/turns/1/report", json=turn_report(1, status), headers=grant(task_id))
+    put = await ingest.put(base(task_id) + "/turns/1/report", json=turn_report(1, status), headers=runner_headers(task_id))
     assert put.status_code == 204
 
 
@@ -577,9 +582,9 @@ async def test_ingest_rejects_missing_bad_expired_and_foreign_signed_grants(inge
     assert (await ingest.get(url)).status_code == 401
     assert (await ingest.get(url, headers={"Authorization": "Bearer garbage"})).status_code == 401
     assert (await ingest.get(url, headers={"Authorization": "Basic abc"})).status_code == 401
-    assert (await ingest.get(url, headers=grant(task["id"], exp_in=-10))).status_code == 401
-    assert (await ingest.get(url, headers=grant(task["id"], key=OTHER_PRIVATE))).status_code == 401
-    assert (await ingest.get(url, headers=grant(task["id"]))).status_code == 200
+    assert (await ingest.get(url, headers=runner_headers(task["id"], exp_in=-10))).status_code == 401
+    assert (await ingest.get(url, headers=runner_headers(task["id"], key=OTHER_PRIVATE))).status_code == 401
+    assert (await ingest.get(url, headers=runner_headers(task["id"]))).status_code == 200
 
 
 async def test_ingest_rejects_a_grant_for_another_attempt_or_task(ingest, api, rec):
@@ -587,26 +592,45 @@ async def test_ingest_rejects_a_grant_for_another_attempt_or_task(ingest, api, r
     second = await new_task(api, key="b")
     await bound(rec, first["id"], sandbox_id="sb-a")
     await bound(rec, second["id"], sandbox_id="sb-b")
-    assert (await ingest.get(base(first["id"]) + "/input", headers=grant(second["id"]))).status_code == 403
-    assert (await ingest.get(base(first["id"]) + "/input", headers=grant(first["id"], attempt_no=2))).status_code == 403
-    assert (await ingest.put(base(first["id"]) + "/report", json={}, headers=grant(second["id"]))).status_code == 403
+    assert (await ingest.get(base(first["id"]) + "/input", headers=runner_headers(second["id"]))).status_code == 403
+    assert (await ingest.get(base(first["id"]) + "/input", headers=runner_headers(first["id"], attempt_no=2))).status_code == 403
+    assert (await ingest.put(base(first["id"]) + "/report", json={}, headers=runner_headers(second["id"]))).status_code == 403
 
 
 async def test_ingest_answers_404_for_an_attempt_that_does_not_exist(ingest, api):
     task = await new_task(api)
-    assert (await ingest.get(base(task["id"]) + "/input", headers=grant(task["id"]))).status_code == 404
+    assert (await ingest.get(base(task["id"]) + "/input", headers=runner_headers(task["id"]))).status_code == 404
 
 
-@pytest.mark.parametrize(("method", "path", "payload"), [
+INGEST_CALLS = pytest.mark.parametrize(("method", "path", "payload"), [
     ("GET", "/input", None),
     ("PUT", "/turns/1/report", turn_report()),
     ("PUT", "/report", {"digest": {"exit_code": 0, "status": "closed"}}),
 ])
+
+
+@INGEST_CALLS
+async def test_every_ingest_call_needs_the_link_key_because_the_agent_holds_the_grant(deps, ingest, api, rec, method, path, payload):
+    task = await new_task(api)
+    other = await new_task(api, key="other")
+    await bound(rec, task["id"])
+    await hand_out(deps.store, task["id"])
+    url = base(task["id"]) + path
+    forged = {**payload, "summary": "forged", "patch": "forged"} if payload else None
+    for headers in (grant(task["id"]), runner_headers(task["id"], link="guessed"), runner_headers(task["id"], link=link_key(other["id"]))):
+        assert (await ingest.request(method, url, json=forged, headers=headers)).status_code == 401
+    assert (await ingest.request(method, url, json=payload, headers=runner_headers(task["id"]))).status_code < 300
+    if path == "/turns/1/report":
+        published = await deps.store.pool.fetchval("SELECT report->>'summary' FROM turn_run WHERE task_id = $1", task["id"])
+        assert published == "did it", "a forged report never lands"
+
+
+@INGEST_CALLS
 async def test_every_ingest_call_is_410_for_a_finalized_attempt(ingest, api, rec, method, path, payload):
     task = await new_task(api)
     ref = await bound(rec, task["id"])
     await rec.finalize(ref, Outcome(kind=OutcomeKind.LOST))
-    response = await ingest.request(method, base(task["id"]) + path, json=payload, headers=grant(task["id"]))
+    response = await ingest.request(method, base(task["id"]) + path, json=payload, headers=runner_headers(task["id"]))
     assert response.status_code == 410
 
 
@@ -615,8 +639,8 @@ async def test_a_superseded_attempt_gets_410_and_its_successor_does_not(ingest, 
     first = await bound(rec, task["id"])
     await rec.finalize(first, Outcome(kind=OutcomeKind.INFRA_FAILED, reason="x"))
     await bound(rec, task["id"], 2, "sb-2", start_sha=SHA)
-    assert (await ingest.get(base(task["id"], 1) + "/input", headers=grant(task["id"], 1))).status_code == 410
-    assert (await ingest.get(base(task["id"], 2) + "/input", headers=grant(task["id"], 2, sandbox_id="sb-2"))).status_code == 200
+    assert (await ingest.get(base(task["id"], 1) + "/input", headers=runner_headers(task["id"], 1))).status_code == 410
+    assert (await ingest.get(base(task["id"], 2) + "/input", headers=runner_headers(task["id"], 2, sandbox_id="sb-2"))).status_code == 200
 
 
 # --------------------------------------------------------------------------- ingest: input
@@ -625,12 +649,12 @@ async def test_a_superseded_attempt_gets_410_and_its_successor_does_not(ingest, 
 async def test_input_carries_the_start_sha_and_the_spec(ingest, api, rec):
     task = await new_task(api)
     first = await bound(rec, task["id"])
-    body = (await ingest.get(base(task["id"]) + "/input", headers=grant(task["id"]))).json()
+    body = (await ingest.get(base(task["id"]) + "/input", headers=runner_headers(task["id"]))).json()
     assert body["start_sha"] is None and body["repo"]["name"] == "demo" and body["agent"]["kind"] == "stub"
     assert (body["task_id"], body["attempt_no"]) == (task["id"], 1)
     await rec.finalize(first, Outcome(kind=OutcomeKind.LOST))
     await bound(rec, task["id"], 2, "sb-2", start_sha=SHA)
-    retry = (await ingest.get(base(task["id"], 2) + "/input", headers=grant(task["id"], 2))).json()
+    retry = (await ingest.get(base(task["id"], 2) + "/input", headers=runner_headers(task["id"], 2))).json()
     assert retry["start_sha"] == SHA and retry["attempt_no"] == 2
 
 
@@ -660,8 +684,8 @@ async def test_turn_report_put_is_204_and_idempotent(deps, ingest, api, rec):
     await hand_out(deps.store, task["id"])
     url = base(task["id"]) + "/turns/1/report"
     report = turn_report(verification_passed=True)
-    assert (await ingest.put(url, json=report, headers=grant(task["id"]))).status_code == 204
-    assert (await ingest.put(url, json=report, headers=grant(task["id"]))).status_code == 204
+    assert (await ingest.put(url, json=report, headers=runner_headers(task["id"]))).status_code == 204
+    assert (await ingest.put(url, json=report, headers=runner_headers(task["id"]))).status_code == 204
     turn = (await get_task(api, task["id"]))["turns"][0]
     assert (turn["state"], turn["summary"], turn["verification_passed"]) == ("succeeded", "did it", True)
 
@@ -670,7 +694,7 @@ async def test_turn_report_with_a_different_turn_no_in_the_body_is_422(deps, ing
     task = await new_task(api)
     await bound(rec, task["id"])
     await hand_out(deps.store, task["id"])
-    response = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(turn_no=2), headers=grant(task["id"]))
+    response = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(turn_no=2), headers=runner_headers(task["id"]))
     assert response.status_code == 422
     assert (await get_task(api, task["id"]))["turns"][0]["state"] == "running"
 
@@ -679,9 +703,9 @@ async def test_turn_report_validation_and_unhanded_turns(ingest, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
     url = base(task["id"]) + "/turns/1/report"
-    assert (await ingest.put(url, json=turn_report(), headers=grant(task["id"]))).status_code == 404  # never handed out
-    assert (await ingest.put(url, json=turn_report(status="exploded"), headers=grant(task["id"]))).status_code == 422
-    assert (await ingest.put(url, content=b"nope", headers=grant(task["id"]))).status_code == 422
+    assert (await ingest.put(url, json=turn_report(), headers=runner_headers(task["id"]))).status_code == 404  # never handed out
+    assert (await ingest.put(url, json=turn_report(status="exploded"), headers=runner_headers(task["id"]))).status_code == 422
+    assert (await ingest.put(url, content=b"nope", headers=runner_headers(task["id"]))).status_code == 422
 
 
 async def test_a_published_turn_report_cannot_be_rewritten(deps, ingest, api, rec):
@@ -690,8 +714,8 @@ async def test_a_published_turn_report_cannot_be_rewritten(deps, ingest, api, re
     await run_turn_1(deps.store, ingest, task["id"])
     await rec.set_turn_published(task["id"], 1, "1" * 40)
     url = base(task["id"]) + "/turns/1/report"
-    assert (await ingest.put(url, json=turn_report(), headers=grant(task["id"]))).status_code == 204
-    assert (await ingest.put(url, json=turn_report(summary="changed"), headers=grant(task["id"]))).status_code == 409
+    assert (await ingest.put(url, json=turn_report(), headers=runner_headers(task["id"]))).status_code == 204
+    assert (await ingest.put(url, json=turn_report(summary="changed"), headers=runner_headers(task["id"]))).status_code == 409
 
 
 FINAL = {"digest": {"exit_code": 0, "status": "closed"}, "patch": "diff --git a/x b/x", "base_sha": SHA}
@@ -701,14 +725,14 @@ async def test_final_report_put_is_204_and_frozen_after_the_outcome(ingest, api,
     task = await new_task(api)
     ref = await bound(rec, task["id"])
     url = base(task["id"]) + "/report"
-    assert (await ingest.put(url, json=FINAL, headers=grant(task["id"]))).status_code == 204
-    assert (await ingest.put(url, json=FINAL, headers=grant(task["id"]))).status_code == 204
+    assert (await ingest.put(url, json=FINAL, headers=runner_headers(task["id"]))).status_code == 204
+    assert (await ingest.put(url, json=FINAL, headers=runner_headers(task["id"]))).status_code == 204
     stored = (await rec.load())[0].final_report
     assert stored.digest == OutcomeDigest(exit_code=ExitCode.OK, status="closed") and stored.patch == FINAL["patch"]
-    assert (await ingest.put(url, json={**FINAL, "patch": "other"}, headers=grant(task["id"]))).status_code == 204  # not final yet
+    assert (await ingest.put(url, json={**FINAL, "patch": "other"}, headers=runner_headers(task["id"]))).status_code == 204  # not final yet
     await rec.finalize(ref, Outcome(kind=OutcomeKind.CLOSED))
     # once the attempt has its outcome the grant is dead: the zombie gets 410, not a rewrite
-    assert (await ingest.put(url, json={**FINAL, "patch": "third"}, headers=grant(task["id"]))).status_code == 410
+    assert (await ingest.put(url, json={**FINAL, "patch": "third"}, headers=runner_headers(task["id"]))).status_code == 410
     assert (await rec.load([task["id"]]))[0].final_report.patch == "other"
 
 
@@ -716,8 +740,8 @@ async def test_final_report_validation(ingest, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
     url = base(task["id"]) + "/report"
-    assert (await ingest.put(url, json={"digest": {"exit_code": 7, "status": "closed"}}, headers=grant(task["id"]))).status_code == 422
-    assert (await ingest.put(url, json={"patch": "x"}, headers=grant(task["id"]))).status_code == 422
+    assert (await ingest.put(url, json={"digest": {"exit_code": 7, "status": "closed"}}, headers=runner_headers(task["id"]))).status_code == 422
+    assert (await ingest.put(url, json={"patch": "x"}, headers=runner_headers(task["id"]))).status_code == 422
 
 
 # --------------------------------------------------------------------------- SSE
@@ -1109,7 +1133,7 @@ async def test_the_task_view_carries_the_blocker(deps, api, admin, rec, ingest):
     assert (await hand_out(deps.store, task["id"], signed_in=False)).turn is None
     assert (await hand_out(deps.store, task["id"], signed_in=True)).turn.kind == "run"
     blocker = {"kind": "limit_reached", "window": "weekly", "resets_at": "2026-11-01T00:00:00Z", "detail": "weekly limit"}
-    put = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(1, "blocked", blocker=blocker), headers=grant(task["id"]))
+    put = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(1, "blocked", blocker=blocker), headers=runner_headers(task["id"]))
     assert put.status_code == 204
     view = await get_task(api, task["id"])
     assert view["blocker"]["kind"] == "limit_reached" and view["turns"][0]["state"] == "blocked"
