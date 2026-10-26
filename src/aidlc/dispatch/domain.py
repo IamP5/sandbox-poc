@@ -1051,6 +1051,12 @@ def accepts_follow_up(spec: TaskSpec, phase: TaskPhase, cancel_requested: bool, 
     return None
 
 
+def turn_key(command_id: str | None) -> str:
+    """turn.idempotency_key: the task's own first turn, or the command that sent it. Prefixed so no command id
+    can take the first turn's key."""
+    return "turn-1" if command_id is None else f"cmd:{command_id}"
+
+
 def grant_ttl_s(spec: TaskSpec) -> int:
     """Seconds from StartRunner until the grant expires: the session deadline plus slack."""
     return spec.limits.session_timeout_s + int(CLOSE_GRACE.total_seconds()) + 600

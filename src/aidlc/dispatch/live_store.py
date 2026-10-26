@@ -22,6 +22,7 @@ from aidlc.dispatch.domain import (
     TaskPhase,
     TurnRunRow,
     directives_for,
+    turn_key,
 )
 from aidlc.dispatch.live_domain import (
     CommandContext,
@@ -343,7 +344,7 @@ async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor:
                 """INSERT INTO turn (task_id, turn_no, instruction, actor, interrupt, idempotency_key)
                    SELECT $1, coalesce(max(turn_no), 0) + 1, $2, $3, $4, $5 FROM turn WHERE task_id = $1
                    RETURNING turn_no""",
-                task_id, text, actor, interrupt, f"cmd:{command_id}",
+                task_id, text, actor, interrupt, turn_key(command_id),
             )
         case InsertSteer(turn_no=turn_no, text=text):
             await conn.execute(

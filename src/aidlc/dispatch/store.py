@@ -54,6 +54,7 @@ from aidlc.dispatch.domain import (
     blocker_of,
     initial_settings,
     live_policy,
+    turn_key,
 )
 from aidlc.dispatch.live_domain import (
     needs_of,
@@ -406,8 +407,8 @@ class ApiStore:
                  for tid, s in zip(task_ids, specs)],
             )
             await conn.executemany(
-                "INSERT INTO turn (task_id, turn_no, instruction, actor, idempotency_key) VALUES ($1, 1, $2, $3, 'turn-1')",
-                [(tid, s.instruction, s.owner) for tid, s in zip(task_ids, specs) if s.instruction is not None],
+                "INSERT INTO turn (task_id, turn_no, instruction, actor, idempotency_key) VALUES ($1, 1, $2, $3, $4)",
+                [(tid, s.instruction, s.owner, turn_key(None)) for tid, s in zip(task_ids, specs) if s.instruction is not None],
             )
             await conn.execute("SELECT pg_notify('task_changed', id) FROM unnest($1::text[]) AS id", task_ids)
             return run_id, True
