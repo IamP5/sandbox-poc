@@ -132,6 +132,14 @@ Learn = Callable[[Mapping[str, str]], None]  # the redactor's: a secret the runn
 
 
 @dataclass(frozen=True)
+class Answered:
+    """A request's result, and what to do once the agent has it: a follow-up the agent must hear after the answer."""
+
+    result: dict
+    then: Callable[[], Awaitable[object]]
+
+
+@dataclass(frozen=True)
 class PromptResult:
     stop: str | None = None  # ACP stopReason: end_turn, cancelled, max_tokens, max_turn_requests, refusal
     error: RpcError | None = None
@@ -239,8 +247,12 @@ class Rpc:
                 future.set_result(msg.get("result"))
 
     async def _serve(self, mid: object, method: str, params: dict) -> None:
+        then = None
         try:
-            reply = {"jsonrpc": "2.0", "id": mid, "result": await self._on_request(method, params)}
+            result = await self._on_request(method, params)
+            if isinstance(result, Answered):
+                result, then = result.result, result.then
+            reply = {"jsonrpc": "2.0", "id": mid, "result": result}
         except RpcError as exc:
             reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}}
         except Exception:  # the agent waits on this answer, so it gets one
@@ -248,6 +260,8 @@ class Rpc:
             reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": INTERNAL_ERROR, "message": "the client failed"}}
         with contextlib.suppress(AgentExited):
             await self._write(reply)
+            if then is not None:
+                await then()
 
 
 # --------------------------------------------------------------------------- the driver
@@ -501,14 +515,14 @@ class AcpDriver:
 
     # ------------------------------------------------------------------ agent -> client
 
-    async def _serve(self, method: str, params: dict) -> dict:
+    async def _serve(self, method: str, params: dict) -> dict | Answered:
         if method == "session/request_permission":
             return await self._permission(params)
         if method == "elicitation/create":
             return await self._elicitation(params)
         raise RpcError(METHOD_NOT_FOUND, f"method not found: {method}")  # fs/* and terminal/* among them
 
-    async def _permission(self, params: dict) -> dict:
+    async def _permission(self, params: dict) -> dict | Answered:
         call = self._merge_tool(params.get("toolCall") or {})
         req = AgentRequest("permission", call.title, call.kind, call.tool_call_id, _options(params.get("options")),
                            rule_prefix=self.dialect.rule_key(call))
@@ -518,8 +532,7 @@ class AcpDriver:
         if reply.reason and self.dialect.caps.deny_reason == "native":
             result["_meta"] = {"aidlc": {"reason": reply.reason}}
         elif reply.reason and self.dialect.caps.deny_reason == "steer":
-            # Runs after this answer is written: _serve writes it before this coroutine's caller yields.
-            asyncio.ensure_future(self.steer(f"{call.title} was denied: {reply.reason}"))
+            return Answered(result, lambda: self.steer(f"{call.title} was denied: {reply.reason}"))
         return result
 
     async def _elicitation(self, params: dict) -> dict:

@@ -204,6 +204,24 @@ async def test_driver_two_requests_each_gate_their_own_file(tmp_path, gateway):
     assert written(tmp_path) == ["src/aidlc_01jbx3live_t1.py"]
 
 
+async def test_driver_steers_a_deny_reason_into_an_agent_that_takes_no_reason_with_the_answer(tmp_path, gateway):
+    host = Host(lambda r: Reply("selected", "reject", reason="use the ledger module"))
+    inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": "stub"})
+    (tmp_path / "ws").mkdir()
+    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=GRANT,
+                         gateway_url=gateway.url, path=os.environ["PATH"], gateway_wait_s=5)
+    steering = replace(DIALECTS[AgentKind.STUB], kind=AgentKind.CLAUDE_CODE)
+    assert steering.caps.deny_reason == "steer"
+    driver = AcpDriver(steering, ctx, host.updates.append, host.on_request, learn=lambda m: None)
+    await driver.start(LiveSettings(mode="ask"))
+    try:
+        await driver.prompt("Add refunds [stub:ask]", 1)
+    finally:
+        await driver.close()
+    text = host.text()
+    assert "not written: denied" in text and "was denied: use the ledger module" in text
+
+
 async def test_driver_question_answer_reaches_the_agent(tmp_path, gateway):
     host = Host(lambda r: Reply("accepted", values={"name": "refunds"}))
     driver = await start_driver(tmp_path, gateway, host)
@@ -701,6 +719,23 @@ async def test_link_drops_deltas_while_down_and_coalesces_them_while_up():
         link.abort()
         await fake.stop()
     assert [(d.offset, d.text) for d in fake.deltas] == [(4, "abcdef")]
+
+
+async def test_link_merges_deltas_only_within_one_turn_stream_and_kind():
+    fake = FakeLinkServer()
+    link = a_link(await fake.start())
+    link.start()
+    try:
+        await wait_until(lambda: fake.hellos)
+        link.delta(1, "m:a", "text", 0, "ab")
+        link.delta(2, "m:a", "text", 2, "cd")
+        link.delta(2, "m:a", "thought", 4, "ef")
+        await wait_until(lambda: len(fake.deltas) == 3)
+    finally:
+        link.abort()
+        await fake.stop()
+    assert [(d.turn_no, d.kind, d.text) for d in fake.deltas] == [(1, "text", "ab"), (2, "text", "cd"),
+                                                                  (2, "thought", "ef")]
 
 
 @pytest.mark.parametrize("end", ["http_410", "close_4410"])

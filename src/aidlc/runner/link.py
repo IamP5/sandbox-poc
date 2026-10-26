@@ -121,7 +121,7 @@ class Link:
         if self._ws is None or not text:
             return
         last = self._deltas[-1] if self._deltas else None
-        if last is not None and last[1] == stream and last[3] + len(last[4]) == offset:
+        if last is not None and last[:3] == [turn_no, stream, kind] and last[3] + len(last[4]) == offset:
             last[4] += text
         else:
             self._deltas.append([turn_no, stream, kind, offset, text])
