@@ -58,7 +58,8 @@ from aidlc.runner.acp import AcpDriver, PlanUpdate, TextChunk, ToolUpdate
 from aidlc.runner.acp import Applied
 from aidlc.runner.daemon import Config, LiveSession, daemon
 from aidlc.runner.dialects import DIALECTS, SessionContext
-from aidlc.runner.events import Gone
+from aidlc.runner import link as link_mod
+from aidlc.runner.events import Gone, IngestFailed
 from aidlc.runner.link import Link, link_url, split_delta
 from aidlc.runner.permissions import AgentRequest, PermissionBroker, Reply, verdict
 from aidlc.runner.seat import CLAUDE_TOKEN, Redactor
@@ -737,6 +738,34 @@ async def test_link_merges_deltas_only_within_one_turn_stream_and_kind():
         await fake.stop()
     assert [(d.turn_no, d.kind, d.text) for d in fake.deltas] == [(1, "text", "ab"), (2, "text", "cd"),
                                                                   (2, "thought", "ef")]
+
+
+async def test_link_ends_infra_when_dialing_raises_what_it_never_expected(monkeypatch):
+    def connect(*a, **kw):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(link_mod, "connect", connect)
+    link = a_link("ws://127.0.0.1:9/unused")
+    link.start()
+    try:
+        with pytest.raises(IngestFailed, match="RuntimeError: a bug"):
+            await asyncio.wait_for(link.next_set(), 2)
+    finally:
+        link.abort()
+
+
+async def test_link_ends_infra_when_its_writer_crashes_instead_of_going_quiet():
+    fake = FakeLinkServer()
+    link = a_link(await fake.start())
+    link.start()
+    try:
+        await wait_until(lambda: fake.hellos)
+        link.emit("runner.error", {"detail": object()})  # an event no JSON can carry
+        with pytest.raises(IngestFailed, match="link failed"):
+            await asyncio.wait_for(link.next_set(), 2)
+    finally:
+        link.abort()
+        await fake.stop()
 
 
 @pytest.mark.parametrize("end", ["http_410", "close_4410"])

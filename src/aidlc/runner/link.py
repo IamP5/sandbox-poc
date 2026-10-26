@@ -189,6 +189,13 @@ class Link:
         self._ended.set()
 
     async def _run(self) -> None:
+        try:
+            await self._dial()
+        except Exception as exc:  # the session waits on the link's end, so even a bug here must end it
+            log.exception("link failed")
+            self._finish(IngestFailed(f"link failed: {type(exc).__name__}: {exc}"[:500]))
+
+    async def _dial(self) -> None:
         loop = asyncio.get_running_loop()
         delay, give_up = 0.25, loop.time() + self.retry_s
         while not self._ended.is_set():
@@ -222,25 +229,31 @@ class Link:
             delay = min(delay * 2, 5.0)
 
     async def _serve(self, ws: ClientConnection) -> tuple[int | None, str]:
+        """One connection: the writer and the reader until either ends. A crash in either is raised, not lost."""
         current, ready, signed_in = self._state
-        writer: asyncio.Task | None = None
+        tasks: list[asyncio.Task] = []
         try:
             await ws.send(Hello(current=current, ready=ready, signed_in=signed_in).model_dump_json())
             self._ws, self._sent, self._state_sent = ws, -1, (current, ready, signed_in)
             self._kick.set()  # resend every unacked event
-            writer = asyncio.create_task(self._write(ws))
-            async for raw in ws:
-                self._receive(raw)
+            tasks = [asyncio.create_task(self._write(ws)), asyncio.create_task(self._read(ws))]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except ConnectionClosed:
             pass
         finally:
             self._ws = None
             self._deltas.clear()
-            if writer is not None:
-                writer.cancel()
-                with contextlib.suppress(asyncio.CancelledError, ConnectionClosed):
-                    await writer
+            for task in tasks:
+                task.cancel()
+            ended = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in ended:
+            if isinstance(result, Exception) and not isinstance(result, ConnectionClosed):
+                raise result
         return ws.close_code, ws.close_reason or ""
+
+    async def _read(self, ws: ClientConnection) -> None:
+        async for raw in ws:
+            self._receive(raw)
 
     async def _write(self, ws: ClientConnection) -> None:
         while True:
