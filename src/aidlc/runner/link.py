@@ -95,6 +95,8 @@ class Link:
         self._set: DirectiveSet | None = None
         self._set_ready = asyncio.Event()
         self._ended = asyncio.Event()
+        self._drained = asyncio.Event()  # set while every emitted event is acknowledged
+        self._drained.set()
         self._task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------ what the session calls
@@ -108,6 +110,7 @@ class Link:
         self._unacked.append(RunnerEvent(seq=self._seq, ts=ts, type=type, turn_no=turn_no,
                                          data=_clip(self._scrub(data or {}))))
         self._seq += 1
+        self._drained.clear()
         if len(self._unacked) > LINK_BUFFER_EVENTS:
             self._finish(IngestUnreachable(f"link: over {LINK_BUFFER_EVENTS} events unacknowledged"))
         self._soon(0 if urgent(type) else EVENT_WINDOW_S)
@@ -147,10 +150,12 @@ class Link:
     async def flush(self, within_s: float) -> None:
         """Wait until ingest acknowledged every event, giving up after `within_s`."""
         self._soon(0)
-        loop = asyncio.get_running_loop()
-        give_up = loop.time() + within_s
-        while self._unacked and loop.time() < give_up and not self._ended.is_set():
-            await asyncio.sleep(0.05)
+        waits = [asyncio.ensure_future(self._drained.wait()), asyncio.ensure_future(self._ended.wait())]
+        try:
+            await asyncio.wait(waits, timeout=within_s, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waits:
+                w.cancel()
 
     async def close(self, within_s: float) -> None:
         await self.flush(within_s)
@@ -265,6 +270,8 @@ class Link:
             return
         if isinstance(frame, Ack):
             self._unacked = [e for e in self._unacked if e.seq > frame.upto_seq]
+            if not self._unacked:
+                self._drained.set()
         else:
             self._set = frame.set
             self._set_ready.set()

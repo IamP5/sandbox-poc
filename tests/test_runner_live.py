@@ -611,6 +611,25 @@ async def test_link_resends_every_unacked_event_after_a_reconnect():
     assert len(fake.hellos) == 2 and fake.bad_auth == 0
 
 
+async def test_link_flush_returns_when_the_ack_lands():
+    """A turn's report waits for this flush, and the next turn waits for the report."""
+    fake = FakeLinkServer()
+    link = a_link(await fake.start())
+    link.start()
+    try:
+        await wait_until(lambda: fake.hellos)
+        started = time.monotonic()
+        for n in range(5):
+            link.emit("turn.finished", {}, n)
+            await link.flush(5)
+        took = time.monotonic() - started
+    finally:
+        link.abort()
+        await fake.stop()
+    assert sorted(fake.events) == list(range(5))
+    assert took < 0.2, f"5 flushes took {took:.3f}s: polled, not woken by the ack"
+
+
 async def test_link_drops_deltas_while_down_and_coalesces_them_while_up():
     fake = FakeLinkServer()
     link = a_link(await fake.start())
