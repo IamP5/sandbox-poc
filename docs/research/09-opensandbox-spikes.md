@@ -37,7 +37,7 @@ The client is on the Mac host behind `kubectl port-forward`, so every number inc
 - `?mode=viewer` attaches read-only. Through the server proxy a viewer received the replay and the live output, and its stdin was refused [O: `.local/spike-pty.txt`].
 - One controller holds the session lock. A second controller gets 409, or `?takeover=1` evicts the holder. The shell keeps running, and a re-attach gets a replay [S: controller/pty_ws.go].
 - Through the server proxy, opening two controllers at once did not surface the 409 to the client. Both handshakes succeeded [O]. So single-controller exclusivity has to be enforced by whoever fronts the proxy.
-- The server proxy at `/v1/sandboxes/{id}/proxy/{port}` carries HTTP, SSE, and WebSocket. It needs the server API key [O]. A browser must not hold that key, so the dispatch API has to front it.
+- The server proxy at `/v1/sandboxes/{id}/proxy/{port}` carries HTTP, SSE, and WebSocket. In our single-tenant deploy it does not check the server API key. From the `dispatch-attach` pod, `GET /v1/sandboxes/{id}/proxy/44772/files/info?path=/workspace` answered 200 with the same data with and without `OPEN-SANDBOX-API-KEY` [O: [grounding/opensandbox.md](../design/arena-live/grounding/opensandbox.md)]. The server skips auth on proxy paths when no tenant provider is configured [S: middleware/auth.py:82]. The NetworkPolicy that lets only the reconciler and dispatch-attach reach the server is the only barrier. A browser must still not reach the proxy, so the dispatch API has to front it.
 
 ## Commands
 

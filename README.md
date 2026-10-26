@@ -7,7 +7,7 @@ This PoC runs coding agents for the AIDLC app in isolated OpenSandbox sandboxes 
 - The sandbox's side of the protocol: [docs/design/RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md)
 - Research and spikes: [docs/research/](docs/research/). `08` covers the agent CLIs, and `09` covers OpenSandbox as measured on this cluster.
 - Agents on each developer's own vendor plan: [docs/design/SUBSCRIPTIONS.md](docs/design/SUBSCRIPTIONS.md)
-- The design arena and how the shape was picked: [docs/design/arena-opensandbox/](docs/design/arena-opensandbox/)
+- The design arenas and how each shape was picked: [docs/design/arena-opensandbox/](docs/design/arena-opensandbox/), and for live sessions [docs/design/arena-live/SYNTHESIS.md](docs/design/arena-live/SYNTHESIS.md)
 - Decision log for the build: [decisions.tsv](decisions.tsv)
 
 ## Run the PoC on kind
@@ -54,7 +54,17 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - A full interactive session: live events, a follow-up, a terminal with a viewer, takeover and audit, then close.
    - Interrupt, cancel, timeout, agent and infra failures, a reconciler crash, and a sandbox lost mid-turn.
    - The real Claude Code, Copilot and Codex CLIs in the sandbox, the Kiro opt-in gate, and KEDA scaling the gateway back to zero.
-   - Live sessions with the stub over the `aidlc.session.v1` socket (`live_*`): streaming deltas against the durable text, a permission prompt that survives a reconnect, a dispatch-api restart and a lost sandbox, interrupt, the kill-and-respawn of a stuck agent, a steer, plan mode, the driver lease and the terminal, a prompt that times out, batch on the same path, and a split secret that stays redacted. The run ends with `INFO  timing:` lines for the measured latencies.
+   - Live sessions with the stub over the `aidlc.session.v1` socket. Each scenario's tasks are cancelled when it ends, pass or fail, so none leaks into `gateway_idle`:
+     - `live_stream`: deltas arrive before the turn ends and add up to the durable text.
+     - `live_permission`: a prompt survives a reconnect, is answered once, and a deny writes nothing.
+     - `live_interrupt` and `live_stuck`: interrupt within 2 s, and the kill-and-respawn of an agent that ignores it.
+     - `live_steer` and `live_settings`: a steer lands in the turn's commit, and plan mode writes nothing.
+     - `live_driver`: one driver, `take_control`, and the terminal following the lease.
+     - `live_cp_restart` and `live_lost`: a prompt that survives a dispatch-api restart, and one that expires with a lost sandbox.
+     - `live_batch`, `live_timeout` and `live_leaks`: batch on the same path, a prompt nobody answers, and a split secret that stays redacted.
+     - `live_local_client` and `live_acp_bridge`: `aidlc attach --plain` and `aidlc acp` drive a turn and answer its prompt.
+
+     The run ends with `INFO  timing:` lines for the measured latencies.
    - Subscriptions with the stub profiles: enroll at the terminal, checkout and rotation through credential-broker, a limit and an expired sign-in that block and re-run, owner-only rules, the Claude-shaped sign-in that must reach nothing of ours, and revoke.
 
    The last line reads `all checks passed`. To run one scenario, name it: `uv run --with websockets python scripts/e2e.py interactive`.
@@ -113,6 +123,35 @@ curl -s -X POST localhost:8080/v1/tasks/<task-id>/close -H "Authorization: Beare
 
 Leave out `interactive` for a batch task: it closes itself after turn 1 and publishes only if that turn succeeded.
 
+## Drive a session live
+
+Install the local client, then save the server, the token and your name. On kind, dispatch-api trusts the name as `X-Actor`:
+
+```bash
+uv tool install '.[client]'
+aidlc login --server http://localhost:8080 --token @.local/demo-token --actor alice
+```
+
+Start an interactive task as above, then attach to it. Type to send a turn. Digits answer a permission prompt, Esc interrupts, Shift-Tab cycles the mode, and `/help` lists the rest:
+
+```bash
+aidlc attach <task-id>
+```
+
+`aidlc attach <task-id> --watch` only watches. `--plain` reads commands from stdin and prints lines, for scripts.
+
+To drive the task from Zed or another ACP editor, add a custom agent that runs `aidlc acp`. In Zed's `settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "AIDLC": { "type": "custom", "command": "aidlc", "args": ["acp", "<task-id>"], "env": {} }
+  }
+}
+```
+
+The bridge replays the task's history when the editor loads the session, and it shows the agent's permission prompts as the editor's own. The app uses the same protocol, `aidlc.session.v1`, through `POST /v1/tasks/{id}/live` and `WS /v1/tasks/{id}/live` ([RUNTIME.md](docs/design/RUNTIME.md)).
+
 ## Run a task on a subscription with the stub
 
 The stub has two subscription profiles. With `"auth": "subscription"` it is a stored, enrolled seat, like Codex. With `"stub_in_session": true` as well, it signs in at the terminal and stores nothing, like Claude. Every call names a person in `X-Actor`.
@@ -159,7 +198,7 @@ Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H 
 
 `agent.kind` accepts `stub`, `claude_code`, `copilot`, `codex` and `kiro`.
 
-- The **stub** is a fake CLI that prints Claude's event stream. It needs no key. Markers in the instruction pick its behaviour: `[stub:fail]`, `[stub:hang]`, `[stub:infra]`, and on a subscription `[stub:limit]`, `[stub:401]` and `[stub:rotate]`.
+- The **stub** is a fake ACP agent (`stub_acp`) on the live path, and a fake CLI that prints Claude's event stream on the turn-by-turn path. It needs no key. Markers in the instruction pick its behaviour, such as `[stub:fail]`, `[stub:ask]`, `[stub:stream]` or `[stub:slow]`. [RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md) lists them all.
 - **Claude Code, Copilot and Codex** reach the model only through `llm-gateway`, using a per-attempt grant as their key. The gateway holds the provider keys. Copilot uses BYOK in offline mode, so no GitHub token is involved.
   - Without keys, on kind, the gateway answers with canned responses (`GATEWAY_CANNED_AVAILABLE=true`). The real CLIs still run end to end that way.
   - To use real models, export the keys before `up.sh`:
@@ -175,9 +214,10 @@ Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H 
 | Path | Contents |
 |---|---|
 | `src/aidlc/contracts.py` | The runner contract and the agent registry (`AGENTS`) |
-| `src/aidlc/dispatch/domain.py` | The lifecycle as pure functions: `decide`, `directive_for`, `admit` |
-| `src/aidlc/dispatch/` | `store.py`, `api.py` (public API and ingest), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
-| `src/aidlc/runner/` | The sandbox daemon, the subprocess driver, the agent adapters, and the stub CLI |
+| `src/aidlc/dispatch/domain.py` | The lifecycle as pure functions: `decide`, `directives_for`, `plan_command`, `admit` |
+| `src/aidlc/dispatch/` | `store.py`, `api.py` (public API and ingest), `live.py` (the runner link and the session socket), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
+| `src/aidlc/runner/` | The sandbox daemon, the link, the ACP driver and vendor dialects, the permission broker, the CLI adapters, and the stub agents |
+| `src/aidlc/live_protocol.py`, `src/aidlc/client/` | The `aidlc.session.v1` protocol, and the `aidlc` client: `login`, `attach`, `acp` |
 | `src/aidlc/gateway/` | The LLM gateway: Anthropic Messages, OpenAI Responses, and vendor credentials |
 | `src/aidlc/egress_proxy.py` | The allowlisting CONNECT proxy, one listener per vendor pool |
 | `src/aidlc/egress_render.py` | Renders pools, their NetworkPolicies and the proxy Service from `EGRESS` |

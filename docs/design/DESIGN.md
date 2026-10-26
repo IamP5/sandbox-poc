@@ -1,6 +1,6 @@
 # AIDLC cloud agents: interactive sessions on OpenSandbox
 
-Status: built and verified on the local kind cluster. The design came from an arena of two candidates, cross-judged by Fable ([arena-opensandbox/](arena-opensandbox/), [SYNTHESIS.md](arena-opensandbox/SYNTHESIS.md)). The earlier Job-based design and its arena are in git history and [arena/](arena/). Running agents on each developer's own vendor plan is a separate design, also built on kind: [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md).
+Status: built and verified on the local kind cluster. The design came from an arena of two candidates, cross-judged by Fable ([arena-opensandbox/](arena-opensandbox/), [SYNTHESIS.md](arena-opensandbox/SYNTHESIS.md)). The earlier Job-based design and its arena are in git history and [arena/](arena/). Running agents on each developer's own vendor plan is a separate design, also built on kind: [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md). Live agent sessions, driven from the app or a laptop the way a person drives Claude Code locally, are built and verified on kind too. [Live sessions](#live-sessions) describes them, and [arena-live/SYNTHESIS.md](arena-live/SYNTHESIS.md) says how that shape was chosen.
 
 ## Problem
 
@@ -28,7 +28,7 @@ POST /v1/runs                                   Idempotency-Key: task-4711:start
 ```python
 task = (await dispatch.post("/v1/runs", headers=idem(f"{t.id}:start:{n}"), json=body))["tasks"][0]
 async for ev in sse(f"/v1/tasks/{task['id']}/events"):              # snapshot first, reconnect-safe
-    ui.push(ev)                                                      # state, turn.started, agent.tool_use, ...
+    ui.push(ev)                                                      # state, turn.started, agent.text, agent.tool_call, ...
 
 await dispatch.post(f"/v1/tasks/{tid}/turns", headers={**idem(msg.id), "X-Actor": user.id},
                     json={"instruction": msg.text, "interrupt": msg.stop_first})
@@ -47,7 +47,8 @@ Batch is the same call with `interactive` left out. The fan-out caller still wat
 
 ```mermaid
 flowchart LR
-  app["AIDLC app"] -- "runs, turns, close, cancel, ticket, SSE" --> api["dispatch-api :8080<br/>ingest :8081"]
+  app["AIDLC app"] -- "runs, turns, close, cancel, ticket, SSE,<br/>WS aidlc.session.v1" --> api["dispatch-api :8080<br/>ingest :8081"]
+  cli["aidlc attach / aidlc acp"] -- "WS aidlc.session.v1" --> api
   browser["browser terminal"] -- "WS + ticket" --> att["dispatch-attach :8082<br/>(OpenSandbox key)"]
   api --> pg[("Postgres")]
   att --> pg
@@ -55,7 +56,7 @@ flowchart LR
   rec -- "claim from Pool, start runner, delete" --> os["OpenSandbox server"]
   att -- "PTY via server proxy" --> os
   os -- "execd :44772" --> box["warm sandbox (gVisor)<br/>runner daemon + agent CLI"]
-  box -- "long poll, events, reports (grant)" --> api
+  box -- "link WS, input, reports (grant)" --> api
   box -- "LLM calls (grant)" --> gw["llm-gateway (KEDA 0..N)"]
   box -. "vendor pools only, one port each" .-> px["egress-proxy"]
   box -. "stored seats only (TLS)" .-> br["credential-broker :8083<br/>(KEK)"]
@@ -75,15 +76,15 @@ flowchart LR
 
 Batch is a policy, not a second lifecycle: `interactive: false` closes the session after turn 1 and publishes only if that turn succeeded. Column grants in `db/schema.sql` enforce the single writers.
 
-`domain.decide(snapshot, now)` holds every lifecycle rule. `directive_for` answers the runner's poll, and `admit` is the one cross-task rule: tenant FIFO within `max_concurrent`, which replaces Kueue. All three are pure. A crash-history simulator (`tests/test_domain_sim.py`) drives them through random reconciler crashes, lost create responses and list lag. In 300 histories it made 71 duplicate sandboxes, and every history still converged.
+`domain.decide(snapshot, now)` holds every lifecycle rule. `directives_for` computes the whole desired state ingest pushes to the runner, `plan_command` says what a person's live command writes, and `admit` is the one cross-task rule: tenant FIFO within `max_concurrent`, which replaces Kueue. All four are pure. A crash-history simulator (`tests/test_domain_sim.py`) drives them through random reconciler crashes, lost create responses and list lag. In 300 histories it made 71 duplicate sandboxes, and every history still converged.
 
 ### How a turn runs
 
-The reconciler claims a warm sandbox and binds its id. Then it makes one execd call: a background `python -m aidlc.runner daemon` with the grant in that command's env. From then on the runner pulls. Its long poll to ingest is also its heartbeat, and the answer comes from `directive_for`: run a turn, interrupt, close, or wait. A follow-up goes like this:
+The reconciler claims a warm sandbox and binds its id. Then it makes one execd call: a background `python -m aidlc.runner daemon` with the grant in that command's env. From then on the runner dials out. It holds one WebSocket to ingest, the link, whose pings are its heartbeat. Ingest pushes the attempt's whole desired state from `directives_for` down the link whenever a row behind it changes: a turn to run, an interrupt or a close, plus the live session's settings, answers and steers. A follow-up goes like this:
 
 1. The API inserts a turn row.
-2. The NOTIFY wakes the parked poll in the same process.
-3. The runner starts the agent CLI with its resume flag.
+2. The NOTIFY reaches the link in the same process, and ingest pushes the new set.
+3. The runner sends the turn to its agent: a `session/prompt` to the attempt's ACP agent on the live path, or one CLI process with its resume flag on the turn-by-turn CLI path.
 
 Nothing calls into the sandbox per turn, so a turn has no create-twice window. Each turn ends in a report with the cumulative patch, and the reconciler publishes it as a commit whose parent is the previous checkpoint. The tree, parent, author and date are fixed, so re-publishing is a no-op. Close asks the runner to snapshot the work tree, terminal edits included, and that becomes the final commit.
 
@@ -135,15 +136,162 @@ An agent can also run on its owner's own plan (`agent.auth: "subscription"`). Th
 | Network | Default deny. Egress to DNS, git and ingest, plus whatever the pool's `EGRESS` rule allows: `llm-gateway`, its own `egress-proxy` port, `credential-broker`. `python -m aidlc.egress_render` generates every pool's policy. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
 | Credentials | Company mode: the grant only, in the runner's start-command env, never in a CR or file. Provider keys only in the gateway. Subscription mode: the grant as above, plus the owner's own vendor credential in a file under `HOME` or in the CLI child's env | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
 
+## Live sessions
+
+A person drives a cloud agent the way they drive Claude Code or Codex on a laptop. Text and thinking stream as the agent produces them. Tool calls show their input, progress, result and diffs. A permission prompt blocks the agent until someone answers it. Interrupt stops the turn and keeps the session. A message can join the running turn or queue behind it. Mode and model change mid-session. Closing the laptop and coming back restores the session, a prompt still waiting included. Several people watch and one drives. Batch runs on the same path, and every turn still lands as a commit on `aidlc/<task_id>`.
+
+The shape came from an arena of three candidates. [arena-live/SYNTHESIS.md](arena-live/SYNTHESIS.md) records the choice, what each candidate added, and what was rejected. This section describes what shipped.
+
+### Three hops, three protocols
+
+```mermaid
+flowchart LR
+  web["AIDLC app (browser)"] -- "WS aidlc.session.v1, ticket first<br/>or SSE + POST /commands" --> api["dispatch-api<br/>:8080 public | :8081 ingest"]
+  cli["aidlc attach | aidlc acp (Zed)"] -- "WS aidlc.session.v1, token on the upgrade" --> api
+  api <--> pg[("Postgres: event log, rows, NOTIFY")]
+  run["runner daemon"] -- "WS link, dialed out (grant)<br/>+ GET input, PUT reports" --> api
+  run -- "ACP v1 over stdio" --> agent["claude-agent-acp | codex-acp | copilot shim | kiro-cli acp | stub_acp"]
+```
+
+| Hop | Protocol | Transport and auth | Defined in |
+|---|---|---|---|
+| Client to dispatch-api | ours, `aidlc.session.v1`: 4 client frames, 9 server frames, 6 commands | One WS per task on :8080. A browser sends a single-use 60 s ticket as its first frame. A local client sends its token and `X-Actor` on the upgrade. SSE and `POST /v1/tasks/{id}/commands` carry the same model without a socket | `src/aidlc/live_protocol.py`, [RUNTIME.md](RUNTIME.md) |
+| Runner to dispatch-api | the link: `Hello`, `LinkState`, `Events`, `Delta` up; `Directives`, `Ack` down | One WS the runner dials to ingest :8081, the grant on the upgrade. Ingest re-checks every 10 s that the attempt is live | `contracts.py`, [RUNNER-PROTOCOL.md](RUNNER-PROTOCOL.md) |
+| Runner to agent | ACP v1, pinned `protocolVersion: 1` | JSON-RPC over the agent child's stdio, one process per attempt | `src/aidlc/runner/acp.py`, `dialects.py` |
+
+ACP stops at the pod. The runner turns it into our own events, so clients never see vendor `_meta`, and a vendor adapter upgrade changes one `Dialect`. The control plane owns what ACP v1 lacks: replay, several clients on one session, the queue, the driver, and owner rules.
+
+Nothing new listens in the pod, and no new network edge exists. The runner dials ingest :8081, which every pool already reaches. `check-isolation.sh` proves that a sandbox cannot open the client socket on :8080.
+
+### Two lanes, one coordinate system
+
+- **Durable lane.** The existing `event` table, keyed `(task, attempt, seq)`, with `id` as the client's cursor. Prompts, turn boundaries, user messages and settings flush at once. Text goes in as `agent.text` and `agent.thought` chunks every 250 ms. A tool call is the whole entity, upserted on each status change.
+- **Delta lane.** Ephemeral frames, merged for 50 ms in the runner and never stored. They cross dispatch-api replicas inside a `pg_notify('task_live', ...)` payload, at most 4096 characters each.
+- **Merge at the reader.** Text in both lanes is addressed by `(stream, offset)` in redacted characters. A client merges a delta and the later durable chunk for the same offsets without doubling them. A reconnecting client replays the durable chunks and picks the deltas up again, and the gap closes within 250 ms.
+- **Redaction holds across chunks.** `StreamRedactor` keeps back only the tail that could still grow into a known secret or a Claude token shape. Offsets count after redaction, so both lanes agree. The e2e `live_leaks` scenario splits a token across two chunks and finds it in no delta, event row, report, patch or `pg_dump`.
+
+### The domain: new rows, one writer each
+
+The task is still the session, and a turn is still one instruction that ends in one commit. The live features project from rows. They do not run a second lifecycle, and `decide` gained no rule beyond counting the driver lease and the last command as activity for the idle timer.
+
+| Thing | Row | Only writer | Notes |
+|---|---|---|---|
+| Queued message | `turn` | API | A turn not yet handed out is the queue, across vendors and attempts |
+| Interrupt | `turn.interrupt_requested_at` | API | The session survives it, and the queue runs on |
+| Steer | `steer`; `delivered_at` | API; ingest | Joins the running turn and its commit. Missed if the turn ends first, and the client offers to queue it |
+| Pending request | `permission_request` | ingest | Projected from `request.opened` and `request.resolved` in the same transaction as the event rows. Pending, answered and expired are derived, never stored |
+| Answer | `permission_answer` | API | Keyed by request, so the first answer wins. The runner decides the outcome |
+| Allow rule | `allow_rule` | API | A person's "allow always" (`tool_kind` and title prefix), kept across attempts |
+| Settings | `task.settings`, `settings_rev`; `attempt.settings_applied_rev` | API; ingest | Desired versus applied. A new attempt applies the desired rev from scratch |
+| Driver | `driver_lease` | API | One person at a time sends, answers and configures |
+| Command receipt | `live_command` | API | Idempotency for every command, accepted or refused, and the audit |
+
+Two pure functions carry the new rules. `directives_for(view, current, now)` returns the attempt's whole desired state as one `DirectiveSet`: settings, rules, answers, steers, then the turn slot. Every item has an identity, so a resent set is a no-op and a reconnect needs no catch-up protocol. `plan_command(ctx, actor, cmd, now)` says what a person's command writes, the way `decide` says what the reconciler does. The store applies its effects in the transaction that inserts the receipt. The crash simulator (`tests/test_domain_sim.py`) drives answers, steers, settings and lease changes through its histories.
+
+### Permission prompts and the mode policy
+
+The runner's `PermissionBroker` answers every `session/request_permission` and every question (`elicitation/create`). The mode decides first:
+
+| Mode | Runs without asking | Asks a person | Questions |
+|---|---|---|---|
+| `auto` (batch's default) | everything, picking `allow_always` | nothing | declined: nobody is there |
+| `ask` (interactive default) | `read`, `search`, `think` | every other tool kind | asked |
+| `edits` | `read`, `search`, `think`, `edit` | `execute`, `fetch`, `delete`, `move`, `other` | asked |
+| `plan` | `read`, `search`, `think` | the rest. The agent's own plan mode writes nothing | asked |
+
+An allow rule lets a match through in any mode. Asking emits `request.opened` with the agent's own options and a deadline, then parks the agent on a Future in the runner. A person answers with `allow_once`, `allow_always`, `deny` and a reason, or a question's values. The runner resolves each request once and emits `request.resolved`, which names `by` (`person`, `policy`, `timeout`, `turn_end`) and the actor. That event, the `permission_answer` row and the `live_command` row make every answer attributable.
+
+The deadline is `permission_timeout_s` (30 s to 8 h), or what the turn has left when it is unset. At the deadline the runner denies the request by itself. The turn's clock stops while a request waits on a person, in `domain.turn_deadline` and in the runner alike, so a laptop closed for lunch does not time the turn out. A mode switch re-runs the policy over open requests, so switching to `auto` releases them.
+
+A deny's reason reaches the agent in one of three ways, per `LIVE_CAPS[kind].deny_reason`. The stub and Copilot carry it in the reject. Claude gets it as a steer into the turn. Codex cannot hear it, because its only reject option is `cancel`, which ends the turn. The runner reports that turn `interrupted`, with a reason that names the denied request and who denied it, and publishes the partial patch.
+
+### Driver lease and terminal control
+
+- **Watching is free.** Everyone who may read a task may subscribe. The log is the fan-out.
+- **One driver.** Every command but `release` needs the driver lease. A free or expired lease goes to the sender. It lasts 30 s, renewed by each of the holder's commands and every 10 s by any of their open sockets. Another person gets `not_driver` (409) until they send `take_control`, which moves the lease and sends every socket a `control` frame.
+- **Per person, not per socket.** A person's browser tab, phone and `aidlc attach` share one lease, so moving between devices needs no takeover. Two of their tabs sending at once is harmless, because commands serialize under the task row lock and are idempotent by id.
+- **The terminal follows the driver.** `terminal_lease` stays per PTY connection, written by dispatch-attach. Attach allows terminal control only when the driver lease is free or held by the same person. When the lease changes hands, attach hears the `driver_lease` NOTIFY and closes the old holder's terminal controller with 4410. Viewers are untouched.
+- **Subscription tasks.** Answering, configuring and driving are the owner's alone, like follow-ups and interrupts. Watching stays open to the tenant.
+
+### Vendors
+
+ACP is the one protocol at the runner-to-agent hop. Each vendor's quirks live in its `Dialect` and its static `LIVE_CAPS` row. `tests/test_dialects.py` pins both to `tests/fixtures/acp/<kind>.json`, captured by `scripts/capture_acp.sh` from the pinned adapter in the agent image against the canned gateway. Each capture ran a permission-gated shell turn with a steer, then a model switch and a second turn. The e2e `agents` scenario then ran Claude Code, Copilot and Codex on kind in mode `ask`, with alice allowing the shell tool.
+
+| Agent | In the pod | Observed against the pinned build | Assumed, not observed |
+|---|---|---|---|
+| `stub` | `stub_acp` (ours) | everything, in unit tests and every `live_*` e2e scenario | nothing |
+| `claude_code` | `claude-agent-acp` 0.95.0, ACP v1, over the image's `claude` | modes (`default`, `acceptEdits`, `plan`, `bypassPermissions`), a permission request before the shell tool, steering (`injected`), a model switch to `opus` (the next turn's usage names `claude-opus-5-5`), usage, `loadSession`, the `claude-ai-login` method hidden | questions (AskUserQuestion as a form elicitation) and diffs, read from its source. The deny reason sent as a steer |
+| `codex` | `codex-acp` 2.2.2 over the image's `codex` | the mode as a config option (`read-only`, `workspace-write`, `agent-full-access`), `collaboration_mode=plan`, a permission request before the shell tool with `cancel` as its only reject option, steering, a model switch to `gpt-5.5`, usage, `loadSession` | questions and diffs, read from its source. That `cancel` ends the turn is read from its source. The runner's handling is tested with the stub's `[stub:cancel]` |
+| `copilot` | our shim over `@github/copilot-sdk` 1.0.26 | modes `auto` and `ask`, a permission request before the shell tool, steering as an immediate send, a model switch, usage, the deny reason as the SDK's feedback | nothing beyond the gaps in its caps |
+| `kiro` | `kiro-cli acp` 2.34.0 | `initialize`, its modes (which are agents), `loadSession`, no steering, no model option | everything about a turn: the capture had no real key, and its prompt failed on the fake one. The dialect stays unverified and the agent experimental |
+
+Copilot's shim has known gaps, and its caps say so: no questions (no elicitation), no diffs in tool content (the commit has them), no `session/load`, and no `edits` or `plan` mode of its own (`edits` maps to the SDK's `ask`, and the broker lets edits through).
+
+### Durability and reconnect
+
+| Failure | Event log | Pending request | Queue, steers, settings | Commit |
+|---|---|---|---|---|
+| A client disconnects | Intact. The client resumes at its cursor: snapshot, replay, `synced` | Still parked in the runner. The snapshot lists it as pending | Rows, unaffected | Unaffected |
+| dispatch-api restarts | The runner keeps up to 20,000 unacked events and resends them. Ingest dedupes on `seq`. Deltas during the gap are lost, and the durable chunks cover them | Still parked. An answer committed after the restart reaches the agent (e2e `live_cp_restart`) | Rows. The next DirectiveSet is the whole truth | Report PUTs retry |
+| The agent ignores `session/cancel` | Intact. `agent.restarted` is emitted | Resolved `turn_end` | Re-applied to the respawned agent | The turn reports `interrupted` (e2e `live_stuck`) |
+| The agent process dies | Intact | Resolved `turn_end` | Re-applied after the respawn, which reloads the ACP session where `caps.reload` | The turn reports `agent_failed` |
+| The runner or sandbox is lost | Everything acked stays. The unacked tail is lost | `expired`, derived from "the attempt has an outcome". Answering it is refused `expired` | The queue runs in attempt n+1. Settings and allow rules are applied again | The last published commit. The running turn re-runs from the head (e2e `live_lost`) |
+
+A live session on a lost sandbox starts its agent cold, as a retried attempt always has: a new ACP session, briefs of the earlier turns in the first prompt, the same published head. The person keeps the whole conversation in the log and sees the attempt number change.
+
+### No pod-served UI, and why
+
+A person drives the session from the AIDLC app, or from a local client on the same protocol. The link the app hands out is a deep link to its own session page, plus a copyable `aidlc attach <task>` line. No UI is served from the pod, and the app offers no "both".
+
+The only way into a pod is the OpenSandbox server proxy, which does not authenticate in our single-tenant deploy (measured, [grounding/opensandbox.md](arena-live/grounding/opensandbox.md)). One NetworkPolicy is the whole barrier, and every new path into the pod widens it. A direct `secureAccess` ingress link is a bearer capability: not bound to a person, with no lifetime cap and no revocation short of rotating a cluster key. A pod UI would also be a second driver next to the lease, running JavaScript the agent can rewrite. A dev-server preview, if it comes later, goes through dispatch-attach's ticketed relay to execd `/proxy/<port>`, which was measured to carry HTTP and WebSocket on 1.1.1. It is never the agent session.
+
+### Measured latencies
+
+Measured on kind on a Mac with `uv run --with websockets python scripts/e2e.py live_stream live_permission live_interrupt` (`.local/e2e-live-latency.txt`). The client runs on the host and reaches dispatch-api through the NodePort. The agent is the stub, and the gateway answers canned. Each time is taken on the client's monotonic clock, from sending a frame to the arrival of the frame named.
+
+| What | Median (min to max, n) | What it includes |
+|---|---|---|
+| `send` command to `turn.started` at the client | 0.015 s (0.014 to 0.025, n=5) | the command's transaction (receipt and turn row), the NOTIFY, `directives_for`, the push down the link, the runner starting the turn, and `turn.started` back through ingest and NOTIFY. No agent work: `turn.started` is emitted before the prompt |
+| `POST /turns` to `turn.started` at the client | 0.039 s (0.015 to 0.040, n=3) | the same path behind an HTTP request that also builds the task view for its answer |
+| `turn.started` to the first delta at the client | 0.062 s (0.053 to 0.095, n=5) | the stub's own work, which includes one call to the canned gateway (0.017 s on the runner's clock, from `turn.started` to the first `agent.text`), then the 50 ms delta window, the link, NOTIFY `task_live` and the client socket. The window is most of it |
+| `request.opened` to `request.resolved` at the client, answer sent at once | 0.007 s (0.007 to 0.009, n=4) | the answer's transaction, the push down the link, the runner resolving the Future, and `request.resolved` back. It does not include a person reading the prompt |
+| `request.opened` to the tool call `in_progress` at the client | 0.035 s (0.032 to 0.041, n=3) | the round trip above, plus the agent hearing the allow and reporting the tool call. `agent.tool_call` waits for the next flush of the durable lane. Here the agent's text right after rode a 50 ms delta flush. A tool call with no text after it can wait up to the 250 ms window (inferred from `link.py`, not measured) |
+| `interrupt` command to `turn.finished interrupted` at the client | 0.046 s (0.043 to 0.064, n=3) | the command, the push, `session/cancel`, the stub stopping, the git snapshot of the partial patch, and `turn.finished` back. The e2e check is under 2 s |
+
+For comparison, a follow-up through the old long poll measured 0.34 s from POST to `turn.started`. The arena estimated 60 to 80 ms to the first token, and the measured 62 ms sits inside that. The full e2e run (`.local/e2e-full-live.txt`) gave medians within 7 ms of each row above. It also timed the local clients once each: `aidlc attach` from the prompt shown to the answer resolved after a keypress in 0.052 s, and `aidlc acp` from `session/prompt` to the first chunk in 0.085 s. These are single-replica numbers on a loaded laptop with a stub agent, five runs or fewer each. They show the overhead the session adds. They say nothing about a real model's time to first token.
+
+### Tradeoffs accepted
+
+- We accept a Node runtime and two more npm packages (`claude-agent-acp`, `codex-acp`) plus our Copilot shim in the agent image, in exchange for one protocol and one normalizer at the agent hop. The adapters run the image's pinned CLIs, so no second `claude` or `codex` ships.
+- We accept owning the Copilot shim, in exchange for permission prompts that gate, which `copilot --acp` does not do (#4537).
+- We accept that up to 250 ms of text is not yet durable, in exchange for about four rows a second per streaming block instead of a row per token. A reconnect closes that gap. A runner crash loses it.
+- We accept deltas riding Postgres NOTIFY, with its 8000-byte payload cap and Postgres on the hot path, in exchange for no sticky routing and no new broker.
+- We accept a per-person driver lease, so two tabs of one person can both send, in exchange for moving between devices without a takeover.
+- We accept that a lost sandbox expires its open prompts, and that the re-run turn asks again unless an allow rule covers it, in exchange for sandboxes that still hold nothing worth saving.
+- We accept that Claude on a subscription keeps the turn-by-turn CLI path, so it has no live features, in exchange for staying inside the Agent SDK's terms.
+
+### Open questions and risks
+
+1. **Codex's own sandbox under gVisor.** In `ask` and `plan`, Codex runs in `read-only`, where it runs read-only commands in its own bubblewrap sandbox without asking. The capture logged that no `bubblewrap` was on `PATH`, so Codex used its bundled one. Whether that sandbox works inside a gVisor pod, and what Codex does when it does not, was not tested on kind.
+2. **Codex after a model switch.** The turn captured after the switch to `gpt-5.5` was a one-sentence text reply. No tool call on the switched model has been observed.
+3. **Claude model aliases.** `claude-agent-acp` offers aliases (`default`, `opus`, `fable`, `sonnet`, `haiku`), not model ids. The pinned SDK decides what each alias means, and the gateway must route whatever id that is. A pinned-version bump can move an alias.
+4. **The Copilot shim's limits.** No questions, no diffs, no `session/load` (a respawn starts cold with briefs), and no plan mode. Does the SDK's runtime honour every `COPILOT_PROVIDER_*` setting the CLI does, beyond the BYOK case tested?
+5. **Kiro is unverified.** No turn has run against a real Kiro account, so its modes, prompts and errors are untested. It stays `experimental`, with conservative caps (`auto`, `ask`, no steer, no model switch).
+6. **Subscription Claude stays turn by turn.** A live session on a person's own Claude plan needs either a stream-json translator over the CLI or a change in Anthropic's terms. Until then it has no streaming deltas, prompts or steering.
+7. **The Agent SDK and claude.ai login.** Anthropic's Agent SDK terms bar third-party products from offering claude.ai login. The live path hides the method (`--hide-claude-auth`), and `LIVE_CAPS` keeps subscription Claude off the live path. Legal should confirm that gateway-mode use of `claude-agent-acp` is inside the terms.
+8. **Question answers are stored unredacted.** A person types them, and they go to the agent and into `permission_answer.answer_values` as typed. Should we store only their shape?
+9. **Delta fan-out at scale.** At what session count does NOTIFY for deltas need its own fan-out? Multi-replica dispatch-api was not tested on kind.
+10. **Local clients need a person's own credential.** `aidlc login` saves a tenant token and a name, which only kind trusts as `X-Actor`. Production needs the OIDC device flow, the same open question as [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) question 1.
+
 ## Measured on this cluster
 
-Numbers below come from `.local/clean-os.txt` and `.local/final-run.txt` (5 serial samples unless stated). The client sits on the Mac host, so each includes the NodePort hop.
+The first three rows come from the full e2e run on the live path (`.local/e2e-full-live.txt`, 5 serial samples unless stated), the rest from `.local/clean-os.txt` and `.local/final-run.txt`. The client sits on the Mac host, so each includes the NodePort hop.
 
 | What | Value | Note |
 |---|---|---|
-| POST /v1/runs to `runner.started`, warm pool | p50 0.94-0.96 s, max 0.99 s | claim about 0.35 s (spike), bind, StartRunner, runner boot |
-| POST /v1/runs to `turn.started`, warm pool | p50 1.45-1.46 s, max 1.50 s | adds the clone and the first inbox poll |
-| Follow-up POST to `turn.started` | 0.34-0.35 s | NOTIFY wakes the parked poll in the same process |
+| POST /v1/runs to `runner.started`, warm pool | p50 0.99 s, max 1.03 s | claim about 0.35 s (spike), bind, StartRunner, runner boot. 0.94-0.96 s before the link |
+| POST /v1/runs to `turn.started`, warm pool | p50 1.46 s, max 1.49 s | adds the clone, the link's first DirectiveSet and the ACP agent's start |
+| Follow-up POST to `turn.started` | 0.03 s (n=1, `interactive`) | the NOTIFY reaches the link in the same process, which pushes the new set. 0.34-0.35 s through the old long poll |
 | Pool miss, created to runner started | 11-21 s | A pool pod is Ready 3 s after creation. The rest is most likely the pool's allocation recheck (5 s, sourced from OpenSandbox's operator docs) plus quota waits. Inferred, not measured. Size `bufferMin` to the expected burst |
 | Idle close | at exactly `idle_timeout_s` after the last activity | observed on a leftover session: 600 s, with the final commit published |
 
