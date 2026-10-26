@@ -10,7 +10,6 @@ import sys
 import time
 from contextlib import asynccontextmanager
 
-import pytest
 from live_kit import LinkRunner, event
 from test_api import (  # noqa: F401 - fixtures
     ACME,
