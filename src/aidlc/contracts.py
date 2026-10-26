@@ -704,8 +704,8 @@ class TextContent(BaseModel):
 
 
 class AgentToolCall(BaseModel):
-    """agent.tool_call: the whole tool call, emitted on every status change, so the latest one per tool_call_id is
-    the truth. Output between status changes rides the delta lane as stream "t:<tool_call_id>"."""
+    """agent.tool_call: the whole tool call, emitted whenever any part of it changes (its status, input, content), so
+    the latest one per tool_call_id is the truth."""
 
     tool_call_id: str
     title: str
@@ -911,7 +911,7 @@ class Events(BaseModel):
     events: tuple[RunnerEvent, ...] = Field(min_length=1)
 
 
-DeltaKind = Literal["text", "thought", "tool_output"]
+DeltaKind = Literal["text", "thought"]
 
 
 class Delta(BaseModel):
@@ -919,7 +919,7 @@ class Delta(BaseModel):
 
     type: Literal["delta"] = "delta"
     turn_no: int
-    stream: str  # "m:<id>" (text, thought) or "t:<tool_call_id>" (tool output)
+    stream: str  # "m:<id>", the agent.text or agent.thought block it previews
     kind: DeltaKind
     offset: int = Field(ge=0)
     text: str = Field(min_length=1, max_length=DELTA_MAX_CHARS)

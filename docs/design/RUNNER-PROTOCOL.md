@@ -74,7 +74,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 
 **Ack and resend.** Every event gets the next gapless `seq` and stays in the runner's buffer until an `Ack` covers it. After a reconnect the runner resends every unacked event, and ingest dedupes on `(task_id, attempt_no, seq)`. More than 20,000 unacked events end the attempt as infra. `request.*`, `turn.*`, `user.message`, `session.settings` and `agent.restarted` go at once. Other events wait up to 250 ms, so a burst goes out as one frame. `link.flush` waits for the Ack before each turn report, so the events of a turn are stored before its report.
 
-**Deltas.** The runner merges contiguous text of one stream for 50 ms, then sends it. A delta longer than 4096 characters (`DELTA_MAX_CHARS`) splits into several frames with advancing offsets, because each frame rides one Postgres NOTIFY. Deltas are never stored and never resent. While the link is down they are dropped, and the durable `agent.text` chunk for the same offsets follows. Text in both lanes is addressed by `(stream, offset)` in redacted characters. A stream is `m:<id>` for one text or thought block, or `t:<tool_call_id>` for tool output.
+**Deltas.** The runner merges contiguous text of one stream for 50 ms, then sends it. A delta longer than 4096 characters (`DELTA_MAX_CHARS`) splits into several frames with advancing offsets, because each frame rides one Postgres NOTIFY. Deltas are never stored and never resent. While the link is down they are dropped, and the durable `agent.text` chunk for the same offsets follows. Text in both lanes is addressed by `(stream, offset)` in redacted characters. A stream is `m:<id>`, one text or thought block. Tool output has no delta: it rides `agent.tool_call`.
 
 **Heartbeat.** A WebSocket ping every 10 s is the heartbeat. Ingest writes `attempt.runner_seen_at` at most every 20 s, and `decide` calls a runner stale after 60 s. Every 10 s ingest also checks that the attempt is still the task's live one.
 
@@ -117,7 +117,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 - **Restart.** A respawned agent reloads its session with `session/load` where `LIVE_CAPS[kind].reload` is true. Otherwise it starts a new session, and the next prompt carries the briefs of the attempt's finished turns.
 - **Steer.** A steer goes to the running prompt through the dialect's `steer_method` (`_session/steering`). One the agent took is emitted as `user.message{source: "steer"}`. One the agent refused, or one whose turn ended first, is missed, and the control plane says so.
 - **Settings.** `session/set_mode` or `session/set_config_option`, per the dialect. A change the agent refuses mid-turn is retried when the turn ends. The runner emits `session.settings{rev, settings, applied, reason, available_modes, available_models}`.
-- **Updates.** `session/update` becomes canonical events: `agent.text` and `agent.thought` (with deltas), `agent.tool_call` (the whole entity on each status change, diffs clipped at 64 KiB a side), `agent.plan` and `agent.usage`. No ACP shape leaves `acp.py`.
+- **Updates.** `session/update` becomes canonical events: `agent.text` and `agent.thought` (with deltas), `agent.tool_call` (the whole entity whenever any part of it changes, diffs clipped at 64 KiB a side), `agent.plan` and `agent.usage`. No ACP shape leaves `acp.py`.
 
 ### Dialects
 

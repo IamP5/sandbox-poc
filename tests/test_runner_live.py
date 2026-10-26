@@ -308,6 +308,20 @@ async def test_driver_failure_is_an_error_result_the_dialect_classifies(tmp_path
     assert classify(infra.error.message, infra.error.status, "", driver.ctx)[0] == "infra"
 
 
+def test_driver_tells_every_change_to_a_tool_call_not_only_its_status(tmp_path):
+    updates: list = []
+    driver = AcpDriver(DIALECTS[AgentKind.STUB], None, updates.append, None, learn=lambda m: None)
+    diff = {"type": "diff", "path": "src/a.py", "oldText": None, "newText": "x = 1\n"}
+    for update in ({"sessionUpdate": "tool_call", "toolCallId": "tc", "title": "Edit", "kind": "edit", "status": "pending"},
+                   {"sessionUpdate": "tool_call_update", "toolCallId": "tc", "content": [diff]},
+                   {"sessionUpdate": "tool_call_update", "toolCallId": "tc", "content": [diff]},
+                   {"sessionUpdate": "tool_call_update", "toolCallId": "tc", "status": "completed"}):
+        driver._notified("session/update", {"sessionId": "s", "update": update})
+    calls = [u.call for u in updates if isinstance(u, ToolUpdate)]
+    assert [(c.status, len(c.content)) for c in calls] == [("pending", 0), ("pending", 1), ("completed", 1)]
+    assert calls[1].content[0].new_text == "x = 1\n", "the diff reaches the log before the tool completes"
+
+
 # --------------------------------------------------------------------------- the dialect table
 
 

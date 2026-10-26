@@ -552,7 +552,7 @@ class AcpDriver:
             self._on_update(UsageUpdate({k: v for k, v in u.items() if k != "sessionUpdate"}))
 
     def _merge_tool(self, u: dict) -> AgentToolCall:
-        """tool_call and tool_call_update into the whole entity; a new one or a status change is news."""
+        """tool_call and tool_call_update into the whole entity; a new one, or any change to it, is news."""
         tid = str(u.get("toolCallId") or "unknown")
         old = self._tools.get(tid)
         fields: dict[str, Any] = {}
@@ -575,6 +575,6 @@ class AcpDriver:
         else:
             call = old.model_copy(update=fields)
         self._tools[tid] = call
-        if old is None or old.status != call.status:
+        if call != old:
             self._on_update(ToolUpdate(call))
         return call
