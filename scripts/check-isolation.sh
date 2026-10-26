@@ -234,9 +234,10 @@ out=$(kubectl -n aidlc-os-sandboxes exec "$pod" -c sandbox -- cat /workspace/key
       kubectl -n aidlc-os-sandboxes exec -i "$pod" -c sandbox -- python3 - exec <<<"$PROBE")
 for vantage in descendant exec; do
   who=$([[ $vantage == descendant ]] && echo "a child of the runner" || echo "a kubectl exec")
-  for what in environ mem maps fd ptrace; do
+  for what in environ mem maps fd; do
     expect "$vantage runner-$what denied" "uid 10001 as $who cannot read the runner's $what"
   done
+  expect "$vantage runner-ptrace denied" "uid 10001 as $who cannot ptrace the runner"
   expect "$vantage environ-key absent" "no environ that uid 10001 as $who can read holds AIDLC_LINK_KEY"
 done
 started=$(psql "SELECT runner_started_at FROM attempt WHERE task_id = '$tid'")
