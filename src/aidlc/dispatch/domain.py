@@ -49,6 +49,7 @@ from aidlc.contracts import (
     DirectiveSet,
     FinalReport,
     Interrupt,
+    LINK_HEARTBEAT_S,
     LivePolicy,
     LiveSettings,
     Purpose,
@@ -70,11 +71,13 @@ from aidlc.live_protocol import (
 
 _ATTEMPT_NAME = re.compile(r"^t-([0-9a-z]{26})-a([1-9][0-9]?)$")
 
-HEARTBEAT_STALE = timedelta(seconds=60)
+HEARTBEAT_WRITE = timedelta(seconds=2 * LINK_HEARTBEAT_S)  # ingest moves runner_seen_at at most this often
+HEARTBEAT_STALE = 3 * HEARTBEAT_WRITE
 LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing from the server's list
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives
 DRIVER_LEASE_S = 30
+DRIVER_LEASE_RENEW_S = DRIVER_LEASE_S / 3
 APP_ACTOR = "app"  # a service run with no person behind it, so never a subscription
 
 # --------------------------------------------------------------------------- identity

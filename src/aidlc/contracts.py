@@ -858,6 +858,7 @@ class DirectiveSet(BaseModel):
 LINK_PATH = "/internal/v1/attempts/{task_id}/{attempt_no}/link"
 LINK_SUPERSEDED = 4409  # a newer link for this attempt took over (attempt.link_epoch moved on)
 LINK_GONE = 4410
+LINK_HEARTBEAT_S = 10.0  # the runner sends a frame at least this often; ingest and the reconciler count in these
 DELTA_MAX_CHARS = 4096  # one Delta rides a Postgres NOTIFY across replicas; longer text splits into several frames
 
 
@@ -872,7 +873,7 @@ class Hello(BaseModel):
 
 
 class LinkState(BaseModel):
-    """Sent on change, and as the heartbeat: whenever HEARTBEAT_S (10 s) passed since the runner's last frame,
+    """Sent on change, and as the heartbeat: whenever LINK_HEARTBEAT_S passed since the runner's last frame,
     changed or not, so an idle runner still moves runner_seen_at, which only an inbound frame moves."""
 
     type: Literal["state"] = "state"

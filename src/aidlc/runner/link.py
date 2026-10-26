@@ -15,6 +15,7 @@ from aidlc.contracts import (
     EVENTS_PER_BATCH_MAX,
     GRANT_HEADER,
     LINK_GONE,
+    LINK_HEARTBEAT_S,
     LINK_KEY_HEADER,
     LINK_PATH,
     LINK_SUPERSEDED,
@@ -37,7 +38,7 @@ log = logging.getLogger("aidlc.runner")
 EVENT_WINDOW_S = 0.25
 DELTA_WINDOW_S = 0.05
 PING_INTERVAL_S = 10.0
-HEARTBEAT_S = 10.0
+HEARTBEAT_S = LINK_HEARTBEAT_S
 LINK_BUFFER_EVENTS = 20_000
 RECONNECT_REASON = "reconnect"
 URGENT: frozenset[str] = frozenset({"user.message", "session.settings", "agent.restarted"})

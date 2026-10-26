@@ -34,11 +34,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from aidlc.dispatch.domain import Act, Actor, authorize
 from aidlc.dispatch.live_domain import terminal_control_allowed
 from aidlc.dispatch.opensandbox_backend import EXECD_PORT, OpenSandboxConfig
-from aidlc.dispatch.store import AttachStore, create_pool, listen_forever
+from aidlc.dispatch.store import LEASE_TTL, AttachStore, create_pool, listen_forever
 
 log = logging.getLogger(__name__)
 AUTH_TIMEOUT_S = 10
-LEASE_RENEW_S = 10
+LEASE_RENEW_S = LEASE_TTL.total_seconds() / 3
 PTY_CWD = "/workspace/repo"
 
 

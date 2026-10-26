@@ -24,7 +24,7 @@ from aidlc.contracts import (
     LinkState,
     RunnerFrame,
 )
-from aidlc.dispatch.domain import Actor, DriverLease
+from aidlc.dispatch.domain import DRIVER_LEASE_RENEW_S, HEARTBEAT_WRITE, Actor, DriverLease
 from aidlc.dispatch.live_domain import ingest_rows, refused_row, request_fate, steer_fate
 from aidlc.dispatch.live_store import LiveStore, SessionRows
 from aidlc.dispatch.store import AttemptGone, EventRecord, LinkSuperseded, TaskRecord, UnknownTask
@@ -51,10 +51,10 @@ from aidlc.live_protocol import (
 log = logging.getLogger(__name__)
 HELLO_TIMEOUT_S = 10.0
 LINK_CHECK_S = 10.0
-HEARTBEAT_WRITE_S = 20.0
+HEARTBEAT_WRITE_S = HEARTBEAT_WRITE.total_seconds()
 NOTIFY_MAX_BYTES = 7000  # Postgres caps a NOTIFY payload at 8000 bytes, the prefix included
 REPLAY_MAX = 10_000
-LEASE_RENEW_S = 10.0
+LEASE_RENEW_S = DRIVER_LEASE_RENEW_S
 
 _runner_frame: TypeAdapter[RunnerFrame] = TypeAdapter(RunnerFrame)
 
