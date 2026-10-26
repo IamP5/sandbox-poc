@@ -73,7 +73,6 @@ def test_caps_match_what_the_agent_advertised_and_did(kind):
     assert caps.model_switch == (result(record, "set_model") is not None) == (d.model_config_id is not None)
     if caps.usage:
         assert any(u["sessionUpdate"] == "usage_update" for u in updates(record))
-    assert not {m["id"] for m in init["authMethods"]} & set(d.hide_auth_methods)
 
 
 @pytest.mark.parametrize("kind", [k for k in VENDORS if DIALECTS[k].verified])
@@ -176,16 +175,26 @@ def test_claude_runs_the_pinned_cli_through_the_gateway_without_the_claude_ai_lo
     d = DIALECTS[AgentKind.CLAUDE_CODE]
     env = d.env(ctx)
     assert d.argv(ctx) == ["claude-agent-acp", "--hide-claude-auth"]
+    offered = {m["id"] for m in result(fixture(AgentKind.CLAUDE_CODE), "initialize")["authMethods"]}
+    assert "claude-ai-login" not in offered, "the captured gateway launch hides the claude.ai login"
     assert env["ANTHROPIC_BASE_URL"] == "http://gw:8080" and env["ANTHROPIC_AUTH_TOKEN"] == "GRANT"
     assert env["CLAUDE_AGENT_ACP_PROTOCOL"] == "v1" and env["IS_SANDBOX"] == "1"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert env["CLAUDE_CODE_EXECUTABLE"].endswith("claude")
 
 
-def test_subscription_claude_never_reaches_the_live_path():
-    from aidlc.contracts import AgentSpec
-    spec = AgentSpec(kind=AgentKind.CLAUDE_CODE, auth="subscription")
-    assert spec.live_caps is None and not LIVE_CAPS[AgentKind.CLAUDE_CODE].subscription
+def test_subscription_claude_runs_the_sdk_on_the_owners_login_and_nothing_of_ours(tmp_path):
+    ctx = ctx_for(AgentKind.CLAUDE_CODE, tmp_path, auth="subscription")
+    ctx = replace(ctx, egress_proxy_url="http://egress-proxy:3129")
+    d = DIALECTS[AgentKind.CLAUDE_CODE]
+    env = d.env(ctx)
+    assert d.argv(ctx) == ["claude-agent-acp"], "the claude.ai login is the session's credential"
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "home" / ".claude")
+    assert env["HTTPS_PROXY"] == "http://egress-proxy:3129"
+    assert not {"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} & env.keys(), "they outrank /login"
+    assert "GRANT" not in env.values()
+    assert "ANTHROPIC_MODEL" not in env, "an unset model leaves the plan's own default"
+    assert d.env(ctx_for(AgentKind.CLAUDE_CODE, tmp_path, auth="subscription", model="opus"))["ANTHROPIC_MODEL"] == "opus"
 
 
 async def test_codex_gets_the_gateway_as_its_provider_in_its_own_config(tmp_path):

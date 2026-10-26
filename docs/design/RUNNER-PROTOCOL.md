@@ -41,7 +41,7 @@ Base `INGEST_URL/internal/v1/attempts/{task_id}/{attempt_no}`. Every call, the l
 
 | Call | Body or answer | Notes |
 |---|---|---|
-| `GET /input` | `RunnerInput` | Fixed for the attempt. `live` is a `LivePolicy` on the live path, and null on the turn-by-turn CLI path (subscription Claude, an enrollment) |
+| `GET /input` | `RunnerInput` | Fixed for the attempt. `live` is a `LivePolicy` on the live path, and null for an enrollment, which runs no turn |
 | `WS /link` | the link, below | One per attempt. It carries the directives down and the events up, and its frames are the heartbeat |
 | `PUT /turns/{turn_no}/report` | `TurnReport` | Idempotent upsert until the turn is published |
 | `PUT /report` | `FinalReport` | Once, right before exit |
@@ -129,7 +129,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 | Agent | argv | Mode mapping (auto, ask, edits, plan) | Notes |
 |---|---|---|---|
 | `stub` | `python -m aidlc.runner.stub_acp` | `auto`, `ask`, `edits`, `plan` | Ours. Deterministic and keyless |
-| `claude_code` | `claude-agent-acp --hide-claude-auth` | `bypassPermissions`, `default`, `acceptEdits`, `plan` | Gateway mode only. Runs the image's pinned `claude` (`CLAUDE_CODE_EXECUTABLE`), with `CLAUDE_AGENT_ACP_PROTOCOL=v1`. The `claude-ai-login` method is hidden |
+| `claude_code` | `claude-agent-acp --hide-claude-auth` in gateway mode, `claude-agent-acp` on a subscription | `bypassPermissions`, `default`, `acceptEdits`, `plan` | Runs the image's pinned `claude` (`CLAUDE_CODE_EXECUTABLE`), with `CLAUDE_AGENT_ACP_PROTOCOL=v1`. Gateway mode hides the `claude-ai-login` method. On a subscription the env carries no gateway URL or grant, only `CLAUDE_CONFIG_DIR` (the owner's `/login`), the vendor proxy and a model the task names. The adapter's own sign-out respawn works only under `--hide-claude-auth`, so after a `credential_expired` turn the runner restarts the agent before the next turn |
 | `codex` | `codex-acp` | `agent-full-access`, `read-only`, none, `read-only` | The mode is a config option. `plan` also sets `collaboration_mode=plan`. Codex has no `edits`, because its only edit preset, `workspace-write`, also runs every shell command unasked. The API refuses `configure edits` for Codex (`unsupported`). `prepare` writes `$CODEX_HOME/config.toml` with the gateway provider, because codex-acp passes no flags to `codex app-server`. Runs the image's `codex` (`CODEX_PATH`) |
 | `copilot` | `node /opt/aidlc/copilot-acp/index.js` | `auto`, `ask`, `ask`, none | Our ACP agent over `@github/copilot-sdk` 1.0.26, because `copilot --acp` approves tool calls itself (#4537). BYOK to the gateway from the same `COPILOT_PROVIDER_*` env as the CLI |
 | `kiro` | `kiro-cli acp` | `kiro_default`, `kiro_default`, none, none | Experimental. Its modes are agents, not permission modes, so the broker applies ours. `prepare` fetches the vendor key with the grant. No steering and no model option |
@@ -165,7 +165,7 @@ When `RunnerInput.agent.auth` is `subscription`, the profile is `agent.subscript
 
 ## Agent adapters: the turn-by-turn CLI path
 
-When `RunnerInput.live` is null, each turn runs one CLI process with stdin closed and every prompt bypassed. In production that is only Claude on a subscription, until a stream-json translator exists, because the Agent SDK's terms bar offering claude.ai login (`LIVE_CAPS[claude_code].subscription` is false). An enrollment also has no live agent, but it takes no turns. The adapters of the other agents stay, and `tests/test_runner.py` drives them.
+When `RunnerInput.live` is null, each turn runs one CLI process with stdin closed and every prompt bypassed. No work task takes this path any more: every agent runs live in both auth modes, and an enrollment, the one session without a live agent, takes no turns. The adapters stay until they are removed, and `tests/test_runner.py` drives them.
 
 `AGENTS[kind].adapter` names a class in `aidlc.runner.adapters`. Each adapter is pure apart from one generic subprocess driver:
 

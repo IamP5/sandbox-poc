@@ -166,10 +166,7 @@ class TaskSpec(BaseModel):
             return self
         if not self.interactive and mode != "auto":
             raise ValueError("a batch task runs auto: nobody is there to answer")
-        caps = self.agent.live_caps
-        if caps is None:
-            raise ValueError(f"{self.agent.kind.value} on a subscription runs turn by turn: it has no live mode")
-        if mode not in caps.modes:
+        if mode not in self.agent.live_caps.modes:
             raise ValueError(f"{self.agent.kind.value} has no {mode} mode")
         return self
 
@@ -1064,7 +1061,7 @@ def grant_ttl_s(spec: TaskSpec) -> int:
 
 
 def live_policy(spec: TaskSpec) -> LivePolicy | None:
-    if spec.purpose is Purpose.ENROLL or spec.agent.live_caps is None:
+    if spec.purpose is Purpose.ENROLL:
         return None
     return LivePolicy(mode=initial_settings(spec).mode, permission_timeout_s=spec.live.permission_timeout_s)
 

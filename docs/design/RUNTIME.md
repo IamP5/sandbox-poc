@@ -108,7 +108,7 @@ The reconciler has no Kubernetes credential. The rest of a runner's env comes fr
 | Call | Returns |
 |---|---|
 | `POST /v1/runs` + `Idempotency-Key` | 201 run (200 on replay, 422 on a changed body or an unavailable agent). A task may carry `live: {mode, permission_timeout_s}`: the first mode (default `ask` when interactive, `auto` for batch) and how long a request waits on a person (30 s to 8 h, default what the turn has left) |
-| `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `owner`, `state`, `turns`, `branch`, `terminal`, `caps`, `result`, `blocker`, and `needs: "answer"` while the agent waits on a person. `caps.live` is the agent's `LiveCaps`, or null for a session that runs turn by turn |
+| `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `owner`, `state`, `turns`, `branch`, `terminal`, `caps`, `result`, `blocker`, and `needs: "answer"` while the agent waits on a person. `caps.live` is the agent's `LiveCaps`, or null for an enrollment |
 | `POST /v1/tasks/{id}/live`, `{}` | 201 `{url, ticket, expires_in_s: 60}`: a single-use ticket for a browser's session socket. Needs READ |
 | `WS /v1/tasks/{id}/live`, subprotocol `aidlc.session.v1` | the live session socket, below |
 | `POST /v1/tasks/{id}/commands`, `{id, cmd}` | 202 with the `Receipt`, or the refusal's status with `{error, detail, receipt}`: 403 `not_owner`; 409 `not_driver`, `batch`, `refused`, `not_running`, `already_answered`, `expired`; 422 `steer_unsupported`, `unsupported`, `bad_answer`; 404 `unknown_request`. Resending a command id returns the same receipt |

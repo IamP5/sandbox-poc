@@ -20,6 +20,7 @@ from pydantic import TypeAdapter
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
+from test_runner import IN_SESSION, stub_login
 from websockets.http11 import Response
 
 from aidlc.contracts import (
@@ -817,10 +818,11 @@ def turns(*instructions: str, mode: str = "auto", timeout_s: int = 60) -> Callab
 class LiveHarness:
 
     def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable, mode: str = "auto",
-                 verify: tuple[str, ...] = (VERIFY,), permission_timeout_s: int | None = None) -> None:
+                 verify: tuple[str, ...] = (VERIFY,), permission_timeout_s: int | None = None,
+                 agent: dict | None = None) -> None:
         self.link = FakeLinkServer(script)
         inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None,
-                          verify_commands=verify, agent={"kind": "stub", "stub_sleep_s": 0},
+                          verify_commands=verify, agent={"kind": "stub", "stub_sleep_s": 0, **(agent or {})},
                           live={"mode": mode, "permission_timeout_s": permission_timeout_s}).model_dump(mode="json")
         self.final: FinalReport | None = None
         fake = self
@@ -1008,6 +1010,28 @@ async def test_live_interrupt_stops_the_turn_and_the_next_runs_in_one_session(tm
     assert (t1.status, t1.reason) == ("interrupted", "interrupted by directive")
     assert t2.status == "succeeded" and t2.agent_session_ref == t1.agent_session_ref
     assert "agent.restarted" not in h.link.types()
+
+
+async def test_live_an_expired_login_blocks_the_turn_and_a_new_login_gets_a_new_agent(tmp_path, git_url, gateway,
+                                                                                      monkeypatch):
+    home = tmp_path / "home"
+    stub_login(home, "sk-ant-oat-FAKE-first")
+
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 not in f.turns:
+            return dset(run(1, "Write it [stub:401]"))
+        if 2 not in f.turns and not f.of("agent.restarted"):
+            stub_login(home, "sk-ant-oat-FAKE-second")
+        return turns("unused", "Add tests")(f)
+
+    h = LiveHarness(tmp_path, git_url, gateway, script, agent=IN_SESSION)
+    assert await h.run(monkeypatch) == 0
+    f = h.link
+    t1 = f.turns[1]
+    assert t1.status == "blocked" and t1.blocker is not None and t1.blocker.kind == "credential_expired"
+    [restarted] = f.of("agent.restarted")
+    assert restarted.data["reason"] == "the owner signed in again" and restarted.turn_no is None, "before turn 2 starts"
+    assert f.turns[2].status == "succeeded"
 
 
 async def test_live_an_agent_ignoring_cancel_is_respawned_and_goes_on(tmp_path, git_url, gateway, monkeypatch):

@@ -288,7 +288,7 @@ SUBSCRIPTIONS: Mapping[AgentKind, SubscriptionProfile] = MappingProxyType({
     AgentKind.CLAUDE_CODE: _S(
         Connect.IN_SESSION, Storage.NONE, rotates=False, max_live_per_owner=2, egress=EgressProfile.ANTHROPIC,
         artifacts=(Artifact(ArtifactKind.FILE, ".claude/.credentials.json", readable=False),),
-        terms_url="https://code.claude.com/docs/en/legal-and-compliance", disclosure_version=_DISCLOSURE,
+        terms_url="https://code.claude.com/docs/en/legal-and-compliance", disclosure_version="2026-10-26.1",
         tenant_attestation="anthropic_commercial_terms"),
     AgentKind.CODEX: _S(
         Connect.ENROLL, Storage.SEALED, rotates=True, max_live_per_owner=1, egress=EgressProfile.OPENAI,
@@ -351,7 +351,6 @@ class LiveCaps(BaseModel):
     usage: bool
     reload: bool  # an agent restart inside one attempt resumes the ACP session
     deny_reason: Literal["native", "steer", "none"]  # how the reason of a deny reaches the agent
-    subscription: bool  # the live path runs on the owner's own plan too; False = that plan keeps the turn-by-turn CLI
 
     @model_validator(mode="after")
     def _batch_and_interactive_modes(self) -> LiveCaps:
@@ -364,24 +363,24 @@ _L = LiveCaps
 _ALL_MODES: frozenset[Mode] = frozenset(MODES)
 LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
     AgentKind.STUB: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
-                       reload=True, deny_reason="native", subscription=True),
-    # claude-agent-acp 0.95.0 pinned to ACP v1. Gateway mode only: the Agent SDK's terms bar offering claude.ai login.
+                       reload=True, deny_reason="native"),
+    # claude-agent-acp 0.95.0 pinned to ACP v1. On a subscription it runs on the owner's own /login; see decisions.tsv.
     # questions and diffs are read from its source (AskUserQuestion as a form elicitation, Edit diffs), not observed.
     AgentKind.CLAUDE_CODE: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
-                              reload=True, deny_reason="steer", subscription=False),
+                              reload=True, deny_reason="steer"),
     # codex-acp 2.2.2. Its only reject option on an escalation or a file change is "cancel", which ends the turn, so
     # a deny reason has no turn left to reach; the runner reports that turn interrupted, naming the deny.
     # questions and diffs are read from its source, not observed. No edits: see its Dialect.
     AgentKind.CODEX: _L(modes=frozenset({"auto", "ask", "plan"}), steer=True, model_switch=True, questions=True, diffs=True, usage=True,
-                        reload=True, deny_reason="none", subscription=True),
+                        reload=True, deny_reason="none"),
     # deploy/images/copilot-acp over @github/copilot-sdk 1.0.26; `copilot --acp` auto-approves (#4537). A reject
     # carries the reason as the SDK's feedback, which reaches the model. No elicitation, no diffs, no session/load.
     AgentKind.COPILOT: _L(modes=frozenset({"auto", "ask", "edits"}), steer=True, model_switch=True, questions=False,
-                          diffs=False, usage=True, reload=False, deny_reason="native", subscription=True),
+                          diffs=False, usage=True, reload=False, deny_reason="native"),
     # kiro-cli 2.34.0 acp, experimental: a turn needs a real key. initialize advertises session/load, and neither
     # steering nor a model option.
     AgentKind.KIRO: _L(modes=frozenset({"auto", "ask"}), steer=False, model_switch=False, questions=False, diffs=False,
-                       usage=False, reload=True, deny_reason="none", subscription=True),
+                       usage=False, reload=True, deny_reason="none"),
 })
 
 
@@ -464,9 +463,8 @@ class AgentSpec(BaseModel):
         return Route(profile.credential, profile.egress)
 
     @property
-    def live_caps(self) -> LiveCaps | None:
-        caps = LIVE_CAPS[self.kind]
-        return None if self.auth is AuthMode.SUBSCRIPTION and not caps.subscription else caps
+    def live_caps(self) -> LiveCaps:
+        return LIVE_CAPS[self.kind]
 
 
 # --------------------------------------------------------------------------- task inputs
@@ -506,7 +504,7 @@ class RunnerInput(BaseModel):
     context: tuple[ContextFile, ...] = ()
     verify_commands: tuple[str, ...] = ()
     agent: AgentSpec
-    live: LivePolicy | None = None  # mode resolved; None = the turn-by-turn CLI path (subscription Claude, enrollment)
+    live: LivePolicy | None = None  # mode resolved; None = the turn-by-turn CLI path (enrollment)
 
 
 # --------------------------------------------------------------------------- directives (ingest -> runner)

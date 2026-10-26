@@ -85,8 +85,9 @@ def claude_reset(text: str, now: datetime) -> datetime | None:
     return (at if at > local else at + timedelta(days=1)).astimezone(UTC)
 
 
+# "Authentication required" is ACP's authRequired, which claude-agent-acp sends in place of the CLI's own text.
 CLAUDE = Signals(
-    expired=re.compile(r"Login expired|OAuth token has expired|Failed to authenticate", re.I),
+    expired=re.compile(r"Login expired|OAuth token has expired|Failed to authenticate|Authentication required", re.I),
     limit=re.compile(r"hit your \w+ limit", re.I), reset=claude_reset)
 
 SIGNALS: dict[AgentKind, Signals] = {

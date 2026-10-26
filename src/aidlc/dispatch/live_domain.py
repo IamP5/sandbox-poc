@@ -209,7 +209,7 @@ def _plan(ctx: CommandContext, cmd: Command) -> tuple[Effect, ...] | Denied:
             return _plan_answer(ctx, cmd)
         case Configure():
             caps = ctx.spec.agent.live_caps
-            if not live or caps is None:
+            if not live:
                 return Denied("unsupported", "this session runs turn by turn: it has no live agent to configure")
             if cmd.mode is not None and cmd.mode not in caps.modes:
                 return Denied("unsupported", f"{ctx.spec.agent.kind.value} has no {cmd.mode} mode")

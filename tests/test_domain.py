@@ -18,6 +18,7 @@ from aidlc.contracts import (
     LivePolicy,
     LiveSettings,
     OutcomeDigest,
+    Purpose,
     RepoRef,
     RequestOption,
     RequestResolved,
@@ -628,6 +629,11 @@ def subscription_spec(kind: AgentKind = AgentKind.STUB) -> TaskSpec:
                     agent=AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION))
 
 
+def enrollment_spec() -> TaskSpec:
+    return TaskSpec(key="enroll", purpose=Purpose.ENROLL, interactive=True, owner="alice",
+                    agent=AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION))
+
+
 def test_the_first_command_takes_the_free_lease():
     assert plan_command(cctx(), ALICE, Send(text="next"), T0) == (TAKE, InsertTurn("next", interrupt=False))
     assert plan_command(cctx(), ALICE, Send(text="now", dispatch="interrupt"), T0) == (TAKE, InsertTurn("now", interrupt=True))
@@ -676,9 +682,9 @@ def test_on_a_subscription_only_the_owner_drives_answers_and_configures():
 
 def test_steer_joins_the_running_turn_where_the_agent_can_steer():
     assert plan_command(cctx(), ALICE, Send(text="also refunds", dispatch="steer"), T0) == (TAKE, InsertSteer(1, "also refunds"))
-    turn_by_turn = cctx(subscription_spec(AgentKind.CLAUDE_CODE))
-    assert plan_command(turn_by_turn, ALICE, Send(text="x", dispatch="steer"), T0).code == "steer_unsupported"
-    assert plan_command(turn_by_turn, ALICE, Send(text="x"), T0) == (TAKE, InsertTurn("x", interrupt=False))
+    claude_plan = cctx(subscription_spec(AgentKind.CLAUDE_CODE))
+    assert plan_command(claude_plan, ALICE, Send(text="x", dispatch="steer"), T0) == (TAKE, InsertSteer(1, "x"))
+    assert plan_command(cctx(enrollment_spec()), ALICE, Send(text="x", dispatch="steer"), T0).code == "steer_unsupported"
 
 
 def test_an_answer_by_decision_picks_the_agents_own_option():
@@ -712,7 +718,9 @@ def test_configure_respects_the_agents_caps_and_an_unchanged_setting_writes_only
     assert plan_command(cctx(copilot), ALICE, Configure(mode="edits", model="m2"), T0) == (
         TAKE, SetSettings(LiveSettings(mode="edits", model="m2"), 1))
     assert plan_command(cctx(copilot, rev=4), ALICE, Configure(mode="ask"), T0) == (TAKE,)
-    assert plan_command(cctx(subscription_spec(AgentKind.CLAUDE_CODE)), ALICE, Configure(mode="plan"), T0).code == "unsupported"
+    assert plan_command(cctx(subscription_spec(AgentKind.CLAUDE_CODE)), ALICE, Configure(mode="plan"), T0) == (
+        TAKE, SetSettings(LiveSettings(mode="plan", model=None), 1))
+    assert plan_command(cctx(enrollment_spec()), ALICE, Configure(mode="plan"), T0).code == "unsupported"
 
 
 def test_terminal_control_follows_the_driver():
@@ -725,7 +733,8 @@ def test_terminal_control_follows_the_driver():
 def test_live_policy_and_the_specs_live_rules():
     assert live_policy(spec(False)) == LivePolicy(mode="auto")
     assert live_policy(spec(True)) == LivePolicy(mode="ask")
-    assert live_policy(subscription_spec(AgentKind.CLAUDE_CODE)) is None, "subscription Claude keeps the CLI path"
+    assert live_policy(subscription_spec(AgentKind.CLAUDE_CODE)) == LivePolicy(mode="ask"), "the SDK on the owner's login"
+    assert live_policy(enrollment_spec()) is None, "an enrollment has no turn to run live"
     assert live_policy(subscription_spec()) == LivePolicy(mode="ask")
     with pytest.raises(ValueError, match="batch task runs auto"):
         TaskSpec(key="k", repo=RepoRef(name="demo"), instruction="x", live=LivePolicy(mode="ask"))

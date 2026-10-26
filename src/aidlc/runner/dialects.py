@@ -126,7 +126,6 @@ class Dialect:
     mode_extras: Mapping[Mode, Mapping[str, str]] = field(default_factory=dict)
     model_config_id: str | None = "model"
     steer_method: str | None = "_session/steering"
-    hide_auth_methods: tuple[str, ...] = ()
     rule_key: RuleKey = tool_key
     classify: Classify = classify_claude_shaped
     prepare: Prepare | None = None
@@ -156,10 +155,19 @@ def _stub_env(ctx: SessionContext) -> dict[str, str]:
     return {"ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant}
 
 
+def _claude_argv(ctx: SessionContext) -> list[str]:
+    return ["claude-agent-acp"] if ctx.subscription is not None else ["claude-agent-acp", "--hide-claude-auth"]
+
+
 def _claude_env(ctx: SessionContext) -> dict[str, str]:
-    return {"ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant,
-            "IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "CLAUDE_AGENT_ACP_PROTOCOL": "v1", "CLAUDE_CODE_EXECUTABLE": _cli("claude", ctx),
+    common = {"IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+              "CLAUDE_AGENT_ACP_PROTOCOL": "v1", "CLAUDE_CODE_EXECUTABLE": _cli("claude", ctx)}
+    if ctx.subscription is not None:
+        # The owner's /login lives here, and nothing of ours (base URL, token) may outrank it. An unset model leaves
+        # the plan's own default, which the plan always includes.
+        model = {"ANTHROPIC_MODEL": ctx.inp.agent.model} if ctx.inp.agent.model else {}
+        return {**common, "CLAUDE_CONFIG_DIR": str(ctx.home / ".claude"), **model, **proxy_env(ctx.egress_proxy_url)}
+    return {**common, "ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant,
             "ANTHROPIC_MODEL": ctx.inp.agent.resolved_model}
 
 
@@ -224,10 +232,11 @@ DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
         _D(AgentKind.STUB, _stub_argv, _stub_env,
            native_mode={"auto": "auto", "ask": "ask", "edits": "edits", "plan": "plan"}, verified=True),
         # claude-agent-acp 0.95.0: modes are the SDK's PermissionMode ids; models are its aliases (opus, sonnet).
-        # --hide-claude-auth drops the claude.ai login method and refuses any session a subscription would pay.
-        _D(AgentKind.CLAUDE_CODE, lambda ctx: ["claude-agent-acp", "--hide-claude-auth"], _claude_env,
+        # In gateway mode --hide-claude-auth drops the claude.ai login method and refuses any session a subscription
+        # would pay. On a subscription the flag goes, so the SDK runs on the owner's own /login.
+        _D(AgentKind.CLAUDE_CODE, _claude_argv, _claude_env,
            native_mode={"auto": "bypassPermissions", "ask": "default", "edits": "acceptEdits", "plan": "plan"},
-           hide_auth_methods=("claude-ai-login",), verified=True),
+           verified=True),
         # codex-acp 2.2.2 over the image's codex: the mode is an approval and sandbox preset, and plan is the separate
         # collaboration_mode option. read-only runs read-only commands in Codex's own sandbox without asking.
         # No edits: its only edit preset, workspace-write, also runs every shell command in that sandbox without

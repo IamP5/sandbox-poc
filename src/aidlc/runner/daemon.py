@@ -427,6 +427,7 @@ class LiveSession(Session):
         self.briefs: list[TurnBrief] = []
         self.cold = False
         self.prompted = False
+        self.signed_out = False  # the agent's CLI saw an expired login: respawn it once the owner signed in again
         self.turn_no: int | None = None
         self.turn_started = 0.0
         self.turn_timeout_s = 0
@@ -545,6 +546,11 @@ class LiveSession(Session):
             self.report_settings(want, applied)
         elif not self.driver.alive:
             await self.restart_agent("the agent exited")
+        elif self.signed_out:
+            # claude-agent-acp 0.95.0 recreates its query after a sign-out only under --hide-claude-auth, so on a
+            # subscription a new /login needs a new agent process.
+            await self.restart_agent("the owner signed in again")
+        self.signed_out = False
         await self.configure()
         return self.driver
 
@@ -593,6 +599,7 @@ class LiveSession(Session):
                 del self.stashed[steer_id]
         outcome = TurnOutcome("infra", infra) if infra else self.outcome(n, result, exited, stopped_by, turn.timeout_s)
         report = await self.finish_turn(n, outcome, verify=self.broker.mode != "plan")
+        self.signed_out = outcome.blocker is not None and outcome.blocker.kind == "credential_expired"
         if report.status != "blocked":
             self.briefs.append(TurnBrief(turn_no=n, instruction=turn.instruction, summary=report.summary))
         return report

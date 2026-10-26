@@ -66,12 +66,12 @@ def test_live_caps_cover_every_agent_kind():
     assert all({"auto", "ask"} <= caps.modes for caps in LIVE_CAPS.values()), "batch runs auto, interactive starts in ask"
     with pytest.raises(ValueError):
         LiveCaps(modes=frozenset({"ask"}), steer=False, model_switch=False, questions=False, diffs=False, usage=False,
-                 reload=False, deny_reason="none", subscription=True)
+                 reload=False, deny_reason="none")
 
 
-def test_only_subscription_claude_keeps_the_turn_by_turn_cli():
-    turn_by_turn = {(kind, auth) for kind in AgentKind for auth in AuthMode if AgentSpec(kind=kind, auth=auth).live_caps is None}
-    assert turn_by_turn == {(AgentKind.CLAUDE_CODE, AuthMode.SUBSCRIPTION)}
+def test_every_agent_runs_live_on_a_subscription_as_in_gateway_mode():
+    for kind in AgentKind:
+        assert AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION).live_caps == AgentSpec(kind=kind).live_caps, kind
 
 
 # --------------------------------------------------------------------------- argv and env goldens
@@ -445,6 +445,7 @@ NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
     (AgentKind.CLAUDE_CODE, 401, "Failed to authenticate. API Error: 401 OAuth token has expired",
      ("credential_expired", None, None)),
     (AgentKind.CLAUDE_CODE, None, "Login expired · Please run /login", ("credential_expired", None, None)),
+    (AgentKind.CLAUDE_CODE, None, "Authentication required", ("credential_expired", None, None)),  # claude-agent-acp 0.95.0
     (AgentKind.CLAUDE_CODE, 500, "API Error: 500", None),
     (AgentKind.CODEX, None, "You've hit your usage limit. Upgrade to Pro or try again later.",
      ("limit_reached", "unknown", None)),
