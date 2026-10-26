@@ -27,7 +27,7 @@ One table per process. Change a name here first, then in code and manifests. The
 | Service | Port | Who calls it |
 |---|---|---|
 | `dispatch-api` (aidlc-system) | 8080 public API (NodePort 30080, host 8080), including the `aidlc.session.v1` socket | AIDLC app, browsers with a live ticket, local clients (`aidlc attach`, `aidlc acp`) |
-| `dispatch-api` | 8081 ingest: `GET .../input`, the runner link `WS /internal/v1/attempts/{task_id}/{attempt_no}/link`, the report PUTs | sandboxes (grant auth) |
+| `dispatch-api` | 8081 ingest: `GET .../input`, the runner link `WS /internal/v1/attempts/{task_id}/{attempt_no}/link`, the report PUTs | runners: every call carries the grant and the attempt's link key |
 | `dispatch-attach` (aidlc-system) | 8082 terminal WebSocket (NodePort 30082, host 8082) | browsers, with a ticket from dispatch-api |
 | `llm-gateway` (aidlc-system) | 8080 | sandboxes (grant auth); Anthropic Messages and OpenAI Responses |
 | `egress-proxy` (aidlc-system) | 3128 Kiro, 3129 anthropic, 3130 openai, 3131 github; the Service is rendered from `EGRESS` into `deploy/opensandbox/30-egress.yaml` | each vendor pool on its own port only; CONNECT on 443 to that port's allowlisted hosts |
@@ -51,7 +51,7 @@ One table per process. Change a name here first, then in code and manifests. The
 | `opensandbox-api-key` (aidlc-system and opensandbox-system) | `api-key` | reconciler, attach, OpenSandbox server |
 | `provider-keys` (aidlc-system), optional | `anthropic`, `openai`, `kiro` | llm-gateway only |
 
-No Secret is mounted into a sandbox. The grant reaches it only in the env of the runner's execd start command. The pools that reach the broker mount the ConfigMap `broker-ca` (aidlc-os-sandboxes) at `/etc/aidlc/broker/ca.crt`. It holds only the public CA certificate.
+No Secret is mounted into a sandbox. The grant and the link key reach it only in the env of the runner's execd start command, and the link key only in the attempt's first one. The pools that reach the broker mount the ConfigMap `broker-ca` (aidlc-os-sandboxes) at `/etc/aidlc/broker/ca.crt`. It holds only the public CA certificate.
 
 ## Environment
 
@@ -137,7 +137,7 @@ Task states: `queued`, `starting`, `awaiting_credential`, `working`, `blocked`, 
 `wss://<api>/v1/tasks/{task_id}/live`, offered with subprotocol `aidlc.session.v1`. The frames are pydantic models in `src/aidlc/live_protocol.py`.
 
 - **Auth.** A browser sends `{"type": "auth", "ticket": "<ticket>"}` first, with a ticket from `POST /v1/tasks/{id}/live`. A non-browser client sends `Authorization: Bearer <tenant token>` and `X-Actor` on the upgrade.
-- **Subscribe.** `{"type": "subscribe", "after": <cursor or null>, "client_id": "..."}`. The server answers one `snapshot` (a `SessionSnapshot` as of `high_water`), every durable `event` after the cursor up to `high_water`, then `synced`. More than 10,000 events behind, it sends the snapshot and `error lagged` instead of the replay.
+- **Subscribe.** `{"type": "subscribe", "after": <cursor or null>, "client_id": "..."}`. The server answers one `snapshot` (a `SessionSnapshot` as of `high_water`), every durable `event` after the cursor up to `high_water`, then `synced`. Each request in the snapshot carries `tool_kind` and `rule_prefix`, so a client that never saw its `request.opened` can still say what an "allow always" stores, or leave it out when `rule_prefix` is null. More than 10,000 events behind, it sends the snapshot and `error lagged` instead of the replay. The client then shows an elision mark (`…`) where a text stream skips history, and goes on from what arrives.
 - **Live frames.** `event` (a durable row, with `id` as the cursor), `delta` (ephemeral text, merged with `agent.text` and `agent.thought` by `(stream, offset)`), `state` (the task view), `control` (the driver lease changed hands), `receipt` (one per command), `error`, `pong`.
 - **Commands.** `{"type": "command", "id": "<ULID>", "cmd": {...}}`, where `cmd.kind` is `send` (`dispatch`: `queue`, `steer` or `interrupt`), `answer` (`option_id` or `decision`: `allow_once`, `allow_always`, `deny` with a `reason`, or `answer` with `values`), `interrupt`, `configure` (`mode`, `model`), `take_control` or `release`. A receipt means the intent is committed, not acted on. The agent's action shows up as an event.
 - **Driver lease.** Every command but `release` needs the lease. A free or expired lease goes to the sender. It lasts 30 s, renewed by each of the holder's commands and every 10 s by any of their open sockets. `take_control` needs the TAKEOVER act and moves it.
@@ -153,12 +153,13 @@ Each table has one writer, enforced by column grants in `db/schema.sql`.
 |---|---|---|
 | `task.settings`, `task.settings_rev` | api | the `LiveSettings` a person wants, and a rev bumped by each change |
 | `attempt.settings_applied_rev` | ingest | the highest rev the runner reported applied (`session.settings`) |
+| `attempt.link_key_sha256` | reconciler | the SHA-256 of the link key it put in the runner's env at StartRunner. Ingest checks every call against it |
 | `attempt.link_epoch` | ingest | bumped by each runner link. An older link closes 4409 |
 | `turn.interrupt_requested_at` | api | a bare interrupt of that turn |
 | `steer` | api inserts, ingest sets `delivered_at`, `delivered_attempt` | a message for the running turn |
 | `permission_request` | ingest | `request.opened` and `request.resolved`, projected in the same transaction as the event rows. Its fate (`pending`, `answered`, `resolved`, `expired`) is derived, never stored |
 | `permission_answer` | api, append-only | a person's answer, keyed by request, so the first answer wins |
-| `allow_rule` | api, append-only | a person's "allow always" (`tool_kind`, `title_prefix`), kept across attempts |
+| `allow_rule` | api, append-only | a person's "allow always", kept across attempts: `tool_kind`, and in `title_prefix` the request's `rule_prefix` (its command, path or URL) |
 | `driver_lease` | api | who drives the task, and until when |
 | `live_command` | api, append-only | every command, accepted or refused: its receipt, actor and client id |
 | `live_ticket` | api | single-use 60 s session-socket tickets, hash only |

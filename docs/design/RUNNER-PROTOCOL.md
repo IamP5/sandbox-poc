@@ -12,7 +12,8 @@ python -m aidlc.runner daemon
 
 | Env var | Value |
 |---|---|
-| `AIDLC_GRANT` | Signed `AttemptGrant`. It is the only credential, and it is never written to disk by the runner |
+| `AIDLC_GRANT` | Signed `AttemptGrant`. The runner never writes it to disk. The agent child gets it too, as its gateway key |
+| `AIDLC_LINK_KEY` | The attempt's link key (`contracts.LINK_KEY_ENV`), 32 random bytes. Only the runner holds it, and no agent child gets it. Ingest stores its SHA-256 only. Only the attempt's first StartRunner carries it. A repeated start (a lost start response, or a reconciler crash between storing the key's hash and starting the runner) carries the grant alone, because the first runner's agent may already be running and could read the repeat's environ before that runner makes itself undumpable. A runner without a link key exits `5` at once, before the lock, ingest or `state.json`. If the first start never ran, the attempt is lost and retried |
 | `INGEST_URL` | `http://dispatch-api.aidlc-system:8081` |
 | `GATEWAY_URL` | `http://llm-gateway.aidlc-system:8080` |
 | `GIT_URL` | `http://git-server.aidlc-system:8080` (read-only clone) |
@@ -36,29 +37,29 @@ The task and attempt come from the grant body, so the runner needs no other inpu
 
 ## Ingest endpoints
 
-Base `INGEST_URL/internal/v1/attempts/{task_id}/{attempt_no}`, with header `Authorization: Bearer <grant>`. The grant's `task_id` and `attempt_no` must match the path.
+Base `INGEST_URL/internal/v1/attempts/{task_id}/{attempt_no}`. Every call, the link upgrade included, carries two headers: `Authorization: Bearer <grant>` and `X-AIDLC-Link-Key: <link key>` (`contracts.LINK_KEY_HEADER`). The grant's `task_id` and `attempt_no` must match the path. Ingest compares the link key's hash with the one the reconciler stored at StartRunner, in constant time. The agent holds the grant as its gateway key, so without the link key it could read the input or PUT a forged report whose patch becomes a commit.
 
 | Call | Body or answer | Notes |
 |---|---|---|
 | `GET /input` | `RunnerInput` | Fixed for the attempt. `live` is a `LivePolicy` on the live path, and null on the turn-by-turn CLI path (subscription Claude, an enrollment) |
-| `WS /link` | the link, below | One per attempt. It carries the directives down and the events up, and its pings are the heartbeat |
+| `WS /link` | the link, below | One per attempt. It carries the directives down and the events up, and its frames are the heartbeat |
 | `PUT /turns/{turn_no}/report` | `TurnReport` | Idempotent upsert until the turn is published |
 | `PUT /report` | `FinalReport` | Once, right before exit |
 
 HTTP answers:
-- `401`: bad or expired grant.
+- `401`: a bad or expired grant, or a missing or wrong link key.
 - `410`: this attempt is no longer the task's live attempt. The runner stops at once, sends no FinalReport, and exits `0`.
 - `5xx` or a connection error: retry with backoff, for up to `AIDLC_INGEST_RETRY_S` (300 s).
 
 ## The link
 
-`aidlc.runner.link` dials one WebSocket to `INGEST_URL` at `/internal/v1/attempts/{task_id}/{attempt_no}/link` (`contracts.LINK_PATH`), with the grant on the upgrade. Every attempt speaks it, on both paths. The frames are pydantic models in `contracts.py`.
+`aidlc.runner.link` dials one WebSocket to `INGEST_URL` at `/internal/v1/attempts/{task_id}/{attempt_no}/link` (`contracts.LINK_PATH`), with the grant and the link key on the upgrade. Every attempt speaks it, on both paths. The frames are pydantic models in `contracts.py`.
 
 | Direction | Frame | When |
 |---|---|---|
 | runner to ingest | `Hello{v: 3, current, ready, signed_in}` | First, on every connect. No Hello within 10 s closes the socket 4400 |
 | runner to ingest | `LinkState{current, ready, signed_in}` | When the running turn, `ready` or `signed_in` changes. `current` is the turn running now (null = none), `ready` is true once the repo is cloned, and `signed_in` is set on a subscription attempt only |
-| runner to ingest | `Events{events: [RunnerEvent]}` | The durable lane. At most 100 events per frame |
+| runner to ingest | `Events{events: [RunnerEvent]}` | The durable lane. At most `EVENTS_PER_BATCH_MAX` (100) events per frame |
 | runner to ingest | `Delta{turn_no, stream, kind, offset, text}` | The ephemeral lane |
 | ingest to runner | `Directives{set: DirectiveSet}` | After Hello, after each LinkState, and whenever a row behind the set changes |
 | ingest to runner | `Ack{upto_seq}` | After each Events frame is committed |
@@ -74,15 +75,17 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 
 **Ack and resend.** Every event gets the next gapless `seq` and stays in the runner's buffer until an `Ack` covers it. After a reconnect the runner resends every unacked event, and ingest dedupes on `(task_id, attempt_no, seq)`. More than 20,000 unacked events end the attempt as infra. `request.*`, `turn.*`, `user.message`, `session.settings` and `agent.restarted` go at once. Other events wait up to 250 ms, so a burst goes out as one frame. `link.flush` waits for the Ack before each turn report, so the events of a turn are stored before its report.
 
+**Refused events.** Ingest judges each event of a batch alone. An event whose `ts` has no UTC offset, a live payload that does not parse, or one past the first `EVENTS_PER_BATCH_MAX` of its frame is refused, and the others are stored. At a refused event's `seq` ingest stores a `runner.error` that names the seq, the type and the reason, so the loss is in the log and a resend of the same event dedupes against it. The Ack still covers the refused seq. When Postgres refuses a whole batch, ingest stores it one event at a time.
+
 **Deltas.** The runner merges contiguous text of one stream for 50 ms, then sends it. A delta longer than 4096 characters (`DELTA_MAX_CHARS`) splits into several frames with advancing offsets, because each frame rides one Postgres NOTIFY. Deltas are never stored and never resent. While the link is down they are dropped, and the durable `agent.text` chunk for the same offsets follows. Text in both lanes is addressed by `(stream, offset)` in redacted characters. A stream is `m:<id>`, one text or thought block. Tool output has no delta: it rides `agent.tool_call`.
 
-**Heartbeat.** A WebSocket ping every 10 s is the heartbeat. Ingest writes `attempt.runner_seen_at` at most every 20 s, and `decide` calls a runner stale after 60 s. Every 10 s ingest also checks that the attempt is still the task's live one.
+**Heartbeat.** Frames from the runner are the heartbeat. A link with nothing else to send sends `LinkState`, changed or not, once 10 s (`HEARTBEAT_S`) have passed since its last frame. A WebSocket ping every 10 s keeps the connection open, but ingest does not count it, because an open socket to a wedged runner is not a live runner. Ingest writes `attempt.runner_seen_at` at most every 20 s, and only when a frame arrived since the last write. `decide` calls a runner stale after 60 s, and the reconciler then probes it. Every 10 s ingest also checks that the attempt is still the task's live one.
 
 **Close codes and upgrade answers.**
 
 | Code | Meaning | The runner |
 |---|---|---|
-| HTTP 401, 403 or another 4xx at the upgrade | bad grant | stops with exit `4` (`IngestFailed`) |
+| HTTP 401, 403 or another 4xx at the upgrade | a bad grant or link key | stops with exit `4` (`IngestFailed`) |
 | HTTP 410 at the upgrade, or close 4410 (`LINK_GONE`) | the attempt is not live | stops without a FinalReport, exit `0` |
 | close 4409 (`LINK_SUPERSEDED`) | a newer link took the attempt's next `link_epoch` | stops like 4410, unless the close reason is `reconnect` |
 | close 4400 | no Hello, or a frame that does not parse | reconnects |
@@ -90,7 +93,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 
 ## Lifecycle inside the daemon
 
-1. Take the lock and write `state.json`. Set `PR_SET_DUMPABLE(0)`, so an agent running as the same uid cannot read `/proc/<runner>/environ`, which holds the grant.
+1. Set `PR_SET_DUMPABLE(0)` first, in `__main__` before any import, so an agent running as the same uid cannot read the runner's `/proc/<pid>/environ`, `mem`, `maps` or `fd`, which hold the link key. Until that call any process of the uid can read the environ. `check-isolation.sh` proves the result on kind under gVisor, from a child of the runner and from a `kubectl exec`. Then exit `5` if there is no link key, take the lock and write `state.json`.
 2. `GET /input`, open the link, and emit `runner.started`.
 3. Clone `GIT_URL/<repo>.git` and check out `start_sha` if set, else `base_ref`. Write `.aidlc/context/*` and `.aidlc/TASK.md`. Add `.aidlc/`, the test caches and the vendor credential directories to `.git/info/exclude`. Emit `repo.cloned`. The commit checked out is the attempt's `base_sha`. A clone failure means FinalReport `infra` and exit `4`.
 4. Apply each DirectiveSet. Its `turn` slot works the same on both paths:
@@ -100,7 +103,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
      3. Make the cumulative patch (`git add -A`, then `git diff --binary --cached base_sha -- . ':(exclude).aidlc'`).
      4. If the agent succeeded, run the verify commands, and fail the turn if one fails. A plan-mode turn skips them.
      5. Emit `turn.finished`, wait for the link's Ack, then PUT the TurnReport.
-     6. The turn's soft deadline is `timeout_s`. On the live path the clock stops while a request waits on a person (the rule of `domain.turn_deadline`). When the deadline passes, the turn reports `timed_out` with the partial patch.
+     6. The turn's soft deadline is `timeout_s`. On the live path the clock stops while a request waits on a person. `contracts.paused` holds that rule, and the runner and `domain.turn_deadline` both call it. When the deadline passes, the turn reports `timed_out` with the partial patch.
      7. When `history` is non-empty, or the agent lost its session, prefix the prompt with the earlier turns' briefs.
    - `interrupt`: stop the running turn and report it `interrupted` with the partial patch. The session goes on.
    - `close`: no turn runs when this arrives. Snapshot the work tree, which may hold terminal edits made after the last turn. PUT a FinalReport with digest `closed` and exit `0`.
@@ -127,7 +130,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 |---|---|---|---|
 | `stub` | `python -m aidlc.runner.stub_acp` | `auto`, `ask`, `edits`, `plan` | Ours. Deterministic and keyless |
 | `claude_code` | `claude-agent-acp --hide-claude-auth` | `bypassPermissions`, `default`, `acceptEdits`, `plan` | Gateway mode only. Runs the image's pinned `claude` (`CLAUDE_CODE_EXECUTABLE`), with `CLAUDE_AGENT_ACP_PROTOCOL=v1`. The `claude-ai-login` method is hidden |
-| `codex` | `codex-acp` | `agent-full-access`, `read-only`, `workspace-write`, `read-only` | The mode is a config option. `plan` also sets `collaboration_mode=plan`. `prepare` writes `$CODEX_HOME/config.toml` with the gateway provider, because codex-acp passes no flags to `codex app-server`. Runs the image's `codex` (`CODEX_PATH`) |
+| `codex` | `codex-acp` | `agent-full-access`, `read-only`, none, `read-only` | The mode is a config option. `plan` also sets `collaboration_mode=plan`. Codex has no `edits`, because its only edit preset, `workspace-write`, also runs every shell command unasked. The API refuses `configure edits` for Codex (`unsupported`). `prepare` writes `$CODEX_HOME/config.toml` with the gateway provider, because codex-acp passes no flags to `codex app-server`. Runs the image's `codex` (`CODEX_PATH`) |
 | `copilot` | `node /opt/aidlc/copilot-acp/index.js` | `auto`, `ask`, `ask`, none | Our ACP agent over `@github/copilot-sdk` 1.0.26, because `copilot --acp` approves tool calls itself (#4537). BYOK to the gateway from the same `COPILOT_PROVIDER_*` env as the CLI |
 | `kiro` | `kiro-cli acp` | `kiro_default`, `kiro_default`, none, none | Experimental. Its modes are agents, not permission modes, so the broker applies ours. `prepare` fetches the vendor key with the grant. No steering and no model option |
 
@@ -136,13 +139,13 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. T
 `runner/permissions.PermissionBroker` answers every `session/request_permission` and `elicitation/create`. The runner owns each pending request while it waits. The control plane owns the person's answer row.
 
 1. The policy decides first (`verdict`):
-   - `auto` allows every permission request, picking `allow_always` when offered, and declines every question. Batch never asks anyone.
+   - `auto` allows every permission request with the agent's allow-once option, and declines every question. Batch never asks anyone.
    - `ask` lets `read`, `search` and `think` tool kinds through and asks a person for the rest.
    - `edits` also lets `edit` through.
    - `plan` lets `read`, `search` and `think` through. The agent's own plan mode keeps it from writing.
-   - An allow rule (`tool_kind` plus a title prefix, from a person's "allow always") lets a match through in any mode.
-2. Otherwise the broker emits `request.opened{request_id, kind, title, tool_call_id, tool_kind, rule_prefix, options, question_schema, timeout_s}` and parks on a Future. `request_id` is `r<attempt>-<n>`. The options are the agent's own, with their option ids.
-3. A person's `Answer` in a DirectiveSet resolves it. An allow picks the agent's `allow_once` or `allow_always` option, a deny picks `reject_once`, and a question's answer goes back as the form values. A second answer for the same request changes nothing.
+   - An allow rule, from a person's "allow always", lets a match through in `ask` and `edits`. Plan mode applies no rule. A rule is a `tool_kind` and a key, and it covers a request of that kind whose key starts with the rule's key word for word: `npm test` covers `npm test --watch`, never `npm testing`.
+2. Otherwise the broker emits `request.opened{request_id, kind, title, tool_call_id, tool_kind, rule_prefix, options, question_schema, timeout_s}` and parks on a Future. `request_id` is `r<attempt>-<n>`. The options are the agent's own, with their option ids. `rule_prefix` is the key an "allow always" stores, which the dialect's `rule_key` takes from the tool call, never from its title: an execute request's `rawInput.command`, the one path a file tool touches, or a fetch's URL. A command that chains, pipes, redirects, substitutes or expands gets no key, and neither does a kind the dialect cannot key safely (Codex file changes, all of Kiro). With no key, `rule_prefix` is null, an "allow always" stores no rule, and the clients leave it out beside allow once.
+3. A person's `Answer` in a DirectiveSet resolves it. Every allow, "allow always" included, picks the agent's `allow_once` option. The agent's own `allow_always` would make it stop asking for that action class, and no later mode switch could take that back. A person's "allow always" lives only as the task's allow rule, which the broker applies to each request. A deny picks `reject_once`, and a question's answer goes back as the form values. A second answer for the same request changes nothing.
 4. The deadline is `LivePolicy.permission_timeout_s` (30 s to 8 h), or what the turn has left when it is unset. On the deadline the broker denies the request by itself.
 5. A mode switch or a new allow rule re-runs the policy over the open requests, so switching to `auto` releases them. The end of a turn resolves its open requests `cancelled`.
 6. Each request resolves exactly once, with `request.resolved{request_id, outcome, option_id, by, answer_id, actor}`. `by` is `person`, `policy`, `timeout` or `turn_end`.

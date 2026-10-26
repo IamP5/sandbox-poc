@@ -214,8 +214,9 @@ Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H 
 | Path | Contents |
 |---|---|
 | `src/aidlc/contracts.py` | The runner contract and the agent registry (`AGENTS`) |
-| `src/aidlc/dispatch/domain.py` | The lifecycle as pure functions: `decide`, `directives_for`, `plan_command`, `admit` |
-| `src/aidlc/dispatch/` | `store.py`, `api.py` (public API and ingest), `live.py` (the runner link and the session socket), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
+| `src/aidlc/dispatch/domain.py` | The lifecycle as pure functions: `decide`, `directives_for`, `turn_deadline`, `admit` |
+| `src/aidlc/dispatch/live_domain.py` | The live session's pure rules: `plan_command`, `ingest_rows`, request and steer fates, `allow_rule_for` |
+| `src/aidlc/dispatch/` | `store.py`, `live_store.py` (the live session's SQL and ingest's side of the link), `api.py` (public API, ingest and the `Hub`), `live.py` (the runner link and the session socket), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
 | `src/aidlc/runner/` | The sandbox daemon, the link, the ACP driver and vendor dialects, the permission broker, the CLI adapters, and the stub agents |
 | `src/aidlc/live_protocol.py`, `src/aidlc/client/` | The `aidlc.session.v1` protocol, and the `aidlc` client: `login`, `attach`, `acp` |
 | `src/aidlc/gateway/` | The LLM gateway: Anthropic Messages, OpenAI Responses, and vendor credentials |
@@ -225,4 +226,4 @@ Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H 
 | `src/aidlc/broker/` | credential-broker: sealing, the seat store, and its HTTP doors |
 | `db/schema.sql` | Tables, plus one Postgres role per writer |
 | `deploy/` | kind config, gVisor installer, Dockerfiles, OpenSandbox values and pools, manifests |
-| `scripts/` | `up.sh`, `check-isolation.sh`, `e2e.py`, and the OpenSandbox spikes |
+| `scripts/` | `up.sh`, `check-isolation.sh`, `e2e.py` (the scenario table, and the batch, terminal and subscription scenarios), `e2e_live.py` (the live session scenarios), `e2e_kit.py` (the helpers and the PASS and FAIL ledger both share), and the OpenSandbox spikes |

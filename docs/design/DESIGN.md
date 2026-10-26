@@ -56,7 +56,7 @@ flowchart LR
   rec -- "claim from Pool, start runner, delete" --> os["OpenSandbox server"]
   att -- "PTY via server proxy" --> os
   os -- "execd :44772" --> box["warm sandbox (gVisor)<br/>runner daemon + agent CLI"]
-  box -- "link WS, input, reports (grant)" --> api
+  box -- "link WS, input, reports (grant + link key)" --> api
   box -- "LLM calls (grant)" --> gw["llm-gateway (KEDA 0..N)"]
   box -. "vendor pools only, one port each" .-> px["egress-proxy"]
   box -. "stored seats only (TLS)" .-> br["credential-broker :8083<br/>(KEK)"]
@@ -80,7 +80,7 @@ Batch is a policy, not a second lifecycle: `interactive: false` closes the sessi
 
 ### How a turn runs
 
-The reconciler claims a warm sandbox and binds its id. Then it makes one execd call: a background `python -m aidlc.runner daemon` with the grant in that command's env. From then on the runner dials out. It holds one WebSocket to ingest, the link, whose pings are its heartbeat. Ingest pushes the attempt's whole desired state from `directives_for` down the link whenever a row behind it changes: a turn to run, an interrupt or a close, plus the live session's settings, answers and steers. A follow-up goes like this:
+The reconciler claims a warm sandbox and binds its id. Then it makes one execd call: a background `python -m aidlc.runner daemon` with the grant and a per-attempt link key in that command's env. From then on the runner dials out. It holds one WebSocket to ingest, the link, whose frames are its heartbeat. Every ingest call carries both credentials. The agent holds the grant too, as its gateway key, so ingest refuses any call without the link key, which only the runner holds. Ingest pushes the attempt's whole desired state from `directives_for` down the link whenever a row behind it changes: a turn to run, an interrupt or a close, plus the live session's settings, answers and steers. A follow-up goes like this:
 
 1. The API inserts a turn row.
 2. The NOTIFY reaches the link in the same process, and ingest pushes the new set.
@@ -134,7 +134,7 @@ An agent can also run on its owner's own plan (`agent.auth: "subscription"`). Th
 | Runtime | gVisor from the Pool template. A ValidatingAdmissionPolicy rejects any pod in `aidlc-os-sandboxes` without it | Kata or Firecracker on KVM pools: change the Pool's `runtimeClassName` and the policy |
 | Pod | PSS `restricted`, uid 10001, drop ALL, RuntimeDefault seccomp, no SA token | same |
 | Network | Default deny. Egress to DNS, git and ingest, plus whatever the pool's `EGRESS` rule allows: `llm-gateway`, its own `egress-proxy` port, `credential-broker`. `python -m aidlc.egress_render` generates every pool's policy. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
-| Credentials | Company mode: the grant only, in the runner's start-command env, never in a CR or file. Provider keys only in the gateway. Subscription mode: the grant as above, plus the owner's own vendor credential in a file under `HOME` or in the CLI child's env | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
+| Credentials | Company mode: the grant and the link key, in the runner's start-command env, never in a CR or file. The link key goes out on the attempt's first start only, and the runner is undumpable, so the agent's uid cannot read it (proven by `check-isolation.sh`). Provider keys only in the gateway. Subscription mode: the grant as above, plus the owner's own vendor credential in a file under `HOME` or in the CLI child's env | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
 
 ## Live sessions
 
@@ -149,14 +149,14 @@ flowchart LR
   web["AIDLC app (browser)"] -- "WS aidlc.session.v1, ticket first<br/>or SSE + POST /commands" --> api["dispatch-api<br/>:8080 public | :8081 ingest"]
   cli["aidlc attach | aidlc acp (Zed)"] -- "WS aidlc.session.v1, token on the upgrade" --> api
   api <--> pg[("Postgres: event log, rows, NOTIFY")]
-  run["runner daemon"] -- "WS link, dialed out (grant)<br/>+ GET input, PUT reports" --> api
+  run["runner daemon"] -- "WS link, dialed out (grant + link key)<br/>+ GET input, PUT reports" --> api
   run -- "ACP v1 over stdio" --> agent["claude-agent-acp | codex-acp | copilot shim | kiro-cli acp | stub_acp"]
 ```
 
 | Hop | Protocol | Transport and auth | Defined in |
 |---|---|---|---|
 | Client to dispatch-api | ours, `aidlc.session.v1`: 4 client frames, 9 server frames, 6 commands | One WS per task on :8080. A browser sends a single-use 60 s ticket as its first frame. A local client sends its token and `X-Actor` on the upgrade. SSE and `POST /v1/tasks/{id}/commands` carry the same model without a socket | `src/aidlc/live_protocol.py`, [RUNTIME.md](RUNTIME.md) |
-| Runner to dispatch-api | the link: `Hello`, `LinkState`, `Events`, `Delta` up; `Directives`, `Ack` down | One WS the runner dials to ingest :8081, the grant on the upgrade. Ingest re-checks every 10 s that the attempt is live | `contracts.py`, [RUNNER-PROTOCOL.md](RUNNER-PROTOCOL.md) |
+| Runner to dispatch-api | the link: `Hello`, `LinkState`, `Events`, `Delta` up; `Directives`, `Ack` down | One WS the runner dials to ingest :8081, the grant and the link key on the upgrade, as on every ingest call. Ingest re-checks every 10 s that the attempt is live | `contracts.py`, [RUNNER-PROTOCOL.md](RUNNER-PROTOCOL.md) |
 | Runner to agent | ACP v1, pinned `protocolVersion: 1` | JSON-RPC over the agent child's stdio, one process per attempt | `src/aidlc/runner/acp.py`, `dialects.py` |
 
 ACP stops at the pod. The runner turns it into our own events, so clients never see vendor `_meta`, and a vendor adapter upgrade changes one `Dialect`. The control plane owns what ACP v1 lacks: replay, several clients on one session, the queue, the driver, and owner rules.
@@ -165,9 +165,9 @@ Nothing new listens in the pod, and no new network edge exists. The runner dials
 
 ### Two lanes, one coordinate system
 
-- **Durable lane.** The existing `event` table, keyed `(task, attempt, seq)`, with `id` as the client's cursor. Prompts, turn boundaries, user messages and settings flush at once. Text goes in as `agent.text` and `agent.thought` chunks every 250 ms. A tool call is the whole entity, upserted whenever any part of it changes.
-- **Delta lane.** Ephemeral frames, merged for 50 ms in the runner and never stored. They cross dispatch-api replicas inside a `pg_notify('task_live', ...)` payload, at most 4096 characters each.
-- **Merge at the reader.** Text in both lanes is addressed by `(stream, offset)` in redacted characters. A character is a Unicode code point, as Python's `len` counts it, so a JavaScript client counts with `Array.from(text)`, not UTF-16 indices: an emoji is one character here and two in `text.length`. A client merges a delta and the later durable chunk for the same offsets without doubling them. A reconnecting client replays the durable chunks and picks the deltas up again, and the gap closes within 250 ms.
+- **Durable lane.** The existing `event` table, keyed `(task, attempt, seq)`, with `id` as the client's cursor. Prompts, turn boundaries, user messages and settings flush at once. Text goes in as `agent.text` and `agent.thought` chunks every 250 ms. A tool call is the whole entity, upserted whenever any part of it changes. Ingest judges each event of a batch alone: it refuses a bad one, stores the rest, and records a `runner.error` at the refused event's `seq`, so the loss is in the log.
+- **Delta lane.** Ephemeral frames, merged for 50 ms in the runner and never stored. They cross dispatch-api replicas inside a `pg_notify('task_live', ...)` payload, at most 4096 characters each. Each replica's `Hub` hands a notification only to the links, sockets and streams of its task. A subscriber whose queue overflows gets a resync of its own, and the other subscribers are untouched.
+- **Merge at the reader.** Text in both lanes is addressed by `(stream, offset)` in redacted characters. A character is a Unicode code point, as Python's `len` counts it, so a JavaScript client counts with `Array.from(text)`, not UTF-16 indices: an emoji is one character here and two in `text.length`. A client merges a delta and the later durable chunk for the same offsets without doubling them. A reconnecting client replays the durable chunks and picks the deltas up again, and the gap closes within 250 ms. Some holes never fill. After `error lagged` the client skipped history, and a chunk ingest refused is not in the log. There the client shows an elision mark (`…`) and the text goes on from the next piece.
 - **Redaction holds across chunks.** `StreamRedactor` keeps back only the tail that could still grow into a known secret or a Claude token shape. Offsets count after redaction, so both lanes agree. The e2e `live_leaks` scenario splits a token across two chunks and finds it in no delta, event row, report, patch or `pg_dump`.
 
 ### The domain: new rows, one writer each
@@ -181,7 +181,7 @@ The task is still the session, and a turn is still one instruction that ends in 
 | Steer | `steer`; `delivered_at` | API; ingest | Joins the running turn and its commit. Missed if the turn ends first, and the client offers to queue it |
 | Pending request | `permission_request` | ingest | Projected from `request.opened` and `request.resolved` in the same transaction as the event rows. Pending, answered and expired are derived, never stored |
 | Answer | `permission_answer` | API | Keyed by request, so the first answer wins. The runner decides the outcome |
-| Allow rule | `allow_rule` | API | A person's "allow always" (`tool_kind` and title prefix), kept across attempts |
+| Allow rule | `allow_rule` | API | A person's "allow always": `tool_kind` and the request's key, kept across attempts |
 | Settings | `task.settings`, `settings_rev`; `attempt.settings_applied_rev` | API; ingest | Desired versus applied. A new attempt applies the desired rev from scratch |
 | Driver | `driver_lease` | API | One person at a time sends, answers and configures |
 | Command receipt | `live_command` | API | Idempotency for every command, accepted or refused, and the audit |
@@ -194,14 +194,16 @@ The runner's `PermissionBroker` answers every `session/request_permission` and e
 
 | Mode | Runs without asking | Asks a person | Questions |
 |---|---|---|---|
-| `auto` (batch's default) | everything, picking `allow_always` | nothing | declined: nobody is there |
+| `auto` (batch's default) | everything, each with the agent's allow-once option | nothing | declined: nobody is there |
 | `ask` (interactive default) | `read`, `search`, `think` | every other tool kind | asked |
 | `edits` | `read`, `search`, `think`, `edit` | `execute`, `fetch`, `delete`, `move`, `other` | asked |
 | `plan` | `read`, `search`, `think` | the rest. The agent's own plan mode writes nothing | asked |
 
-An allow rule lets a match through in any mode. Asking emits `request.opened` with the agent's own options and a deadline, then parks the agent on a Future in the runner. A person answers with `allow_once`, `allow_always`, `deny` and a reason, or a question's values. The runner resolves each request once and emits `request.resolved`, which names `by` (`person`, `policy`, `timeout`, `turn_end`) and the actor. That event, the `permission_answer` row and the `live_command` row make every answer attributable.
+Asking emits `request.opened` with the agent's own options and a deadline, then parks the agent on a Future in the runner. A person answers with `allow_once`, `allow_always`, `deny` and a reason, or a question's values. The runner answers every allow with the agent's allow-once option, never its `allow_always`. An agent told "always" stops asking for that action class, and a later switch to `ask` or `plan` could not take it back.
 
-The deadline is `permission_timeout_s` (30 s to 8 h), or what the turn has left when it is unset. At the deadline the runner denies the request by itself. The turn's clock stops while a request waits on a person, in `domain.turn_deadline` and in the runner alike, so a laptop closed for lunch does not time the turn out. A mode switch re-runs the policy over open requests, so switching to `auto` releases them.
+A person's "allow always" lives only as the task's allow rule, which the broker checks on each request in `ask` and `edits`. Plan mode applies none. The rule's key comes from the tool call, never its title: an execute request's command, the one path a file tool touches, or a fetch's URL. A rule covers a later request of the same kind whose key starts with it word for word, so `npm test` covers `npm test --watch` and never `npm testing`. A command that chains, pipes, redirects, substitutes or expands has no key, and neither does a kind a dialect cannot key safely (Codex file changes, all of Kiro). Such a request's `rule_prefix` is null, an "allow always" on it stores nothing, and the clients do not offer one beside allow once. Where a key exists, the prompt says what the rule covers: "always allow commands starting with `npm test`". The runner resolves each request once and emits `request.resolved`, which names `by` (`person`, `policy`, `timeout`, `turn_end`) and the actor. That event, the `permission_answer` row and the `live_command` row make every answer attributable.
+
+The deadline is `permission_timeout_s` (30 s to 8 h), or what the turn has left when it is unset. At the deadline the runner denies the request by itself. The turn's clock stops while a request waits on a person, so a laptop closed for lunch does not time the turn out. One function, `contracts.paused`, decides how long the clock stood still, and both `domain.turn_deadline` and the runner call it. A mode switch re-runs the policy over open requests, so switching to `auto` releases them.
 
 A deny's reason reaches the agent in one of three ways, per `LIVE_CAPS[kind].deny_reason`. The stub and Copilot carry it in the reject. Claude gets it as a steer into the turn. Codex cannot hear it, because its only reject option is `cancel`, which ends the turn. The runner reports that turn `interrupted`, with a reason that names the denied request and who denied it, and publishes the partial patch.
 
@@ -225,7 +227,9 @@ ACP is the one protocol at the runner-to-agent hop. Each vendor's quirks live in
 | `copilot` | our shim over `@github/copilot-sdk` 1.0.26 | modes `auto` and `ask`, a permission request before the shell tool, steering as an immediate send, a model switch, usage, the deny reason as the SDK's feedback | nothing beyond the gaps in its caps |
 | `kiro` | `kiro-cli acp` 2.34.0 | `initialize`, its modes (which are agents), `loadSession`, no steering, no model option | everything about a turn: the capture had no real key, and its prompt failed on the fake one. The dialect stays unverified and the agent experimental |
 
-Copilot's shim has known gaps, and its caps say so: no questions (no elicitation), no diffs in tool content (the commit has them), no `session/load`, and no `edits` or `plan` mode of its own (`edits` maps to the SDK's `ask`, and the broker lets edits through).
+Copilot's shim has known gaps, and its caps say so: no questions (no elicitation), no diffs in tool content (the commit has them), no `session/load`, and no `edits` or `plan` mode of its own (`edits` maps to the SDK's `ask`, and the broker lets edits through). The shim offers no "allow always", because the SDK's approve-for-session would stop the runtime asking. In `auto` the shim approves each request once itself.
+
+Codex has no `edits` mode. Its only edit preset, `workspace-write`, also runs every shell command in Codex's own sandbox without asking, where every other vendor's `edits` asks before a command. `LIVE_CAPS` offers Codex `auto`, `ask` and `plan`, and the API refuses `configure edits` for it with `unsupported`.
 
 ### Durability and reconnect
 
@@ -301,7 +305,7 @@ The first three rows come from the full e2e run on the live path (`.local/e2e-fu
 - We accept that a duplicate sandbox can exist for about one tick after a lost create response, in exchange for a dedup with no timing assumption.
 - We accept up to 60 s to notice a runner that crashed without reporting, in exchange for no per-tick execd calls.
 - We accept that a retried attempt starts its agent cold, with briefs of earlier turns instead of the native session, in exchange for sandboxes that hold nothing worth saving.
-- We accept that a person at the terminal can read the grant (and Kiro's key) from `/proc`, in exchange for never writing either to disk or to the cluster. Both are per-session, and the grant is budgeted and expiring.
+- We accept that a person at the terminal can read the grant (and Kiro's key) from the agent's `/proc/<pid>/environ`, in exchange for never writing either to disk or to the cluster. Both are per-session, and the grant is budgeted and expiring. The link key is not readable that way, because the runner that holds it is undumpable and a repeated start never carries it. A process of the agent's uid that already runs at the runner's first start could still read it while Python starts. In the pods probed on kind, the only other processes were OpenSandbox's own: task-executor, execd and their shells.
 - We accept a third Deployment (`dispatch-attach`) in exchange for the OpenSandbox key staying out of the process sandboxes can reach.
 - We accept the gateway's canned mode on kind, so the real CLIs run end to end without provider keys. `up.sh` turns it on only when no provider key is set, the manifests never do, and it never reports a vendor key. The e2e "real CLI" checks therefore prove argv, env, gateway routing and stream parsing, not a model's work.
 
