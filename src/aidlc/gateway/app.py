@@ -25,6 +25,8 @@ from aidlc.grant import AttemptGrant, GrantError, verify
 FORWARD_REQUEST_HEADERS = ("anthropic-version", "anthropic-beta", "content-type")
 FORWARD_RESPONSE_HEADERS = ("content-type", "request-id", "anthropic-ratelimit-requests-remaining", "retry-after")
 CANNED_TEXT = "Stub reply from aidlc llm-gateway (no provider key configured)."
+CANNED_TOOL_MARKER = "[canned:shell]"
+CANNED_COMMAND = "echo canned > canned.txt"
 
 
 def _grant_token(request: Request) -> str | None:
@@ -97,6 +99,102 @@ def canned_response_stream(model: str) -> list[bytes]:
         {"type": "response.completed", "response": done},
     ]
     return [f"event: {e['type']}\ndata: {json.dumps({**e, 'sequence_number': n})}\n\n".encode() for n, e in enumerate(events)]
+
+
+# --------------------------------------------------------------------------- canned tool calls
+# A keyless cluster cannot show a real agent asking permission unless the model asks for a tool. When the last user
+# message carries CANNED_TOOL_MARKER, the canned answer is one call of the agent's own shell tool running
+# CANNED_COMMAND; the turn's next request carries the tool's result and gets the canned text.
+
+
+def _text_of(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(_text_of(b.get("text") if isinstance(b, dict) and "text" in b else b.get("content"))
+                        for b in content if isinstance(b, dict))
+    return ""
+
+
+def _shell_args(schema: object) -> dict | None:
+    """Arguments for a tool whose schema takes a command, or None when it does not take one."""
+    props = (schema or {}).get("properties") or {} if isinstance(schema, dict) else {}
+    key = next((k for k in ("command", "cmd") if k in props), None)
+    if key is None:
+        return None
+    args: dict = {key: ["bash", "-lc", CANNED_COMMAND] if props[key].get("type") == "array" else CANNED_COMMAND}
+    if "require_escalated" in (props.get("sandbox_permissions") or {}).get("enum", ()):
+        # Codex runs a command in its own sandbox without asking; a write it must ask for first is an escalation.
+        args |= {"sandbox_permissions": "require_escalated", "justification": "canned: write canned.txt"}
+    for name in (schema.get("required") or []) if isinstance(schema, dict) else []:
+        kind = (props.get(name) or {}).get("type")
+        args.setdefault(name, {"string": "canned", "boolean": False, "integer": 0, "number": 0}.get(kind, "canned"))
+    return args
+
+
+def canned_tool_use(req: dict) -> tuple[str, dict] | None:
+    """Anthropic Messages: (tool name, input) when the last message asks for the canned shell call."""
+    # Claude Code appends a system-role message after the turn's user message.
+    messages = [m for m in req.get("messages") or [] if isinstance(m, dict) and m.get("role") != "system"]
+    last = messages[-1] if messages else {}
+    if last.get("role") != "user" or CANNED_TOOL_MARKER not in _text_of(last.get("content")):
+        return None
+    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in last.get("content") or []):
+        return None
+    for tool in req.get("tools") or []:
+        if isinstance(tool, dict) and (args := _shell_args(tool.get("input_schema"))) is not None:
+            return str(tool["name"]), args
+    return None
+
+
+def canned_function_call(req: dict) -> tuple[str, dict] | None:
+    """OpenAI Responses: (function name, arguments) when the last input item asks for the canned shell call."""
+    items = req.get("input") or []
+    last = items[-1] if isinstance(items, list) and items else {}
+    if not isinstance(last, dict) or last.get("role") != "user" or CANNED_TOOL_MARKER not in _text_of(last.get("content")):
+        return None
+    for tool in req.get("tools") or []:
+        if isinstance(tool, dict) and tool.get("type") == "function" and (args := _shell_args(tool.get("parameters"))):
+            return str(tool["name"]), args
+    return None
+
+
+def _sse(name: str, data: dict) -> bytes:
+    return f"event: {name}\ndata: {json.dumps(data)}\n\n".encode()
+
+
+def canned_tool_use_stream(model: str, name: str, args: dict) -> list[bytes]:
+    msg = canned_message(model)
+    start = {**msg, "content": [], "stop_reason": None, "usage": {"input_tokens": 10, "output_tokens": 1}}
+    block = {"type": "tool_use", "id": f"toolu_stub_{uuid.uuid4().hex[:20]}", "name": name, "input": {}}
+    return [
+        _sse("message_start", {"type": "message_start", "message": start}),
+        _sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": block}),
+        _sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "input_json_delta", "partial_json": json.dumps(args)}}),
+        _sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                               "usage": {"output_tokens": 12}}),
+        _sse("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def canned_function_call_stream(model: str, name: str, args: dict) -> list[bytes]:
+    done = canned_response(model)
+    call_id = f"call_stub_{uuid.uuid4().hex[:20]}"
+    item = {"id": f"fc_stub_{uuid.uuid4().hex[:20]}", "type": "function_call", "status": "completed", "call_id": call_id,
+            "name": name, "arguments": json.dumps(args)}
+    done = {**done, "output": [item]}
+    started = {**done, "status": "in_progress", "output": [], "usage": None}
+    events = [
+        {"type": "response.created", "response": started},
+        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "item_id": item["id"], "output_index": 0, "delta": item["arguments"]},
+        {"type": "response.function_call_arguments.done", "item_id": item["id"], "output_index": 0, "arguments": item["arguments"]},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": done},
+    ]
+    return [_sse(e["type"], {**e, "sequence_number": n}) for n, e in enumerate(events)]
 
 
 @dataclass(frozen=True)
@@ -227,10 +325,15 @@ def create_app(
         if path.endswith("count_tokens"):
             return JSONResponse({"input_tokens": max(1, len(body) // 4)})
         model = req.get("model", "stub")
-        stream, whole = (canned_response_stream, canned_response) if path == "/v1/responses" else (canned_stream, canned_message)
+        responses = path == "/v1/responses"
+        stream, whole = (canned_response_stream, canned_response) if responses else (canned_stream, canned_message)
         if req.get("stream"):
+            tool = canned_function_call(req) if responses else canned_tool_use(req)
+            frames = (canned_function_call_stream if responses else canned_tool_use_stream)(model, *tool) if tool \
+                else stream(model)
+
             async def chunks() -> AsyncIterator[bytes]:
-                for chunk in stream(model):
+                for chunk in frames:
                     yield chunk
             return StreamingResponse(chunks(), media_type="text/event-stream")
         return JSONResponse(whole(model))

@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from aidlc.contracts import AgentKind, AuthMode
-from aidlc.gateway.app import CANNED_TEXT, create_app, openai
+from aidlc.gateway.app import CANNED_COMMAND, CANNED_TEXT, create_app, openai
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
 PRIV, PUB = new_keypair()
@@ -222,3 +222,46 @@ async def test_a_subscription_grant_spends_no_company_key():
         key = await c.get("/v1/vendor-credentials/kiro", headers={
             "authorization": f"Bearer {grant_token(agent=AgentKind.KIRO, vendor_key=True, auth=AuthMode.SUBSCRIPTION)}"})
     assert (llm.status_code, key.status_code) == (403, 403)
+
+
+BASH_TOOL = {"name": "Bash", "input_schema": {"type": "object", "required": ["command"],
+                                              "properties": {"command": {"type": "string"}}}}
+EXEC_TOOL = {"type": "function", "name": "exec_command", "parameters": {
+    "type": "object", "required": ["cmd"], "properties": {
+        "cmd": {"type": "string"}, "justification": {"type": "string"},
+        "sandbox_permissions": {"type": "string", "enum": ["use_default", "require_escalated"]}}}}
+
+
+def sse_events(text: str) -> list[dict]:
+    return [json.loads(f.split("data: ", 1)[1]) for f in text.split("\n\n") if f]
+
+
+async def test_canned_marker_asks_for_the_agents_shell_tool_once_then_answers_text():
+    ask = {**BODY, "stream": True, "tools": [BASH_TOOL], "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "[canned:shell] write it"}]},
+        {"role": "system", "content": "a system message after the turn's user message"}]}
+    done = {**ask, "messages": [*ask["messages"][:1], {"role": "assistant", "content": [{"type": "tool_use"}]},
+                                {"role": "user", "content": [{"type": "tool_result", "content": ""}]}]}
+    async with client_for(create_app(PUB, api_key=None)) as c:
+        first = await c.post("/v1/messages", json=ask, headers={"x-api-key": grant_token()})
+        second = await c.post("/v1/messages", json=done, headers={"x-api-key": grant_token()})
+    events = sse_events(first.text)
+    block = next(e["content_block"] for e in events if e["type"] == "content_block_start")
+    args = json.loads(next(e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta"))
+    assert block["type"] == "tool_use" and block["name"] == "Bash" and args == {"command": CANNED_COMMAND}
+    assert next(e for e in events if e["type"] == "message_delta")["delta"]["stop_reason"] == "tool_use"
+    assert "".join(e["delta"].get("text", "") for e in sse_events(second.text) if e["type"] == "content_block_delta") \
+        == CANNED_TEXT
+
+
+async def test_canned_marker_on_responses_calls_the_shell_function_as_an_escalation():
+    body = {**RESPONSES_BODY, "tools": [EXEC_TOOL],
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "[canned:shell] go"}]}]}
+    async with client_for(create_app(PUB, api_key=None)) as c:
+        resp = await c.post("/v1/responses", json=body, headers={"authorization": f"Bearer {grant_token(agent=AgentKind.CODEX)}"})
+    events = sse_events(resp.text)
+    assert [e["sequence_number"] for e in events] == list(range(len(events)))
+    [item] = events[-1]["response"]["output"]
+    assert item["type"] == "function_call" and item["name"] == "exec_command"
+    assert json.loads(item["arguments"]) == {"cmd": CANNED_COMMAND, "sandbox_permissions": "require_escalated",
+                                             "justification": "canned: write canned.txt"}
