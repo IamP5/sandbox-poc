@@ -114,6 +114,10 @@ class Redactor:
                 pass
         self._values = sorted(found, key=len, reverse=True)
 
+    @property
+    def values(self) -> tuple[str, ...]:
+        return tuple(self._values)
+
     def text(self, s: str) -> str:
         for value in self._values:
             s = s.replace(value, REDACTED)
