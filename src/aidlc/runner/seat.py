@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,11 @@ REDACTED = "[redacted]"
 MIN_SECRET = 8
 MIN_LEAF = 16  # JSON leaves shorter than this are field values like "chatgpt", not secrets
 CHECKOUT_RETRY_S = 30
+# A Claude sign-in is never read, so its value is unknown here. These catch one an agent copied out, by shape:
+# Anthropic OAuth access and refresh tokens (the stub's in-session sk-ant-oat-FAKE included), any other long
+# sk-ant- key, and the value of a Claude credential file's JSON keys whatever its format.
+CLAUDE_TOKEN = re.compile(r"sk-ant-(?:oat|ort)\d*-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]{20,}")
+CLAUDE_FIELD = re.compile(r'("(?:claudeAiOauth|accessToken|refreshToken)"\s*:\s*)(?:"(?:[^"\\]|\\.){16,}"|\{[^{}]*\})')
 # The owner (a sign-in, a deposit) or time (another attempt's lease ending) fixes these, so the gate stays shut.
 OWNER_FIXES = frozenset({"seat_busy", "seat_not_connected", "seat_expired", "seat_revoked"})
 
@@ -92,7 +98,8 @@ class SeatClient:
 
 
 class Redactor:
-    """Every credential value this runner was handed or read back. It knows no Claude value, by design."""
+    """Every credential value this runner was handed or read back, and in every mode the shapes of the Claude
+    credential it knows no value of, by design."""
 
     def __init__(self) -> None:
         self._values: list[str] = []
@@ -110,7 +117,7 @@ class Redactor:
     def text(self, s: str) -> str:
         for value in self._values:
             s = s.replace(value, REDACTED)
-        return s
+        return CLAUDE_FIELD.sub(rf'\1"{REDACTED}"', CLAUDE_TOKEN.sub(REDACTED, s))
 
     def scrub(self, value: object) -> object:
         if isinstance(value, str):
@@ -122,7 +129,7 @@ class Redactor:
         return value
 
     def leaks(self, s: str) -> bool:
-        return any(value in s for value in self._values)
+        return any(value in s for value in self._values) or bool(CLAUDE_TOKEN.search(s) or CLAUDE_FIELD.search(s))
 
 
 def _leaves(obj: object) -> list[str]:

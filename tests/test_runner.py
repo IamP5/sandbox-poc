@@ -671,6 +671,38 @@ def test_owner_key_reaches_only_the_cli_child_and_never_leaves_the_sandbox(tmp_p
     assert key not in h.everything() and key not in caplog.text
 
 
+CLAUDE_AT = "sk-ant-oat01-FAKE" + "0123456789abcdef" * 4
+CLAUDE_RT = "sk-ant-ort01-FAKE" + "fedcba9876543210" * 4
+OPAQUE = "opaque-FAKE-future-format-0123456789"
+
+
+@pytest.mark.parametrize("copied", [
+    f"token: {CLAUDE_RT}\n",
+    "the stub's in-session sign-in: sk-ant-oat-FAKE-1234\n",
+    json.dumps({"claudeAiOauth": {"accessToken": OPAQUE, "expiresAt": 1}}),
+], ids=["oauth_token", "stub_fake", "credential_json"])
+def test_a_claude_token_the_runner_never_held_is_caught_by_its_shape(tmp_path, git_url, gateway, copied):
+    """A Claude sign-in is never read, so no value is known; an agent that copies one out is caught by its shape."""
+    dumped = json.dumps({"claudeAiOauth": {"accessToken": CLAUDE_AT, "refreshToken": OPAQUE}})
+
+    def script(f, cur):
+        if cur:
+            return WAIT
+        if 1 not in f.turns:
+            return run(1)
+        (f.workspace / "copied.txt").write_text(copied)
+        return close()
+
+    h = Harness(tmp_path, git_url, gateway, script, verify=(f"echo '{dumped}'",))
+    assert h.run() == 0
+    tails = [e.data["output_tail"] for e in h.ingest.events.values() if e.type == "verify.finished"]
+    assert tails and all("[redacted]" in t for t in tails), "verify output was read (positive control)"
+    final = h.ingest.final
+    assert final.patch is None and SECRET_IN_PATCH in final.digest.reason
+    sent = h.everything()
+    assert "sk-ant-" not in sent and OPAQUE not in sent
+
+
 def test_a_stored_subscription_without_a_broker_is_infra(tmp_path, git_url, gateway):
     h = Harness(tmp_path, git_url, gateway, lambda f, cur: close(), agent=SUB)
     assert h.run() == 4
