@@ -22,9 +22,9 @@ from aidlc.grant import AttemptGrant, sign
 
 from e2e_kit import (
     API,
+    DEMO_MAX_CONCURRENT,
     HEADERS,
     OS_KEY,
-    QUOTA,
     ROOT,
     TERMINAL,
     actor,
@@ -93,7 +93,8 @@ def s_fanout() -> None:
     stop.set()
     check(all(v["state"] == "succeeded" for v in views.values()), "fanout: all 5 tasks succeeded",
           {v["key"]: (v["state"], v["reason"]) for v in views.values()})
-    check(0 < peak["live"] <= QUOTA, f"fanout: peak live sandboxes {peak['live']} within tenant quota {QUOTA}")
+    check(0 < peak["live"] <= DEMO_MAX_CONCURRENT,
+          f"fanout: peak live sandboxes {peak['live']} within tenant quota {DEMO_MAX_CONCURRENT}")
     sample = next(iter(views.values()))
     log, files = branch_log(sample["id"])
     check(log[:1] == [f"aidlc: {sample['key']} (turn 1)"], "fanout: branch head is the turn 1 checkpoint", log[:2])

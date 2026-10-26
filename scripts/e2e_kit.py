@@ -19,7 +19,7 @@ TOKEN = (ROOT / ".local" / "demo-token").read_text().strip()
 OS_KEY = (ROOT / ".local" / "opensandbox-api-key").read_text().strip()
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 TERMINAL = {"succeeded", "failed", "timed_out", "cancelled"}
-QUOTA = 4
+DEMO_MAX_CONCURRENT = 4
 
 failures: list[str] = []
 
