@@ -1091,7 +1091,6 @@ class LoadedTask:
     final_report: FinalReport | None  # for the latest attempt
     tenant_quota: int
     controller_until: datetime | None
-    driver_until: datetime | None = None
     last_command_at: datetime | None = None  # the newest accepted live command
     requests: tuple[PermissionRequestRow, ...] = ()  # the latest attempt's
 
@@ -1106,12 +1105,10 @@ class ReconcilerStore:
             tasks = await conn.fetch(
                 """SELECT t.id, t.run_id, t.tenant_id, t.spec, t.cancel_requested_at, t.close_requested_at, t.phase,
                           t.phase_reason, t.created_at, t.resume_requested_at, tn.max_concurrent, l.lease_until,
-                          d.lease_until AS driver_until,
                           (SELECT max(c.received_at) FROM live_command c
                            WHERE c.task_id = t.id AND (c.receipt->>'ok')::bool) AS last_command_at
                    FROM task t JOIN tenant tn ON tn.id = t.tenant_id
                    LEFT JOIN terminal_lease l ON l.task_id = t.id
-                   LEFT JOIN driver_lease d ON d.task_id = t.id
                    WHERE t.terminal_at IS NULL OR t.id = ANY($1::text[])""",
                 list(also_task_ids),
             )
@@ -1158,7 +1155,6 @@ class ReconcilerStore:
                 final_report=finals.get(t["id"]),
                 tenant_quota=t["max_concurrent"],
                 controller_until=t["lease_until"],
-                driver_until=t["driver_until"],
                 last_command_at=t["last_command_at"],
                 requests=tuple(requests.get(t["id"], ())),
             )

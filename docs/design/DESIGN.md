@@ -172,7 +172,7 @@ Nothing new listens in the pod, and no new network edge exists. The runner dials
 
 ### The domain: new rows, one writer each
 
-The task is still the session, and a turn is still one instruction that ends in one commit. The live features project from rows. They do not run a second lifecycle, and `decide` gained no rule beyond counting the driver lease and the last command as activity for the idle timer.
+The task is still the session, and a turn is still one instruction that ends in one commit. The live features project from rows. They do not run a second lifecycle, and `decide` gained no rule beyond counting the last accepted command as activity for the idle timer. The driver lease is not activity: an open socket renews it, so a forgotten tab would hold the session open.
 
 | Thing | Row | Only writer | Notes |
 |---|---|---|---|

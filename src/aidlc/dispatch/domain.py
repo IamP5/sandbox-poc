@@ -99,7 +99,7 @@ HEARTBEAT_STALE = timedelta(seconds=60)  # ingest moves runner_seen_at every 20 
 LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing from the server's list
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives
-DRIVER_LEASE_S = 30  # renewed by each of the driver's commands, and every 10 s by any of their live sockets
+DRIVER_LEASE_S = 30  # renewed by each of the driver's commands, and every 10 s by their live sockets
 APP_ACTOR = "app"  # a service run with no person behind it, so never a subscription
 
 # --------------------------------------------------------------------------- identity
@@ -419,7 +419,6 @@ class TaskSnapshot:
     sandboxes: tuple[SandboxObservation, ...]  # every observed sandbox labelled with this task
     admitted: bool  # from `admit`: may the latest attempt claim a sandbox now
     controller_until: datetime | None = None  # terminal lease; a live controller counts as activity
-    driver_until: datetime | None = None  # driver lease; a live driver counts as activity too
     last_command_at: datetime | None = None  # the newest accepted live command: answers, steers, settings, control
     requests: tuple[PermissionRequestRow, ...] = ()  # the latest attempt's; waiting on a person pauses the turn clock
 
@@ -942,12 +941,13 @@ def _close_why(
 
 
 def last_activity(s: TaskSnapshot, latest: AttemptRow) -> datetime:
-    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a terminal controller or
-    driver lease, a live command, and a blocked turn's reset time, which may lie in the future: waiting for a limit
-    to reset is not idling."""
+    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a terminal controller, a
+    live command, and a blocked turn's reset time, which may lie in the future: waiting for a limit to reset is not
+    idling. The driver lease is not activity: any open socket of its holder renews it, so a forgotten tab would keep
+    the session up until session_timeout_s. last_command_at is what the person did."""
     times = [t.created_at for t in s.turns]
     times += [r.received_at for r in s.turn_runs if r.received_at is not None]
-    times += [x for x in (latest.runner_ready_at, s.controller_until, s.driver_until, s.last_command_at) if x is not None]
+    times += [x for x in (latest.runner_ready_at, s.controller_until, s.last_command_at) if x is not None]
     if (blocked := blocked_run(latest.ref.attempt_no, s.turn_runs)) is not None and blocked.report.blocker.resets_at:
         times.append(blocked.report.blocker.resets_at)
     return max(times, default=latest.created_at)

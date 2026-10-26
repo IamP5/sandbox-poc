@@ -564,15 +564,15 @@ def test_turn_clock_pauses_while_the_agent_waits_on_a_person():
     assert decide(waiting, late) == []
 
 
-def test_a_live_driver_and_live_commands_keep_the_session_open():
+def test_live_commands_keep_the_session_open():
     t = task(TP.IDLE, interactive=True)
     a = bound(runner_seen_at=T0 + timedelta(seconds=390))
     base = dict(runs=[run()], turns=[turn(published="c1")], sandboxes=[obs()])
     assert RequestClose(ref(1), CloseReason.IDLE) in decide(snap(t, [a], **base), T0 + timedelta(seconds=400))
-    for live in ({"driver_until": T0 + timedelta(seconds=290)}, {"last_command_at": T0 + timedelta(seconds=290)}):
-        s = snap(t, [a], **base, **live)
-        assert last_activity(s, a) == T0 + timedelta(seconds=290)
-        assert decide(s, T0 + timedelta(seconds=400)) == []
+    s = snap(t, [a], **base, last_command_at=T0 + timedelta(seconds=290))
+    assert last_activity(s, a) == T0 + timedelta(seconds=290)
+    assert decide(s, T0 + timedelta(seconds=400)) == []
+
 
 
 def test_ingest_projects_requests_steers_and_settings_and_a_replay_is_the_same_projection():

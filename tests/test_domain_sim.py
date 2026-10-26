@@ -193,7 +193,7 @@ class World:
             task=self.task, attempts=tuple(self.attempts), turns=tuple(self.turns), turn_runs=tuple(self.runs),
             final_report=self.finals.get(latest.ref.attempt_no) if latest else None,
             sandboxes=tuple(self.listed()), admitted=admitted,
-            driver_until=self.lease.until if self.lease else None, last_command_at=self.last_command_at,
+            last_command_at=self.last_command_at,
             requests=tuple(r for r in self.requests if latest and r.attempt_no == latest.ref.attempt_no),
         )
 

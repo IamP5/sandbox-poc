@@ -38,6 +38,7 @@ from aidlc.dispatch.domain import (
     TaskPhase,
     TaskSpec,
     TerminateReason,
+    last_activity,
 )
 from aidlc.dispatch.reconciler import snapshots
 from aidlc.dispatch.store import (
@@ -1290,7 +1291,16 @@ async def test_a_task_starts_with_its_initial_settings_and_its_runner_input_carr
     assert (await api.runner_input(enrollment, 1)).live is None
 
 
-async def test_the_reconciler_loads_the_driver_lease_the_newest_accepted_command_and_the_latest_attempts_requests(api, rec, admin):
+async def test_a_driver_lease_a_forgotten_tab_keeps_renewing_is_not_activity_on_the_idle_clock(api, rec, admin):
+    task_id = await make_task(api)
+    await make_attempt(rec, task_id)
+    renewed = datetime.now(UTC) + timedelta(seconds=30)
+    await admin.execute("INSERT INTO driver_lease (task_id, actor, lease_until) VALUES ($1, 'ana', $2)", task_id, renewed)
+    [snapshot] = snapshots([await loaded(rec, task_id)], [])
+    assert last_activity(snapshot, snapshot.attempts[-1]) < renewed
+
+
+async def test_the_reconciler_loads_the_newest_accepted_command_and_the_latest_attempts_requests(api, rec, admin):
     task_id = await make_task(api)
     first = await make_attempt(rec, task_id)
     request = """INSERT INTO permission_request (task_id, request_id, attempt_no, turn_no, kind, title, opened_at)
@@ -1308,10 +1318,10 @@ async def test_the_reconciler_loads_the_driver_lease_the_newest_accepted_command
     await admin.execute(command, task_id, "c2", json.dumps({"type": "receipt", "id": "c2", "ok": False, "error": "not_driver"}),
                         accepted_at + timedelta(hours=1))
     task = await loaded(rec, task_id)
-    assert (task.driver_until, task.last_command_at) == (until, accepted_at)
+    assert task.last_command_at == accepted_at
     assert [(r.attempt_no, r.request_id) for r in task.requests] == [(2, "r-2")]
     [snapshot] = snapshots([task], [])
-    assert (snapshot.driver_until, snapshot.last_command_at, snapshot.requests) == (until, accepted_at, task.requests)
+    assert (snapshot.last_command_at, snapshot.requests) == (accepted_at, task.requests)
 
 
 async def test_the_reconciler_loads_a_bare_interrupt(api, rec, admin):
