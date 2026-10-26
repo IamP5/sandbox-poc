@@ -144,7 +144,7 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 <header class="masthead">
 	<p class="eyebrow">AIDLC cloud agents · architecture</p>
 	<h1>AIDLC Sandbox Architecture</h1>
-	<p class="lede">The AIDLC app runs coding agents (Claude Code, Codex, GitHub Copilot and Kiro) in warm gVisor sandboxes taken from OpenSandbox pools on Kubernetes. A person follows the agent live, steers it, answers its permission prompts and opens a terminal into the same sandbox. Every turn lands as one commit on the branch <code>aidlc/{task_id}</code>. Batch fan-out with nobody watching runs on the same path.</p>
+	<p class="lede">PACO, our AIDLC app, runs coding agents (Claude Code, Codex, GitHub Copilot and Kiro) in warm gVisor sandboxes taken from OpenSandbox pools on Kubernetes. A person follows the agent live, steers it, answers its permission prompts and opens a terminal into the same sandbox. Every turn lands as one commit on the branch <code>aidlc/{task_id}</code>. Batch fan-out with nobody watching runs on the same path.</p>
 	<ul class="facts">
 		<li><b>Status</b> built and verified on a local kind cluster</li>
 		<li><b>Branch</b> feat/live-sessions</li>
@@ -156,6 +156,7 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 	<nav class="toc" aria-label="Sections">
 		<p>Sections</p>
 		<ol>
+			<li><a href="#journey">From a spec task to a branch</a></li>
 			<li><a href="#overview">The system at a glance</a></li>
 			<li><a href="#domain">The task is the session</a></li>
 			<li><a href="#lifecycle">One pure function decides the lifecycle</a></li>
@@ -171,6 +172,48 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 	</nav>
 
 	<main>
+		<section id="journey">
+			<h2>From a spec task to a branch</h2>
+			<p>PACO holds the specs and their tasks. A TL or Dev picks one or more tasks and starts them with an agent. Each task becomes its own session in its own sandbox, and every turn of that session lands as one commit on the task's own branch.</p>
+			<p>The diagram follows one task. The numbers in it match the table below, which says what triggers each step and what the system does.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-journey"></div>
+				<figcaption><span>One task's journey. Steps 9 to 14 repeat for every turn. A batch task goes from its first commit straight to the close.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>Step</th><th>Triggered by</th><th>What happens</th></tr></thead>
+					<tbody>
+						<tr><td class="num">1</td><td>TL or Dev</td><td>Opens a spec in PACO and picks one or more of its tasks. Each task becomes one entry in a run, keyed by the task, for example the AIDLC unit.</td></tr>
+						<tr><td class="num">2</td><td>TL or Dev</td><td>Picks the agent (Claude Code, Codex, Copilot or Kiro) and the mode. Interactive keeps a person in the loop and starts in <code>ask</code>. Batch runs <code>auto</code> and closes after turn 1. A developer can also run the agent on their own vendor plan.</td></tr>
+						<tr><td class="num">3</td><td>PACO</td><td>Builds the run. Each entry carries the repo, the task as its <code>instruction</code> (which becomes turn 1), the spec as <code>context</code> files, the <code>verify_commands</code>, the agent and <code>interactive</code>.</td></tr>
+						<tr><td class="num">4</td><td>PACO</td><td>Sends <code>POST /v1/runs</code> with an <code>Idempotency-Key</code> and <code>X-Actor</code> naming the person. Sending the same key again returns the same run, so a retry never starts a task twice.</td></tr>
+						<tr><td class="num">5</td><td>dispatch-api</td><td>Checks the request, refuses an agent the gateway cannot serve (422), and stores the run, each task and its turn 1 in Postgres. The person becomes the task's owner. The task is <code>queued</code>.</td></tr>
+						<tr><td class="num">6</td><td>PACO</td><td>Opens one live session per task, a WebSocket on <code>aidlc.session.v1</code> or the SSE feed. It gets a snapshot first, so it can reconnect at any time without losing anything.</td></tr>
+						<tr><td class="num">7</td><td>reconciler, every 2 s</td><td><code>admit()</code> lets the task start if the tenant is under <code>max_concurrent</code>. The reconciler claims a warm gVisor sandbox from the pool for that agent (about 0.35 s), binds it once and mints a grant that names it.</td></tr>
+						<tr><td class="num">8</td><td>reconciler, then runner</td><td>One execd call starts <code>python -m aidlc.runner daemon</code> with the grant and the link key in its env. The runner dials ingest, clones the repo, writes the spec to <code>.aidlc/context/</code> and the task to <code>.aidlc/TASK.md</code>, and starts the agent over ACP. The task is <code>starting</code>, then <code>working</code>.</td></tr>
+						<tr><td class="num">9</td><td>ingest, then agent</td><td>Ingest pushes the turn down the runner's link. The runner sends it to the agent as <code>session/prompt</code>. The agent reads, edits and runs commands in the sandbox, and its model calls go through llm-gateway with the grant.</td></tr>
+						<tr><td class="num">10</td><td>runner</td><td>Streams what the agent does. Text arrives as 50 ms deltas and is stored in 250 ms chunks, and tool calls carry their input, output and diffs. PACO shows them as they happen.</td></tr>
+						<tr><td class="num">11</td><td>agent, then TL or Dev</td><td>In <code>ask</code> mode the agent waits before a command. PACO shows the prompt. The driver answers allow once, allow always or deny, and the answer reaches the agent in the next push. The turn's clock stops while it waits.</td></tr>
+						<tr><td class="num">12</td><td>runner</td><td>When the agent finishes, the runner makes the cumulative patch and runs the verify commands. A failing command fails the turn. Then it reports the turn with the patch.</td></tr>
+						<tr><td class="num">13</td><td>reconciler</td><td>Publishes the patch as a commit on <code>aidlc/{task_id}</code>, whose parent is the previous turn's commit. PACO shows the new head. An interactive task goes <code>idle</code> and waits for the person.</td></tr>
+						<tr><td class="num">14</td><td>TL or Dev</td><td>Sends a follow-up (a new turn, queued), steers the running turn, interrupts it, changes mode or model, or opens a terminal into the same sandbox. Every new turn goes back to step 9 and ends in its own commit.</td></tr>
+						<tr><td class="num">15</td><td>TL or Dev</td><td>Closes the session in PACO. An interactive session also closes after <code>idle_timeout_s</code> (30 minutes by default), and a batch task closes itself after turn 1.</td></tr>
+						<tr><td class="num">16</td><td>runner</td><td>Snapshots the work tree, edits made in the terminal included, and sends its final report.</td></tr>
+						<tr><td class="num">17</td><td>reconciler</td><td>Publishes the snapshot as the final commit, deletes the sandbox and marks the task <code>succeeded</code>. A batch task whose turn failed ends <code>failed</code> and publishes nothing. The task view carries <code>result.head_sha</code>.</td></tr>
+						<tr><td class="num">18</td><td>TL or Dev</td><td>Reviews the branch <code>aidlc/{task_id}</code>. Opening a pull request from it is outside this PoC.</td></tr>
+					</tbody>
+				</table>
+			</div>
+			<h3>Running several tasks at once</h3>
+			<p>Picking several tasks sends one run with one entry per task. From then on each task is independent, with its own session, sandbox, agent, mode, branch and close. <code>admit()</code> starts them oldest first while the tenant has room under <code>max_concurrent</code> (4 by default). The rest wait as <code>queued</code>, and one that waits longer than <code>queue_timeout_s</code> (30 minutes by default) times out.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-fanout"></div>
+				<figcaption><span>Three tasks from one spec, with a limit of two live sandboxes for the example.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<p>If a sandbox is lost in the middle of a turn, the reconciler starts the next attempt in a fresh sandbox from the last commit and runs the open turn again. The person keeps the whole conversation in PACO and sees the attempt number change.</p>
+		</section>
+
 		<section id="overview">
 			<h2>The system at a glance</h2>
 			<p>Three namespaces split the system. The control plane in <code>aidlc-system</code> keeps all state in Postgres. OpenSandbox in <code>opensandbox-system</code> hands out warm pods. Sandboxes in <code>aidlc-os-sandboxes</code> run the agent and dial out to the control plane.</p>
@@ -232,7 +275,7 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 			</ol>
 			<figure class="plate">
 				<div class="diagram" data-diagram="d-start"></div>
-				<figcaption><span>From <code>POST /v1/runs</code> to the first commit, on the live ACP path.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+				<figcaption><span>From <code>POST /v1/runs</code> to the first commit, on the live ACP path. Steps 4 to 13 of the journey.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
 			</figure>
 			<p>Completion is reported, not observed. The only thing the reconciler infers from outside is a crash. When the runner's heartbeat is 60 s stale, <code>ProbeRunner</code> reads its state file through execd. Each turn report carries the cumulative patch, and the commit's tree, parent, author and date are fixed, so publishing it twice is a no-op.</p>
 		</section>
@@ -364,10 +407,70 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 	<p>To change a diagram, edit its <code>text/x-mermaid</code> block in <code>docs/architecture/index.html</code>, then run <code>node scripts/check_diagrams.mjs</code>. The script renders every diagram with the Pele build this page pins and fails on any error.</p>
 </footer>
 
+<script type="text/x-mermaid" id="d-journey">
+swimlane-beta TB
+  subgraph dev["TL or Dev"]
+    s1["1 · Pick tasks<br/>in a spec"]
+    s2["2 · Choose agent<br/>and mode"]
+    s11["11 · Watch, answer<br/>prompts"]
+    s14["14 · Follow up<br/>or open a terminal"]
+    s15["15 · Close"]
+    s18["18 · Review the<br/>branch"]
+  end
+  subgraph paco["PACO"]
+    s3["3 · Build the run"]
+    s4["4 · POST /v1/runs"]
+    s6["6 · Open the<br/>live session"]
+    s10["10 · Stream text,<br/>tools, diffs"]
+  end
+  subgraph cp["Control plane"]
+    s5["5 · Store run,<br/>tasks, turn 1"]
+    s7["7 · Admit, claim<br/>a warm sandbox"]
+    s13["13 · Commit to<br/>aidlc/{task_id}"]
+    s17["17 · Final commit,<br/>delete sandbox"]
+  end
+  subgraph sbx["Sandbox, one per task"]
+    s8["8 · Boot runner,<br/>clone, start agent"]
+    s9["9 · Agent runs<br/>the turn"]
+    s12["12 · Patch, verify,<br/>report"]
+    s16["16 · Snapshot<br/>work tree"]
+  end
+  s1 --> s2 --> s3 --> s4 --> s5
+  s5 --> s6 --> s10
+  s5 --> s7 --> s8 --> s9
+  s9 -- "events" --> s10 --> s11
+  s11 -- "answer" --> s9
+  s9 --> s12 --> s13 --> s14
+  s14 -- "next turn" --> s9
+  s14 --> s15 --> s16 --> s17 --> s18
+  s13 -. "batch closes itself" .-> s16
+</script>
+
+<script type="text/x-mermaid" id="d-fanout">
+flowchart TB
+  dev["TL or Dev picks<br/>3 tasks of one spec"] --> run["PACO sends one run<br/>POST /v1/runs"]
+  subgraph tasks["one task per pick, each its own session"]
+    ta["orders<br/>claude_code · interactive"]
+    tb["payments<br/>codex · interactive"]
+    tc["invoices<br/>claude_code · batch"]
+  end
+  subgraph admit["admit() · max_concurrent = 2 here"]
+    sa["sandbox 1"]
+    sb["sandbox 2"]
+    sc["sandbox 3<br/>when a slot frees"]
+  end
+  run --> ta
+  run --> tb
+  run --> tc
+  ta --> sa --> ba["aidlc/{orders task_id}"]
+  tb --> sb --> bb["aidlc/{payments task_id}"]
+  tc -. "queued" .-> sc --> bc["aidlc/{invoices task_id}"]
+</script>
+
 <script type="text/x-mermaid" id="d-overview">
 flowchart TB
-  subgraph people["People and the app"]
-    app["AIDLC app"]
+  subgraph people["People and PACO"]
+    app["PACO"]
     cli["aidlc attach · aidlc acp"]
     tty["browser terminal"]
   end
@@ -489,7 +592,7 @@ stateDiagram-v2
 <script type="text/x-mermaid" id="d-start">
 sequenceDiagram
   autonumber
-  participant App as app
+  participant App as PACO
   participant API as dispatch-api
   participant Rec as reconciler
   participant OS as OpenSandbox
@@ -547,7 +650,7 @@ sequenceDiagram
 <script type="text/x-mermaid" id="d-lanes">
 flowchart TB
   subgraph clients["clients"]
-    web["AIDLC app"]
+    web["PACO"]
     loc["aidlc attach · aidlc acp"]
   end
   subgraph api["dispatch-api replica"]
