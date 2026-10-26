@@ -177,7 +177,7 @@ async def serve_link(ws: WebSocket, store: ApiStore, hub, task_id: str, attempt_
     if not isinstance(hello, Hello):
         await _close(ws, CLOSE_BAD_FRAME, "send hello first")
         return
-    with hub.subscribe() as queue:
+    with hub.subscribe([task_id]) as queue:
         frames = notes = None
         try:
             link = _Link(ws, store, task_id, attempt_no, await store.open_link(task_id, attempt_no), hello)
@@ -366,7 +366,7 @@ async def serve_client(ws: WebSocket, store: ApiStore, hub, tenant_id: str, task
     client = _Client(ws, store, tenant_id, task_id, actor, view)
     loop = asyncio.get_running_loop()
     renew_at = loop.time() + LEASE_RENEW_S
-    with hub.subscribe() as queue:
+    with hub.subscribe([task_id]) as queue:
         frames = asyncio.create_task(ws.receive())
         notes = asyncio.create_task(queue.get())
         try:

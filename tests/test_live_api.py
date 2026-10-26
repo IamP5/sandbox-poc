@@ -316,7 +316,7 @@ async def test_a_delta_rides_a_notify_and_is_never_stored(api_pool, gateway, dat
     await bound(rec, task["id"])
     async with live_world(api_pool, gateway, database) as (deps, url), linked(url, task["id"]) as runner:
         await runner.directives()
-        with deps.hub.subscribe() as queue:
+        with deps.hub.subscribe([task["id"]]) as queue:
             await runner.send(Delta(turn_no=1, stream="m:1", kind="text", offset=0, text="I'll add a refunds"))
             channel, payload = await asyncio.wait_for(queue.get(), 5)
             while channel != "task_live":
@@ -326,6 +326,23 @@ async def test_a_delta_rides_a_notify_and_is_never_stored(api_pool, gateway, dat
     assert json.loads(body) == {"type": "delta", "turn_no": 1, "stream": "m:1", "kind": "text", "offset": 0,
                                 "text": "I'll add a refunds"}
     assert await admin.fetchval("SELECT count(*) FROM event") == 0
+
+
+def test_the_hub_hands_a_task_its_own_notes_and_an_overflow_resyncs_only_that_subscriber():
+    hub = Hub()
+    with hub.subscribe(["a"]) as a, hub.subscribe(["b"]) as b, hub.subscribe(["a", "b"]) as both, hub.subscribe() as every:
+        hub.publish("task_live", "a 1 {}")
+        hub.publish("task_events", "b")
+        assert (a.get_nowait(), a.empty()) == (("task_live", "a 1 {}"), True)
+        assert (b.get_nowait(), b.empty()) == (("task_events", "b"), True)
+        assert both.qsize() == every.qsize() == 2
+        for _ in range(Hub.QUEUE_MAX + 1):
+            hub.publish("task_live", "a 1 {}")
+        assert (a.get_nowait(), a.empty()) == (("*", "*"), True)
+        assert b.empty(), "a busy task's deltas never reach another task's subscriber"
+        hub.resync()
+        assert (a.get_nowait(), b.get_nowait()) == (("*", "*"), ("*", "*"))
+    assert hub.by_task == {} and hub.everything == set()
 
 
 def test_a_delta_too_long_for_one_notify_splits_at_advancing_offsets():

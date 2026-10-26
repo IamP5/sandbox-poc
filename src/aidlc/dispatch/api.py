@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -291,34 +291,53 @@ def respond(view: BaseModel, status: int) -> JSONResponse:
 
 
 class Hub:
-    """Fans Postgres notifications out to SSE streams, runner links and client sockets.
-    ('*', '*') means: you may have missed some."""
+    """Fans this replica's Postgres notifications out to the SSE streams, runner links and client sockets of the
+    tasks they name. Every channel's payload starts with the task id (task_live: "<task> <attempt> <delta>").
+    ('*', '*') means: you may have missed some. A subscriber whose queue overflows gets it alone; a LISTEN
+    reconnect gives it to everyone, since any notification may have been lost."""
 
     CHANNELS = ("task_changed", "task_status", "task_events", "attempt_inbox", "task_live", "driver_lease")
+    QUEUE_MAX = 1000
 
     def __init__(self) -> None:
-        self.subscribers: set[asyncio.Queue] = set()
+        self.by_task: dict[str, set[asyncio.Queue]] = {}
+        self.everything: set[asyncio.Queue] = set()  # subscribers to every task
 
     def publish(self, channel: str, payload: str) -> None:
-        for queue in self.subscribers:
-            try:
-                queue.put_nowait((channel, payload))
-            except asyncio.QueueFull:
-                while not queue.empty():
-                    queue.get_nowait()
-                queue.put_nowait(("*", "*"))
+        task_id = payload.split(" ", 1)[0]
+        for queue in (*self.by_task.get(task_id, ()), *self.everything):
+            self._put(queue, (channel, payload))
 
     def resync(self) -> None:
-        self.publish("*", "*")
+        for queue in {q for queues in self.by_task.values() for q in queues} | self.everything:
+            self._put(queue, ("*", "*"))
+
+    @staticmethod
+    def _put(queue: asyncio.Queue, note: tuple[str, str]) -> None:
+        try:
+            queue.put_nowait(note)
+        except asyncio.QueueFull:
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(("*", "*"))
 
     @contextlib.contextmanager
-    def subscribe(self):
-        queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
-        self.subscribers.add(queue)
+    def subscribe(self, task_ids: Iterable[str] | None = None) -> Iterator[asyncio.Queue]:
+        """A queue of (channel, payload) for `task_ids`; None = every task."""
+        queue: asyncio.Queue = asyncio.Queue(maxsize=self.QUEUE_MAX)
+        tasks = None if task_ids is None else set(task_ids)
+        if tasks is None:
+            self.everything.add(queue)
+        for t in tasks or ():
+            self.by_task.setdefault(t, set()).add(queue)
         try:
             yield queue
         finally:
-            self.subscribers.discard(queue)
+            self.everything.discard(queue)
+            for t in tasks or ():
+                self.by_task[t].discard(queue)
+                if not self.by_task[t]:
+                    del self.by_task[t]
 
     async def run(self, dsn: str) -> None:
         await listen_forever(dsn, self.CHANNELS, self.publish, self.resync)
@@ -867,9 +886,9 @@ def _sse(event: str, data: object, event_id: int | None = None) -> str:
 async def _event_stream(deps: Deps, tenant_id: str, run_id: str, cursor: int, only_task: str | None) -> AsyncIterator[str]:
     """A `state` snapshot per task on connect, then live states and runner events after `cursor`."""
     store = deps.store
-    with deps.hub.subscribe() as queue:
-        run = await store.run(tenant_id, run_id)
-        keys = {t.id: t.key for t in run.tasks if only_task is None or t.id == only_task}
+    run = await store.run(tenant_id, run_id)  # a run's tasks are fixed at creation; their state is read after subscribing
+    keys = {t.id: t.key for t in run.tasks if only_task is None or t.id == only_task}
+    with deps.hub.subscribe(keys) as queue:
 
         async def states(task_ids: set[str] | None = None) -> AsyncIterator[str]:
             current = await store.run(tenant_id, run_id)
