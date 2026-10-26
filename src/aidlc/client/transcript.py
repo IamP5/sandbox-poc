@@ -2,8 +2,9 @@
 
 Every local client renders from Changes, so they agree on what is new. Text from deltas and from durable
 agent.text chunks is merged by (stream, offset): a reconnect replays durable chunks a client already showed from
-deltas, and only the characters past what it holds come out as new. Tool calls are last-write-wins by
-tool_call_id. A request is pending from request.opened (or a snapshot that lists it pending) until
+deltas, and only the characters past what it holds come out as new. A hole the log can never fill (ingest refused
+a chunk, or a lagged subscribe skipped the log) shows as ELIDED, and the text goes on after it. Tool calls are
+last-write-wins by tool_call_id. A request is pending from request.opened (or a snapshot that lists it pending) until
 request.resolved (or a snapshot that no longer does).
 """
 from __future__ import annotations
@@ -43,6 +44,7 @@ from aidlc.live_protocol import (
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
 TextKind = Literal["text", "thought"]
 SHOWN: frozenset[str] = frozenset(TextKind.__args__)
+ELIDED = "… "  # where text this client will never get was
 _frame: TypeAdapter[ServerFrame] = TypeAdapter(ServerFrame)
 
 
@@ -166,29 +168,31 @@ Change = (Text | Tool | Plan | UserText | Prompt | PromptClosed | TurnStarted | 
 
 @dataclass
 class Block:
-    """One stream's text, contiguous from offset 0, and pieces that arrived past a hole."""
+    """One stream as far as this client holds it, and deltas that arrived past a hole."""
 
     kind: TextKind
     turn_no: int | None
-    text: str = ""
+    end: int = 0  # the offset after the last character shown
     ahead: dict[int, str] = field(default_factory=dict)
 
-    def merge(self, offset: int, piece: str) -> str:
-        """Add one piece at its offset; the characters that are new, in order."""
-        before = len(self.text)
-        if offset > before:
+    def merge(self, offset: int, piece: str, jump: bool = False) -> str:
+        """Add one piece at its offset; the characters that are new, in order. jump = no piece will fill a hole
+        before this one, so show ELIDED for it and go on."""
+        if offset > self.end and not jump:
             if len(piece) > len(self.ahead.get(offset, "")):
                 self.ahead[offset] = piece
             return ""
-        self._extend(offset, piece)
-        while ready := [o for o in self.ahead if o <= len(self.text)]:
-            for o in sorted(ready):
-                self._extend(o, self.ahead.pop(o))
-        return self.text[before:]
-
-    def _extend(self, offset: int, piece: str) -> None:
-        if offset + len(piece) > len(self.text):
-            self.text += piece[len(self.text) - offset:]
+        self.ahead[offset] = piece
+        out = []
+        while self.ahead and (o := min(self.ahead)) <= max(self.end, offset):
+            if o > self.end:
+                out.append(ELIDED)
+                self.end = o
+            piece = self.ahead.pop(o)
+            new = piece[self.end - o:]
+            self.end += len(new)
+            out.append(new)
+        return "".join(out)
 
 
 @dataclass
@@ -205,6 +209,7 @@ class Transcript:
     requests: dict[str, RequestView] = field(default_factory=dict)  # pending ones, oldest first
     synced_once: bool = False
     _catching_up: bool = False
+    _lagged: bool = False  # this subscribe's catch-up skipped events
     _listed: frozenset[str] = frozenset()  # what the current snapshot lists pending
 
     @property
@@ -233,7 +238,8 @@ class Transcript:
                 self.cursor = frame.id
                 return self._event(frame)
             case DeltaFrame() if frame.kind in SHOWN:
-                return self._text(frame.stream, frame.kind, frame.turn_no, frame.offset, frame.text, False)
+                return self._text(frame.stream, frame.kind, frame.turn_no, frame.offset, frame.text, False,
+                                  durable=False)
             case Synced():
                 first, self.synced_once, self._catching_up = not self.synced_once, True, False
                 self.cursor = max(self.cursor or 0, frame.high_water)
@@ -246,6 +252,7 @@ class Transcript:
                 self.driver = frame.driver
                 return [Control(frame.driver)]
             case Error(code="lagged"):
+                self._lagged = True
                 return [Notice(f"more history than the server replays; showing from now ({frame.detail})")]
             case Error():
                 return [Notice(f"server: {frame.code} {frame.detail}".rstrip())]
@@ -259,7 +266,7 @@ class Transcript:
         first = self.snapshot is None
         self.snapshot, self.task, self.driver, self.settings = snap, snap.task, snap.driver, snap.settings
         self.running_turn = snap.running_turn
-        self._catching_up = True
+        self._catching_up, self._lagged = True, False
         listed = {r.request_id: r for r in snap.requests if r.fate == "pending"}
         self._listed = frozenset(listed)
         out: list[Change] = [Snapshot(snap, first)]
@@ -276,7 +283,7 @@ class Transcript:
                 case "agent.text" | "agent.thought":
                     chunk = AgentText.model_validate(data)
                     kind = "text" if e.event == "agent.text" else "thought"
-                    return self._text(chunk.stream, kind, e.turn_no, chunk.offset, chunk.text, h)
+                    return self._text(chunk.stream, kind, e.turn_no, chunk.offset, chunk.text, h, durable=True)
                 case "agent.message":  # the turn-by-turn CLI path: one whole block per event
                     text = str(data.get("text", ""))
                     return [Text(f"e:{e.id}", "text", e.turn_no, text, h)] if text else []
@@ -334,9 +341,12 @@ class Transcript:
                 return []  # Synced announces it
         return [Prompt(request, pending, self._history)]
 
-    def _text(self, stream: str, kind, turn_no: int | None, offset: int, piece: str, history: bool) -> list[Change]:
+    def _text(self, stream: str, kind, turn_no: int | None, offset: int, piece: str, history: bool,
+              durable: bool) -> list[Change]:
+        """A durable chunk past a hole proves the hole is lost: the log has nothing for it after the cursor. After
+        lagged, the log before the cursor is lost to this client, so any hole is."""
         block = self.blocks.get(stream)
         if block is None:
             block = self.blocks[stream] = Block(kind, turn_no)
-        added = block.merge(offset, piece)
+        added = block.merge(offset, piece, jump=durable or self._lagged)
         return [Text(stream, kind, turn_no, added, history)] if added else []

@@ -49,7 +49,6 @@ def test_deltas_and_durable_chunks_merge_without_doubling():
                 delta(18, " module"),
                 event(2, "agent.text", stream="m:1", offset=14, text="unds module", final=True))
     assert out == "I'll add a refunds module"
-    assert t.blocks["m:1"].text == "I'll add a refunds module"
 
 
 def test_a_piece_past_a_hole_waits_until_the_durable_chunk_fills_it():
@@ -122,3 +121,42 @@ def test_a_delta_of_a_kind_the_client_does_not_show_adds_no_text():
     t.apply(frame(type="synced", high_water=0))
     tool_output = frame(type="delta", attempt=1, turn_no=1, stream="t:tc1", kind="tool_output", offset=0, text="ls")
     assert shown(t, tool_output, delta(0, "done")) == "done"
+
+
+def lagged(t: Transcript, high_water: int) -> None:
+    t.apply(snapshot(high_water))
+    t.apply(frame(type="error", code="lagged", detail="more than 10000 events behind"))
+    t.apply(frame(type="synced", high_water=high_water))
+
+
+def test_after_lagged_the_block_in_progress_shows_from_where_it_arrives():
+    t = Transcript()
+    lagged(t, 40)
+    assert shown(t, delta(120, "and then"), delta(128, " it passed")) == "… and then it passed"
+    assert shown(t, event(41, "agent.text", stream="m:1", offset=120, text="and then it passed.")) == "."
+
+
+def test_after_lagged_a_block_the_client_held_jumps_its_hole():
+    t = Transcript()
+    t.apply(snapshot(0))
+    t.apply(frame(type="synced", high_water=0))
+    assert shown(t, delta(0, "Reading")) == "Reading"
+    lagged(t, 9000)
+    assert shown(t, delta(300, "done.")) == "… done."
+
+
+def test_a_durable_chunk_past_a_hole_ingest_refused_shows_with_the_rest():
+    t = Transcript()
+    t.apply(snapshot(0))
+    t.apply(frame(type="synced", high_water=0))
+    assert shown(t, event(1, "agent.text", stream="m:1", offset=0, text="first "),
+                 delta(18, " third"), event(3, "agent.text", stream="m:1", offset=12, text="second"),
+                 delta(24, " fourth")) == "first … second third fourth"
+
+
+def test_a_durable_chunk_wins_over_a_delta_parked_at_the_same_offset():
+    t = Transcript()
+    t.apply(snapshot(0))
+    t.apply(frame(type="synced", high_water=0))
+    shown(t, event(1, "agent.text", stream="m:1", offset=0, text="ab"))
+    assert shown(t, delta(5, "a draft"), event(3, "agent.text", stream="m:1", offset=5, text="the final")) == "… the final"
