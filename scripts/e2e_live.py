@@ -14,6 +14,8 @@ import uuid
 import httpx
 import websockets
 
+from aidlc.runner.link import EVENT_WINDOW_S
+
 from e2e_kit import (
     API,
     HEADERS,
@@ -184,13 +186,17 @@ async def wait_idle(task_id: str, turns: int, timeout: float = 180) -> dict:
                                     and t["turns"][turns - 1]["state"] not in ("pending", "running")))[task_id]
 
 
+async def previous_turn_reported(task_id: str, turn_no: int) -> None:
+    await wait_idle(task_id, turn_no - 1)
+
+
 async def _live_stream() -> None:
     tid = post_live(live_task("live-stream", "Say hello."))
     await wait_idle(tid, 1)
     c = Live(tid, "alice")
     await c.open()
     for n in range(2, 7):
-        await wait_idle(tid, n - 1)
+        await previous_turn_reported(tid, n)
         cid, sent = await c.send_command({"kind": "send", "text": f"[stub:stream] turn {n}"})
         receipt = await c.until(lambda f: f["type"] == "receipt" and f["id"] == cid, 30)
         check(receipt["ok"] and receipt["turn_no"] == n, f"live stream: send queued turn {n}", receipt)
@@ -203,7 +209,7 @@ async def _live_stream() -> None:
             check(t_delta < t_done, "live stream: the first delta arrives before turn.finished",
                   (round(t_delta - t_started, 3), round(t_done - t_started, 3)))
             check(done["data"]["status"] == "succeeded", "live stream: the streamed turn succeeded", done["data"])
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(2 * EVENT_WINDOW_S)
             frames = c.seen()
             deltas, durable = texts(frames, n, "delta"), texts(frames, n, "event")
             longest = max(durable.values(), key=len, default="")
@@ -218,7 +224,7 @@ async def _live_stream() -> None:
                   f"{(datetime_of(ts['agent.text']) - datetime_of(ts['turn.started'])):.3f}s (the agent's own time)")
     async with httpx.AsyncClient(timeout=10) as http:
         for n in range(7, 10):
-            await wait_idle(tid, n - 1)
+            await previous_turn_reported(tid, n)
             sent = time.monotonic()
             r = await http.post(f"{API}/v1/tasks/{tid}/turns", headers={**actor("alice"), "Idempotency-Key": uuid.uuid4().hex},
                                 json={"instruction": f"[stub:stream] turn {n}"})
