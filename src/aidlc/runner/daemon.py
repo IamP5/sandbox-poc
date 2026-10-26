@@ -241,7 +241,8 @@ class Session:
                                          "verification_passed": verified}, n)
         await self.sink.flush(5)
         await self.ingest.put_turn_report(report)
-        self.reported.add(n)
+        if status != "blocked":  # ingest hands a blocked turn out again once its blocker clears
+            self.reported.add(n)
         self.session_ref = outcome.session_ref
         return report
 

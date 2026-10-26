@@ -670,3 +670,23 @@ def test_a_stored_subscription_without_a_broker_is_infra(tmp_path, git_url, gate
     h = Harness(tmp_path, git_url, gateway, lambda f, cur: close(), agent=SUB)
     assert h.run() == 4
     assert "BROKER_URL" in h.ingest.final.digest.reason and h.ingest.polls == []
+
+
+def test_a_blocked_turn_handed_out_again_runs_again_in_the_same_attempt(tmp_path, git_url, gateway):
+    blocked = []
+
+    def script(f: FakeIngest, current: int):
+        if current:
+            return WAIT
+        report = f.turns.get(1)
+        if report is None:
+            return run(1, "[stub:limit] go") if f.signed[-1] == 1 else WAIT
+        if report.status == "blocked":
+            blocked[:] = [report.blocker.resets_at]
+            return run(1, "[stub:limit] go") if datetime.now(UTC) >= report.blocker.resets_at else WAIT
+        return close()
+
+    h = Harness(tmp_path, git_url, gateway, script, broker=FakeBroker(SEALED), agent=SUB)
+    assert h.run() == 0
+    assert blocked, "turn 1 was blocked first"
+    assert h.ingest.turns[1].status == "succeeded", "the re-handed turn ran again and the limit had reset"
