@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from pydantic import TypeAdapter, ValidationError
@@ -21,7 +22,6 @@ from aidlc.contracts import (
     LINK_SUPERSEDED,
     Ack,
     Delta,
-    DeltaKind,
     DirectiveSet,
     Events,
     EventType,
@@ -32,6 +32,7 @@ from aidlc.contracts import (
 )
 
 from .events import Gone, IngestFailed, IngestUnreachable, _clip
+from .streams import TextDelta
 
 log = logging.getLogger("aidlc.runner")
 
@@ -52,9 +53,9 @@ def link_url(ingest_url: str, task_id: str, attempt_no: int) -> str:
     return f"{ws}{sep}{rest}{LINK_PATH.format(task_id=task_id, attempt_no=attempt_no)}"
 
 
-def split_delta(turn_no: int, stream: str, kind: DeltaKind, offset: int, text: str) -> list[Delta]:
-    return [Delta(turn_no=turn_no, stream=stream, kind=kind, offset=offset + i, text=text[i:i + DELTA_MAX_CHARS])
-            for i in range(0, len(text), DELTA_MAX_CHARS)]
+def split_delta(d: TextDelta) -> list[Delta]:
+    return [Delta(turn_no=d.turn_no, stream=d.stream, kind=d.kind, offset=d.offset + i,
+                  text=d.text[i:i + DELTA_MAX_CHARS]) for i in range(0, len(d.text), DELTA_MAX_CHARS)]
 
 
 def urgent(type_: EventType) -> bool:
@@ -73,7 +74,7 @@ class Link:
         self._seq = 0
         self._unacked: list[RunnerEvent] = []
         self._sent = -1
-        self._deltas: list[list] = []
+        self._deltas: list[TextDelta] = []
         self._state: tuple[int | None, bool, bool | None] = (None, False, None)
         self._state_sent = self._state
         self._sent_at = 0.0
@@ -100,14 +101,15 @@ class Link:
             self._finish(IngestUnreachable(f"link: over {LINK_BUFFER_EVENTS} events unacknowledged"))
         self._soon(0 if urgent(type) else EVENT_WINDOW_S)
 
-    def delta(self, turn_no: int, stream: str, kind: DeltaKind, offset: int, text: str) -> None:
-        if self._ws is None or not text:
+    def delta(self, d: TextDelta) -> None:
+        if self._ws is None or not d.text:
             return
         last = self._deltas[-1] if self._deltas else None
-        if last is not None and last[:3] == [turn_no, stream, kind] and last[3] + len(last[4]) == offset:
-            last[4] += text
+        if (last is not None and (last.turn_no, last.stream, last.kind) == (d.turn_no, d.stream, d.kind)
+                and last.offset + len(last.text) == d.offset):
+            self._deltas[-1] = replace(last, text=last.text + d.text)
         else:
-            self._deltas.append([turn_no, stream, kind, offset, text])
+            self._deltas.append(d)
         self._soon(DELTA_WINDOW_S)
 
     def set_state(self, current: int | None, ready: bool, signed_in: bool | None) -> None:
@@ -253,7 +255,7 @@ class Link:
                 self._sent = batch[-1].seq
             deltas, self._deltas = self._deltas, []
             for d in deltas:
-                for frame in split_delta(*d):
+                for frame in split_delta(d):
                     await self._send(ws, frame)
 
     async def _send(self, ws: ClientConnection, frame: LinkState | Events | Delta) -> None:

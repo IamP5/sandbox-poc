@@ -73,12 +73,20 @@ class Block:
     text: list[str] = field(default_factory=list)
 
 
-Delta = Callable[[int, str, DeltaKind, int, str], None]
+@dataclass(frozen=True)
+class TextDelta:
+    turn_no: int
+    stream: str
+    kind: DeltaKind
+    offset: int
+    text: str
+
+
 Emit = Callable[[EventType, dict, int | None], None]
 
 
 class TextStreams:
-    def __init__(self, redactor: Redactor, emit: Emit, delta: Delta) -> None:
+    def __init__(self, redactor: Redactor, emit: Emit, delta: Callable[[TextDelta], None]) -> None:
         self._redactor = redactor
         self._emit = emit
         self._delta = delta
@@ -113,7 +121,7 @@ class TextStreams:
     def _take(self, b: Block, offset: int, text: str) -> None:
         if not text:
             return
-        self._delta(self._turn_no, b.stream, b.kind, offset, text)
+        self._delta(TextDelta(self._turn_no, b.stream, b.kind, offset, text))
         b.chunk += text
         b.text.append(text)
 

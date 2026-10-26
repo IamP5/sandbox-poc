@@ -62,7 +62,7 @@ from aidlc.runner.events import Gone, IngestFailed
 from aidlc.runner.link import Link, link_url, split_delta
 from aidlc.runner.permissions import AgentRequest, PermissionBroker, Reply, verdict
 from aidlc.runner.seat import CLAUDE_TOKEN, Redactor
-from aidlc.runner.streams import StreamRedactor
+from aidlc.runner.streams import StreamRedactor, TextDelta
 
 PRIV, _PUB = new_keypair()
 TASK_ID = "01JBX3LIVE"
@@ -544,7 +544,7 @@ def test_ordinary_text_is_never_held_back():
 
 def test_a_long_delta_splits_with_advancing_offsets():
     text = "".join(chr(65 + i % 26) for i in range(DELTA_MAX_CHARS * 2 + 10))
-    frames = split_delta(4, "m:1", "text", 100, text)
+    frames = split_delta(TextDelta(4, "m:1", "text", 100, text))
     assert [len(f.text) for f in frames] == [DELTA_MAX_CHARS, DELTA_MAX_CHARS, 10]
     assert [f.offset for f in frames] == [100, 100 + DELTA_MAX_CHARS, 100 + 2 * DELTA_MAX_CHARS]
     assert "".join(f.text for f in frames) == text
@@ -689,12 +689,12 @@ async def test_link_flush_returns_when_the_ack_lands():
 async def test_link_drops_deltas_while_down_and_coalesces_them_while_up():
     fake = FakeLinkServer()
     link = a_link(await fake.start())
-    link.delta(1, "m:a", "text", 0, "lost")
+    link.delta(TextDelta(1, "m:a", "text", 0, "lost"))
     link.start()
     try:
         await wait_until(lambda: fake.hellos)
         for i, piece in enumerate(["ab", "cd", "ef"]):
-            link.delta(1, "m:a", "text", 4 + 2 * i, piece)
+            link.delta(TextDelta(1, "m:a", "text", 4 + 2 * i, piece))
         await wait_until(lambda: fake.deltas)
         await asyncio.sleep(0.1)
     finally:
@@ -724,9 +724,9 @@ async def test_link_merges_deltas_only_within_one_turn_stream_and_kind():
     link.start()
     try:
         await wait_until(lambda: fake.hellos)
-        link.delta(1, "m:a", "text", 0, "ab")
-        link.delta(2, "m:a", "text", 2, "cd")
-        link.delta(2, "m:a", "thought", 4, "ef")
+        link.delta(TextDelta(1, "m:a", "text", 0, "ab"))
+        link.delta(TextDelta(2, "m:a", "text", 2, "cd"))
+        link.delta(TextDelta(2, "m:a", "thought", 4, "ef"))
         await wait_until(lambda: len(fake.deltas) == 3)
     finally:
         link.abort()
