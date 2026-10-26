@@ -35,6 +35,7 @@ from aidlc.contracts import (
     Steer,
     Storage,
     TurnBrief,
+    TurnDirective,
     TurnReport,
     TurnStatus,
     UserMessage,
@@ -176,6 +177,7 @@ class Session:
         self.base_sha: str | None = None
         self.running: Running | None = None
         self.reported: set[int] = set()
+        self.interrupted: set[int] = set()  # turns told to stop; an interrupt acts once per run of a turn
         self.session_ref: str | None = None
 
     # ------------------------------------------------------------------ workspace
@@ -313,18 +315,24 @@ class Session:
 
     async def apply(self, dset: DirectiveSet) -> int | None:
         """The turn-by-turn CLI path acts on the set's turn slot only. Returns the exit code when the session is over."""
-        running, directive = self.running, dset.turn
+        return await self.apply_turn(dset.turn)
+
+    async def apply_turn(self, directive: TurnDirective | None) -> int | None:
+        """The turn slot, keyed by turn_no, so a resent set changes nothing. Returns the exit code once closed."""
+        running = self.running
         assert self.inp
         if isinstance(directive, RunTurn) and self.inp.purpose is Purpose.ENROLL:
             log.warning("ignoring run for turn %s: an enrollment takes no turns", directive.turn_no)
         elif isinstance(directive, RunTurn):
             if running is None and directive.turn_no not in self.reported:
+                self.interrupted.discard(directive.turn_no)
                 self.start(directive)
                 self.state()
             elif running and running.turn.turn_no != directive.turn_no:
                 log.warning("ignoring run for turn %s while turn %s runs", directive.turn_no, running.turn.turn_no)
         elif isinstance(directive, Interrupt):
-            if running and running.turn.turn_no == directive.turn_no:
+            if running and running.turn.turn_no == directive.turn_no and directive.turn_no not in self.interrupted:
+                self.interrupted.add(directive.turn_no)
                 running.stop.set()
         elif isinstance(directive, Close):
             if running:  # ingest sends close only between turns; stop a straggler rather than lose its report
@@ -428,7 +436,6 @@ class LiveSession(Session):
         self.stashed: dict[str, Steer] = {}  # accepted, not yet handed to the agent
         self.steered: set[str] = set()
         self.steer_wake = asyncio.Event()
-        self.interrupted: set[int] = set()
         self.briefs: list[TurnBrief] = []  # this attempt's finished turns, for an agent that lost its session
         self.cold = False  # the agent's session was lost: the next prompt carries the briefs
         self.prompted = False  # the agent's current session has run a turn
@@ -466,26 +473,7 @@ class LiveSession(Session):
             if steer.steer_id not in self.steered and steer.steer_id not in self.stashed:
                 self.stashed[steer.steer_id] = steer
                 self.steer_wake.set()
-        running, turn = self.running, dset.turn
-        if isinstance(turn, RunTurn):
-            if running is None and turn.turn_no not in self.reported:
-                self.interrupted.discard(turn.turn_no)
-                self.start(turn)
-                self.state()
-            elif running and running.turn.turn_no != turn.turn_no:
-                log.warning("ignoring run for turn %s while turn %s runs", turn.turn_no, running.turn.turn_no)
-        elif isinstance(turn, Interrupt):
-            if running and running.turn.turn_no == turn.turn_no and turn.turn_no not in self.interrupted:
-                self.interrupted.add(turn.turn_no)
-                running.stop.set()
-        elif isinstance(turn, Close):
-            if running:  # ingest closes between turns; stop a straggler rather than lose its report
-                running.stop.set()
-                await running.task
-                self.running = None
-            await self.shutdown()
-            return await self.final(ExitCode.OK, "closed", turn.reason)
-        return None
+        return await self.apply_turn(dset.turn)
 
     async def apply_settings(self, settings: ApplySettings) -> None:
         assert self.broker
