@@ -30,17 +30,22 @@ from aidlc.dispatch.domain import (
     AttemptRow,
     CloseReason,
     Outcome,
+    PermissionAnswerRow,
+    PermissionRequestRow,
     SandboxPhase,
+    SeatKey,
+    SteerRow,
     TaskPhase,
     TaskRow,
     TaskSpec,
     TerminateReason,
     TurnRow,
-    SeatKey,
     TurnRunRow,
     accepts_follow_up,
     blocker_of,
     directive_for,
+    initial_settings,
+    live_policy,
 )
 from aidlc.seats import SeatState, SeatStatus, TenantSubscription
 
@@ -297,13 +302,36 @@ def _attempt_row(row: asyncpg.Record) -> AttemptRow:
 
 def _turn_row(row: asyncpg.Record) -> TurnRow:
     return TurnRow(turn_no=row["turn_no"], instruction=row["instruction"], actor=row["actor"], interrupt=row["interrupt"],
-                   created_at=row["created_at"], published_sha=row["published_sha"])
+                   created_at=row["created_at"], published_sha=row["published_sha"],
+                   interrupt_requested_at=row["interrupt_requested_at"])
 
 
 def _run_row(row: asyncpg.Record) -> TurnRunRow:
     return TurnRunRow(turn_no=row["turn_no"], attempt_no=row["attempt_no"], started_at=row["started_at"],
                       report=TurnReport.model_validate(row["report"]) if row["report"] else None,
                       received_at=row["received_at"], tries=row["tries"])
+
+
+def _request_row(row: asyncpg.Record) -> PermissionRequestRow:
+    return PermissionRequestRow(
+        attempt_no=row["attempt_no"], request_id=row["request_id"], kind=row["kind"], turn_no=row["turn_no"],
+        title=row["title"], tool_call_id=row["tool_call_id"], tool_kind=row["tool_kind"], rule_prefix=row["rule_prefix"],
+        options=row["options"], question_schema=row["question_schema"], opened_at=row["opened_at"],
+        deadline=row["deadline"], resolved_at=row["resolved_at"], resolution=row["resolution"],
+    )
+
+
+def _answer_row(row: asyncpg.Record) -> PermissionAnswerRow:
+    return PermissionAnswerRow(
+        attempt_no=row["attempt_no"], request_id=row["request_id"], answer_id=row["answer_id"], decision=row["decision"],
+        option_id=row["option_id"], values=row["answer_values"], reason=row["reason"], actor=row["actor"],
+        created_at=row["created_at"],
+    )
+
+
+def _steer_row(row: asyncpg.Record) -> SteerRow:
+    return SteerRow(steer_id=row["steer_id"], turn_no=row["turn_no"], text=row["text"], actor=row["actor"],
+                    created_at=row["created_at"], delivered_at=row["delivered_at"], delivered_attempt=row["delivered_attempt"])
 
 
 class ApiStore:
@@ -347,8 +375,9 @@ class ApiStore:
                 return existing_id, False
             task_ids = [new_ulid() for _ in specs]
             await conn.executemany(
-                "INSERT INTO task (id, run_id, tenant_id, key, spec) VALUES ($1, $2, $3, $4, $5)",
-                [(tid, run_id, tenant_id, s.key, s.model_dump(mode="json")) for tid, s in zip(task_ids, specs)],
+                "INSERT INTO task (id, run_id, tenant_id, key, spec, settings) VALUES ($1, $2, $3, $4, $5, $6)",
+                [(tid, run_id, tenant_id, s.key, s.model_dump(mode="json"), initial_settings(s).model_dump(mode="json"))
+                 for tid, s in zip(task_ids, specs)],
             )
             await conn.executemany(
                 "INSERT INTO turn (task_id, turn_no, instruction, actor, idempotency_key) VALUES ($1, 1, $2, $3, 'turn-1')",
@@ -604,7 +633,7 @@ class ApiStore:
         spec = _spec(row["spec"])
         return RunnerInput(task_id=task_id, attempt_no=attempt_no, purpose=spec.purpose, repo=spec.repo,
                            start_sha=row["start_sha"], context=spec.context, verify_commands=spec.verify_commands,
-                           agent=spec.agent)
+                           agent=spec.agent, live=live_policy(spec))
 
     async def poll(self, task_id: str, attempt_no: int, current: int | None, ready: bool,
                    signed_in: bool | None = None) -> Directive:
@@ -732,6 +761,9 @@ class LoadedTask:
     final_report: FinalReport | None  # for the latest attempt
     tenant_quota: int
     controller_until: datetime | None
+    driver_until: datetime | None = None
+    last_command_at: datetime | None = None  # the newest accepted live command
+    requests: tuple[PermissionRequestRow, ...] = ()  # the latest attempt's
 
 
 class ReconcilerStore:
@@ -743,9 +775,13 @@ class ReconcilerStore:
         async with self.pool.acquire() as conn:
             tasks = await conn.fetch(
                 """SELECT t.id, t.run_id, t.tenant_id, t.spec, t.cancel_requested_at, t.close_requested_at, t.phase,
-                          t.phase_reason, t.created_at, t.resume_requested_at, tn.max_concurrent, l.lease_until
+                          t.phase_reason, t.created_at, t.resume_requested_at, tn.max_concurrent, l.lease_until,
+                          d.lease_until AS driver_until,
+                          (SELECT max(c.received_at) FROM live_command c
+                           WHERE c.task_id = t.id AND (c.receipt->>'ok')::bool) AS last_command_at
                    FROM task t JOIN tenant tn ON tn.id = t.tenant_id
                    LEFT JOIN terminal_lease l ON l.task_id = t.id
+                   LEFT JOIN driver_lease d ON d.task_id = t.id
                    WHERE t.terminal_at IS NULL OR t.id = ANY($1::text[])""",
                 list(also_task_ids),
             )
@@ -770,6 +806,14 @@ class ReconcilerStore:
                     [t for t, _ in latest], [n for _, n in latest],
                 )
             }
+            requests: dict[str, list[PermissionRequestRow]] = {}
+            for row in await conn.fetch(
+                """SELECT p.* FROM permission_request p
+                   JOIN unnest($1::text[], $2::int[]) AS l(task_id, attempt_no) USING (task_id, attempt_no)
+                   ORDER BY p.task_id, p.opened_at""",
+                [t for t, _ in latest], [n for _, n in latest],
+            ):
+                requests.setdefault(row["task_id"], []).append(_request_row(row))
         return [
             LoadedTask(
                 task=TaskRow(
@@ -784,6 +828,9 @@ class ReconcilerStore:
                 final_report=finals.get(t["id"]),
                 tenant_quota=t["max_concurrent"],
                 controller_until=t["lease_until"],
+                driver_until=t["driver_until"],
+                last_command_at=t["last_command_at"],
+                requests=tuple(requests.get(t["id"], ())),
             )
             for t in tasks
         ]

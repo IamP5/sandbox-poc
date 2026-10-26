@@ -93,7 +93,8 @@ def snapshots(loaded: list[LoadedTask], observed: list[SandboxObservation]) -> l
         TaskSnapshot(
             task=t.task, attempts=t.attempts, turns=t.turns, turn_runs=t.turn_runs, final_report=t.final_report,
             sandboxes=tuple(by_task.get(t.task.task_id, ())), admitted=t.task.task_id in admitted,
-            controller_until=t.controller_until,
+            controller_until=t.controller_until, driver_until=t.driver_until, last_command_at=t.last_command_at,
+            requests=t.requests,
         )
         for t in loaded
     ]

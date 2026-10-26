@@ -19,6 +19,7 @@ from aidlc.contracts import (
     ExitCode,
     FinalReport,
     Interrupt,
+    LivePolicy,
     OutcomeDigest,
     Purpose,
     RunTurn,
@@ -36,6 +37,7 @@ from aidlc.dispatch.domain import (
     TaskSpec,
     TerminateReason,
 )
+from aidlc.dispatch.reconciler import snapshots
 from aidlc.dispatch.store import (
     ApiStore,
     AttachStore,
@@ -1256,3 +1258,49 @@ async def test_keda_counts_only_gateway_sessions(api, rec, keda_pool):
 async def test_attach_reads_the_task_spec_to_authorize_again(api, att):
     task_id = await make_sub_task(api)
     assert (await att.task_spec(task_id)).owner == OWNER
+
+
+# --------------------------------------------------------------------------- live sessions: what creation and the reconciler read
+
+
+async def test_a_task_starts_with_its_initial_settings_and_its_runner_input_carries_the_live_policy(api, rec, admin):
+    task_id = await make_task(api)
+    batch_id = await make_task(api, interactive=False, key="batch")
+    settings = {r["id"]: json.loads(r["settings"]) for r in await admin.fetch("SELECT id, settings FROM task")}
+    assert settings == {task_id: {"mode": "ask", "model": None}, batch_id: {"mode": "auto", "model": None}}
+    await make_attempt(rec, task_id)
+    assert (await api.runner_input(task_id, 1)).live == LivePolicy(mode="ask")
+    enrollment = await make_sub_task(api, purpose=Purpose.ENROLL)
+    await make_attempt(rec, enrollment, sandbox_id="sb-e")
+    assert (await api.runner_input(enrollment, 1)).live is None
+
+
+async def test_the_reconciler_loads_the_driver_lease_the_newest_accepted_command_and_the_latest_attempts_requests(api, rec, admin):
+    task_id = await make_task(api)
+    first = await make_attempt(rec, task_id)
+    request = """INSERT INTO permission_request (task_id, request_id, attempt_no, turn_no, kind, title, opened_at)
+                 VALUES ($1, $2, $3, 1, 'permission', 'Edit x', now())"""
+    await admin.execute(request, task_id, "r-1", 1)
+    await rec.finalize(first, Outcome(kind=OutcomeKind.LOST))
+    await make_attempt(rec, task_id, 2, sandbox_id="sb-2")
+    await admin.execute(request, task_id, "r-2", 2)
+    until = datetime.now(UTC) + timedelta(seconds=30)
+    await admin.execute("INSERT INTO driver_lease (task_id, actor, lease_until) VALUES ($1, 'ana', $2)", task_id, until)
+    command = """INSERT INTO live_command (task_id, command_id, actor, kind, receipt, received_at)
+                 VALUES ($1, $2, 'ana', 'send', $3, $4)"""
+    accepted_at = datetime(2026, 1, 1, tzinfo=UTC)
+    await admin.execute(command, task_id, "c1", json.dumps({"type": "receipt", "id": "c1", "ok": True}), accepted_at)
+    await admin.execute(command, task_id, "c2", json.dumps({"type": "receipt", "id": "c2", "ok": False, "error": "not_driver"}),
+                        accepted_at + timedelta(hours=1))
+    task = await loaded(rec, task_id)
+    assert (task.driver_until, task.last_command_at) == (until, accepted_at)
+    assert [(r.attempt_no, r.request_id) for r in task.requests] == [(2, "r-2")]
+    [snapshot] = snapshots([task], [])
+    assert (snapshot.driver_until, snapshot.last_command_at, snapshot.requests) == (until, accepted_at, task.requests)
+
+
+async def test_the_reconciler_loads_a_bare_interrupt(api, rec, admin):
+    task_id = await make_task(api)
+    assert (await loaded(rec, task_id)).turns[0].interrupt_requested_at is None
+    await admin.execute("UPDATE turn SET interrupt_requested_at = now() WHERE task_id = $1", task_id)
+    assert (await loaded(rec, task_id)).turns[0].interrupt_requested_at is not None
