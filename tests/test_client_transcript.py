@@ -114,3 +114,11 @@ def test_a_request_resolved_before_the_snapshot_replays_as_history_not_a_prompt(
     [opened] = t.apply(event(1, "request.opened", request_id="r-1", kind="permission", title="Write", options=OPTIONS))
     assert (opened.pending, opened.history) == (False, True)
     assert t.pending == []
+
+
+def test_a_delta_of_a_kind_the_client_does_not_show_adds_no_text():
+    t = Transcript()
+    t.apply(snapshot(0))
+    t.apply(frame(type="synced", high_water=0))
+    tool_output = frame(type="delta", attempt=1, turn_no=1, stream="t:tc1", kind="tool_output", offset=0, text="ls")
+    assert shown(t, tool_output, delta(0, "done")) == "done"

@@ -387,8 +387,6 @@ class PlainOut:
         self.newlines = 0  # held back until more text comes, so a block never ends on an indented blank line
 
     def text(self, change: Text) -> None:
-        if change.kind == "tool_output":
-            return
         if change.stream != self.open:
             self.end()
             self.stream.write("⏺ " if change.kind == "text" else "✻ ")
@@ -515,8 +513,6 @@ class TuiOut:
         return max(20, shutil.get_terminal_size().columns - 1)
 
     def text(self, change: Text) -> None:
-        if change.kind == "tool_output":
-            return
         if change.stream != self.open:
             self.end()
             self.open = change.stream

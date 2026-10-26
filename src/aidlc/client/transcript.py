@@ -41,6 +41,8 @@ from aidlc.live_protocol import (
 )
 
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
+TextKind = Literal["text", "thought"]
+SHOWN: frozenset[str] = frozenset(TextKind.__args__)
 _frame: TypeAdapter[ServerFrame] = TypeAdapter(ServerFrame)
 
 
@@ -59,7 +61,7 @@ def parse(raw: str | bytes) -> ServerFrame | None:
 @dataclass(frozen=True)
 class Text:
     stream: str
-    kind: Literal["text", "thought", "tool_output"]
+    kind: TextKind
     turn_no: int | None
     added: str
     history: bool = False
@@ -166,7 +168,7 @@ Change = (Text | Tool | Plan | UserText | Prompt | PromptClosed | TurnStarted | 
 class Block:
     """One stream's text, contiguous from offset 0, and pieces that arrived past a hole."""
 
-    kind: Literal["text", "thought", "tool_output"]
+    kind: TextKind
     turn_no: int | None
     text: str = ""
     ahead: dict[int, str] = field(default_factory=dict)
@@ -230,7 +232,7 @@ class Transcript:
                     return []
                 self.cursor = frame.id
                 return self._event(frame)
-            case DeltaFrame():
+            case DeltaFrame() if frame.kind in SHOWN:
                 return self._text(frame.stream, frame.kind, frame.turn_no, frame.offset, frame.text, False)
             case Synced():
                 first, self.synced_once, self._catching_up = not self.synced_once, True, False
