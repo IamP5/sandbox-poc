@@ -79,7 +79,7 @@ class Link:
         self._state_sent = self._state
         self._sent_at = 0.0
         self._ws: ClientConnection | None = None
-        self._kick = asyncio.Event()
+        self._wake_writer = asyncio.Event()
         self._timer: asyncio.TimerHandle | None = None
         self._set: DirectiveSet | None = None
         self._set_ready = asyncio.Event()
@@ -156,9 +156,9 @@ class Link:
 
     def _soon(self, delay: float) -> None:
         if delay <= 0:
-            self._kick.set()
+            self._wake_writer.set()
         elif self._timer is None:
-            self._timer = asyncio.get_running_loop().call_later(delay, self._kick.set)
+            self._timer = asyncio.get_running_loop().call_later(delay, self._wake_writer.set)
 
     def _finish(self, end: Exception | None) -> None:
         if self._ended.is_set():
@@ -214,7 +214,7 @@ class Link:
         try:
             await ws.send(Hello(current=current, ready=ready, signed_in=signed_in).model_dump_json())
             self._ws, self._sent, self._state_sent = ws, -1, (current, ready, signed_in)
-            self._kick.set()
+            self._wake_writer.set()
             tasks = [asyncio.create_task(self._write(ws)), asyncio.create_task(self._read(ws))]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except ConnectionClosed:
@@ -239,8 +239,8 @@ class Link:
         self._sent_at = loop.time()
         while True:
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._kick.wait(), max(0.0, self._sent_at + HEARTBEAT_S - loop.time()))
-            self._kick.clear()
+                await asyncio.wait_for(self._wake_writer.wait(), max(0.0, self._sent_at + HEARTBEAT_S - loop.time()))
+            self._wake_writer.clear()
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
