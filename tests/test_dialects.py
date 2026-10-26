@@ -8,6 +8,7 @@ import asyncio
 import copy
 import json
 import os
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -288,6 +289,59 @@ async def test_an_error_whose_data_is_text_keeps_that_text_in_its_message():
         rpc.close()
         proc.kill()
         await proc.wait()
+
+
+# --------------------------------------------------------------------------- an agent that misbehaves
+
+MISBEHAVING = """
+import json, os, sys
+marker, mode = sys.argv[1], sys.argv[2]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") is None or msg.get("method") is None:
+        continue
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+    if msg["method"] == "initialize":
+        reply["result"] = {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}
+    elif msg["method"] == "session/new":
+        if mode == "one_session" and os.path.exists(marker):
+            reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "no more sessions"}}
+        else:
+            open(marker, "w").close()
+            reply["result"] = {"sessionId": "s-1", "modes": {"availableModes": [{"id": "ask"}, {"id": "auto"}]}}
+    elif msg["method"] == "session/set_mode" and mode == "silent_mode":
+        continue
+    print(json.dumps(reply), flush=True)
+"""
+
+
+def misbehaving(tmp_path: Path, mode: str) -> AcpDriver:
+    script = tmp_path / "agent.py"
+    script.write_text(MISBEHAVING)
+    (tmp_path / "ws").mkdir(exist_ok=True)
+    dialect = replace(DIALECTS[AgentKind.STUB], argv=lambda ctx: [sys.executable, str(script), str(tmp_path / "m"), mode])
+    ctx = replace(ctx_for(AgentKind.STUB, tmp_path, auth="subscription"), path=os.environ["PATH"])
+    return AcpDriver(dialect, ctx, lambda u: None, lambda r: None, learn=lambda m: None)
+
+
+async def test_an_agent_that_cannot_start_a_new_session_after_a_restart_is_infra(tmp_path):
+    driver = misbehaving(tmp_path, "one_session")
+    try:
+        assert (await driver.start(LiveSettings(mode="ask"))).applied
+        with pytest.raises(AgentInfra, match="did not start a session: no more sessions"):
+            await driver.restart()
+    finally:
+        await driver.close()
+
+
+async def test_an_agent_that_leaves_a_call_unanswered_times_out(tmp_path, monkeypatch):
+    monkeypatch.setattr("aidlc.runner.acp.AGENT_RPC_TIMEOUT_S", 0.3)
+    driver = misbehaving(tmp_path, "silent_mode")
+    try:
+        with pytest.raises(AgentInfra, match="no answer in 0.3s"):
+            await asyncio.wait_for(driver.start(LiveSettings(mode="ask")), 5)
+    finally:
+        await driver.close()
 
 
 # --------------------------------------------------------------------------- mode extras, against the stub agent

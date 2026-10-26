@@ -45,6 +45,7 @@ log = logging.getLogger("aidlc.runner")
 
 PROTOCOL_VERSION = 1
 INIT_TIMEOUT_S = 60.0
+AGENT_RPC_TIMEOUT_S = 30.0  # session, mode, model and steer calls; an agent that cannot answer one is restarted
 METHOD_NOT_FOUND = -32601
 INTERNAL_ERROR = -32603
 MAX_DIFF_SIDE = 64 * 1024
@@ -267,6 +268,11 @@ class Rpc:
 # --------------------------------------------------------------------------- the driver
 
 
+def _no_session(exc: RpcError | TimeoutError) -> AgentInfra:
+    what = exc.message if isinstance(exc, RpcError) else f"no answer in {AGENT_RPC_TIMEOUT_S:g}s"
+    return AgentInfra(f"the agent did not start a session: {what}"[:500])
+
+
 def _tool_content(block: object) -> DiffContent | TextContent | None:
     if not isinstance(block, dict):
         return None
@@ -324,21 +330,25 @@ class AcpDriver:
         await self._spawn()
         try:
             await self._new_session()
-        except RpcError as exc:
-            raise AgentInfra(f"session/new failed: {exc.message}"[:500]) from None
-        return await self.configure(settings)
+            return await self.configure(settings)
+        except (RpcError, TimeoutError) as exc:
+            raise _no_session(exc) from None
 
     async def restart(self) -> bool:
-        """Kill and respawn the agent and continue its session. True = the ACP session was loaded back."""
+        """Kill and respawn the agent and continue its session. True = the ACP session was loaded back. Raises
+        AgentInfra, as start does, when the new process cannot start a session."""
         await self._kill()
         await self._spawn()
-        reloaded = False
-        if self.dialect.caps.reload and self._loads and self.session_id is not None:
-            reloaded = await self._load()
-        if not reloaded:
-            await self._new_session()
+        try:
+            reloaded = False
+            if self.dialect.caps.reload and self._loads and self.session_id is not None:
+                reloaded = await self._load()
+            if not reloaded:
+                await self._new_session()
+        except (RpcError, TimeoutError) as exc:
+            raise _no_session(exc) from None
         if self.settings is not None:
-            with contextlib.suppress(RpcError):
+            with contextlib.suppress(RpcError, TimeoutError):
                 await self.configure(self.settings)
         return reloaded
 
@@ -364,8 +374,9 @@ class AcpDriver:
             return False
         try:
             await self._rpc.call(self.dialect.steer_method,
-                                 {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]})
-        except (RpcError, AgentExited):
+                                 {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
+                                 timeout=AGENT_RPC_TIMEOUT_S)
+        except (RpcError, AgentExited, TimeoutError):
             return False
         return True
 
@@ -375,7 +386,8 @@ class AcpDriver:
                 await self._rpc.notify("session/cancel", {"sessionId": self.session_id})
 
     async def configure(self, settings: LiveSettings) -> Applied:
-        """Mode, then model. A refusal while a prompt runs raises RpcError, so the caller can retry after it."""
+        """Mode, then model. A refusal while a prompt runs raises RpcError, so the caller can retry after it. An
+        agent that leaves a call unanswered for AGENT_RPC_TIMEOUT_S raises TimeoutError."""
         rpc = self._live_rpc()
         self.settings = settings
         d, reasons = self.dialect, []
@@ -385,7 +397,8 @@ class AcpDriver:
         else:
             try:
                 if d.mode_via == "set_mode":
-                    await rpc.call("session/set_mode", {"sessionId": self.session_id, "modeId": native})
+                    await rpc.call("session/set_mode", {"sessionId": self.session_id, "modeId": native},
+                                   timeout=AGENT_RPC_TIMEOUT_S)
                 else:
                     await self._set_option(rpc, d.mode_config_id or "mode", native)
                 for option_id, value in d.mode_extras.get(settings.mode, {}).items():
@@ -476,7 +489,8 @@ class AcpDriver:
         self.prompting.clear()
 
     async def _new_session(self) -> None:
-        res = await self._live_rpc().call("session/new", {"cwd": str(self.ctx.workspace), "mcpServers": []})
+        res = await self._live_rpc().call("session/new", {"cwd": str(self.ctx.workspace), "mcpServers": []},
+                                          timeout=AGENT_RPC_TIMEOUT_S)
         self.session_id = str(res["sessionId"])
         self._read_session(res)
 
@@ -485,7 +499,8 @@ class AcpDriver:
         self._loading = True
         try:
             res = await self._live_rpc().call("session/load", {"sessionId": self.session_id,
-                                                               "cwd": str(self.ctx.workspace), "mcpServers": []})
+                                                               "cwd": str(self.ctx.workspace), "mcpServers": []},
+                                              timeout=AGENT_RPC_TIMEOUT_S)
         except RpcError as exc:
             log.info("session/load refused: %s", exc.message)
             return False
@@ -510,7 +525,7 @@ class AcpDriver:
 
     async def _set_option(self, rpc: Rpc, option_id: str, value: str) -> None:
         res = await rpc.call("session/set_config_option", {"sessionId": self.session_id, "configId": option_id,
-                                                           "value": value})
+                                                           "value": value}, timeout=AGENT_RPC_TIMEOUT_S)
         self._read_options((res or {}).get("configOptions"))
 
     # ------------------------------------------------------------------ agent -> client
