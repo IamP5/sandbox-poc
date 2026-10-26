@@ -1,0 +1,651 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AIDLC Sandbox Architecture</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+/* Layout: a field manual. Sticky section index on the left, one reading column, each diagram on its own plate. */
+:root {
+	--paper: #f6f7f8;
+	--plate: #ffffff;
+	--ink: #161a1f;
+	--muted: #59626d;
+	--rule: #d6dbe0;
+	--node: #edf1f4;
+	--group: #e2e8ed;
+	--node-border: #9aa6b2;
+	--edge: #2c343d;
+	--accent: #0d6670;
+	--accent-soft: #dcefef;
+	--code-bg: #eceff2;
+	--font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+	--font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+	--font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not([data-theme="light"]) {
+		--paper: #0f1215;
+		--plate: #151a1f;
+		--ink: #e2e6ea;
+		--muted: #97a2ad;
+		--rule: #29313a;
+		--node: #1d242b;
+		--group: #232b33;
+		--node-border: #4a5663;
+		--edge: #c3cbd3;
+		--accent: #5cb8c1;
+		--accent-soft: #15353a;
+		--code-bg: #1c2228;
+		color-scheme: dark;
+	}
+}
+:root[data-theme="dark"] {
+	--paper: #0f1215;
+	--plate: #151a1f;
+	--ink: #e2e6ea;
+	--muted: #97a2ad;
+	--rule: #29313a;
+	--node: #1d242b;
+	--group: #232b33;
+	--node-border: #4a5663;
+	--edge: #c3cbd3;
+	--accent: #5cb8c1;
+	--accent-soft: #15353a;
+	--code-bg: #1c2228;
+	color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body {
+	background: var(--paper);
+	color: var(--ink);
+	font: 400 16px/1.6 var(--font-body);
+	padding-block: 0 64px;
+	padding-left: max(16px, env(safe-area-inset-left, 0px));
+	padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+table, pre, code { font-size: inherit; }
+a { color: var(--accent); text-underline-offset: 2px; }
+a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+code { font-family: var(--font-mono); font-size: 0.86em; background: var(--code-bg); padding: 0.08em 0.32em; border-radius: 3px; overflow-wrap: anywhere; }
+
+.shell { max-width: 1180px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; }
+@media (min-width: 980px) { .shell { grid-template-columns: 200px minmax(0, 1fr); gap: 56px; } }
+
+header.masthead { max-width: 1180px; margin: 0 auto; padding-block: 48px 32px; border-bottom: 1px solid var(--rule); margin-bottom: 40px; }
+.eyebrow { font: 500 12px/1.4 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); margin: 0 0 12px; }
+h1, h2, h3 { font-family: var(--font-display); font-weight: 600; text-wrap: balance; line-height: 1.15; margin: 0; }
+h1 { font-size: clamp(32px, 5vw, 48px); letter-spacing: -0.01em; }
+h2 { font-size: 28px; }
+h3 { font-size: 19px; margin-top: 8px; }
+.lede { font-size: 18px; max-width: 66ch; margin: 16px 0 0; }
+.facts { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 24px 0 0; padding: 0; list-style: none; font: 400 13px/1.5 var(--font-mono); color: var(--muted); }
+.facts b { color: var(--ink); font-weight: 500; }
+
+nav.toc { font-size: 14px; }
+@media (min-width: 980px) { nav.toc { position: sticky; top: calc(24px + env(safe-area-inset-top, 0px)); align-self: start; } }
+nav.toc p { font: 500 12px/1.4 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
+nav.toc ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; counter-reset: s; }
+nav.toc li { counter-increment: s; display: flex; gap: 10px; }
+nav.toc li::before { content: counter(s, decimal-leading-zero); font: 400 12px/1.9 var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; }
+nav.toc a { color: var(--ink); text-decoration: none; }
+nav.toc a:hover { color: var(--accent); text-decoration: underline; }
+@media (max-width: 979px) { nav.toc ol { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); } }
+
+main { min-width: 0; display: grid; gap: 64px; counter-reset: sec; }
+section { min-width: 0; display: grid; gap: 16px; scroll-margin-top: 24px; }
+section > h2::before { counter-increment: sec; content: counter(sec, decimal-leading-zero); display: block; font: 500 12px/1.4 var(--font-mono); letter-spacing: 0.08em; color: var(--accent); margin-bottom: 6px; }
+section p, section ul, section ol { max-width: 68ch; margin: 0; }
+section ul, section ol { padding-left: 1.2em; display: grid; gap: 6px; }
+
+figure.plate { margin: 0; background: var(--plate); border: 1px solid var(--rule); border-radius: 6px; min-width: 0; }
+.diagram { padding: 20px; overflow-x: auto; min-height: 120px; }
+.diagram svg { display: block; margin: 0 auto; }
+.diagram .fallback { font: 13px/1.5 var(--font-mono); color: var(--muted); white-space: pre; margin: 0; }
+.diagram .fallback strong { display: block; white-space: normal; color: var(--ink); font-family: var(--font-body); margin-bottom: 8px; }
+figure.plate figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; border-top: 1px solid var(--rule); padding: 10px 20px; font-size: 14px; color: var(--muted); }
+figure.plate details { width: 100%; }
+figure.plate summary { cursor: pointer; font: 500 12px/1.6 var(--font-mono); letter-spacing: 0.04em; color: var(--accent); width: max-content; }
+figure.plate details pre { margin: 10px 0 4px; padding: 12px; background: var(--code-bg); border-radius: 4px; overflow-x: auto; font: 12.5px/1.55 var(--font-mono); color: var(--ink); }
+
+.pele {
+	--pele-bg: var(--plate);
+	--pele-fg: var(--ink);
+	--pele-muted: var(--muted);
+	--pele-line: var(--edge);
+	--pele-surface: var(--node);
+	--pele-surface-alt: var(--group);
+	--pele-border: var(--node-border);
+	--pele-accent: var(--accent);
+	--pele-critical: #c2453d;
+	--pele-font: var(--font-body);
+	--pele-font-mono: var(--font-mono);
+	--pele-title-weight: 600;
+	--pele-heading-weight: 600;
+	--pele-radius: 3px;
+}
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 6px; background: var(--plate); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 14px; border-bottom: 1px solid var(--rule); }
+tr:last-child td { border-bottom: 0; }
+th { font: 500 12px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); background: var(--node); }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; font-family: var(--font-mono); font-size: 13px; }
+
+.callout { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 12px 16px; border-radius: 0 4px 4px 0; max-width: 68ch; }
+.callout p + p { margin-top: 8px; }
+footer.colophon { max-width: 1180px; margin: 72px auto 0; padding-top: 20px; border-top: 1px solid var(--rule); font-size: 14px; color: var(--muted); display: grid; gap: 8px; }
+footer.colophon p { margin: 0; max-width: 80ch; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+</style>
+
+<header class="masthead">
+	<p class="eyebrow">AIDLC cloud agents · architecture</p>
+	<h1>AIDLC Sandbox Architecture</h1>
+	<p class="lede">The AIDLC app runs coding agents (Claude Code, Codex, GitHub Copilot and Kiro) in warm gVisor sandboxes taken from OpenSandbox pools on Kubernetes. A person follows the agent live, steers it, answers its permission prompts and opens a terminal into the same sandbox. Every turn lands as one commit on the branch <code>aidlc/{task_id}</code>. Batch fan-out with nobody watching runs on the same path.</p>
+	<ul class="facts">
+		<li><b>Status</b> built and verified on a local kind cluster</li>
+		<li><b>Branch</b> feat/live-sessions</li>
+		<li><b>Diagrams</b> Mermaid, rendered by Pele 1.3.0</li>
+	</ul>
+</header>
+
+<div class="shell">
+	<nav class="toc" aria-label="Sections">
+		<p>Sections</p>
+		<ol>
+			<li><a href="#overview">The system at a glance</a></li>
+			<li><a href="#domain">The task is the session</a></li>
+			<li><a href="#lifecycle">One pure function decides the lifecycle</a></li>
+			<li><a href="#start">Starting a task</a></li>
+			<li><a href="#live">A follow-up and a permission prompt</a></li>
+			<li><a href="#lanes">Three hops, two lanes</a></li>
+			<li><a href="#terminal">Terminals</a></li>
+			<li><a href="#isolation">Isolation and egress</a></li>
+			<li><a href="#secrets">Who holds which secret</a></li>
+			<li><a href="#numbers">Measured on kind</a></li>
+			<li><a href="#risks">Open risks</a></li>
+		</ol>
+	</nav>
+
+	<main>
+		<section id="overview">
+			<h2>The system at a glance</h2>
+			<p>Three namespaces split the system. The control plane in <code>aidlc-system</code> keeps all state in Postgres. OpenSandbox in <code>opensandbox-system</code> hands out warm pods. Sandboxes in <code>aidlc-os-sandboxes</code> run the agent and dial out to the control plane.</p>
+			<p>Nothing calls into a sandbox per turn. The reconciler makes one execd call per attempt to start the runner daemon. From then on the runner holds one WebSocket to ingest, and ingest pushes work down it. Dashed edges exist only in some pools.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-overview"></div>
+				<figcaption><span>Components, namespaces and the edges NetworkPolicy allows.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>Component</th><th>Job</th><th>Why it is separate</th></tr></thead>
+					<tbody>
+						<tr><td><code>dispatch-api</code></td><td>Public API, SSE and the live session socket on :8080. Ingest and the runner link on :8081.</td><td>Sandboxes reach :8081 only. It holds no OpenSandbox key.</td></tr>
+						<tr><td><code>dispatch-reconciler</code></td><td>Runs <code>domain.decide</code> every 2 s and applies its actions. Claims, starts and deletes sandboxes. Signs grants. Publishes commits.</td><td>The only process that signs grants or pushes to git-server.</td></tr>
+						<tr><td><code>dispatch-attach</code></td><td>Browser terminal relay to the sandbox PTY.</td><td>It holds the OpenSandbox key, so the process sandboxes can reach does not.</td></tr>
+						<tr><td><code>llm-gateway</code></td><td>Holds every provider key. A grant spends only through its own agent's wire API.</td><td>KEDA scales it from zero. Sandboxes never see a provider key, Kiro excepted.</td></tr>
+						<tr><td><code>credential-broker</code></td><td>Seals and hands out stored subscription credentials over TLS.</td><td>The only process with the KEK. The Claude pool has no route to it.</td></tr>
+						<tr><td><code>egress-proxy</code></td><td>CONNECT-only allowlist, one port per vendor pool.</td><td>It never sees the traffic inside TLS.</td></tr>
+						<tr><td><code>git-server</code></td><td>Read-only clone source for runners. Push target for the reconciler.</td><td>Only the reconciler holds the push token.</td></tr>
+						<tr><td>Postgres</td><td>Rows, the append-only event log, and NOTIFY between processes.</td><td>Column grants in <code>db/schema.sql</code> enforce one writer per column.</td></tr>
+					</tbody>
+				</table>
+			</div>
+		</section>
+
+		<section id="domain">
+			<h2>The task is the session</h2>
+			<p>A task is the session a person starts, follows, steers and closes. It owns the branch <code>aidlc/{task_id}</code>. A turn is one instruction, and it ends in one commit. Turns run strictly in order, one at a time.</p>
+			<p>An attempt is one sandbox incarnation running one runner daemon. When a sandbox is lost, attempt n+1 runs the open turn again from the last published commit. Batch is a policy and not a second lifecycle. With <code>interactive: false</code> the session closes after turn 1.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-domain"></div>
+				<figcaption><span>Core rows. The string after each column names its only writer.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<p>Live sessions add rows of their own and no second lifecycle. Interrupts, steers, answers, settings and the driver lease are all rows that <code>directives_for</code> projects into what the runner should do next.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-live-rows"></div>
+				<figcaption><span>Rows the live session adds. Ingest writes permission requests and marks steers delivered. The API writes the rest.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+		</section>
+
+		<section id="lifecycle">
+			<h2>One pure function decides the lifecycle</h2>
+			<p><code>domain.decide(snapshot, now)</code> holds every lifecycle rule. The reconciler loads a snapshot, calls it each tick, and applies the actions it returns. On the same snapshot a second call returns only no-ops, so a reconciler that crashes at any point converges on its next tick. <code>tests/test_domain_sim.py</code> drives it through 300 random histories of crashes, lost create responses and list lag.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-lifecycle"></div>
+				<figcaption><span>Task states from <code>TaskPhase</code>. <code>succeeded</code>, <code>failed</code>, <code>timed_out</code> and <code>cancelled</code> are terminal and never change.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<p><code>awaiting_credential</code> and <code>blocked</code> happen only when the agent runs on its owner's own vendor plan. Cancel is a hard stop from any live state and publishes nothing more. Close is graceful. The runner snapshots the work tree, terminal edits included, and that becomes the final commit.</p>
+		</section>
+
+		<section id="start">
+			<h2>Starting a task</h2>
+			<p>OpenSandbox generates sandbox ids, and its create call has no idempotency key. A lost create response is a normal event, because create blocks until a pool pod is free. The design makes a duplicate sandbox harmless instead of impossible:</p>
+			<ol>
+				<li>Every sandbox carries the label <code>aidlc.io/attempt=t-{task}-a{n}</code>, and the reconciler lists by it before it creates.</li>
+				<li>The bind is set-once: <code>UPDATE attempt SET sandbox_id ... WHERE sandbox_id IS NULL</code>.</li>
+				<li>The grant is minted after the bind and names the sandbox id, so a duplicate never holds a credential.</li>
+				<li><code>strays</code> deletes every labelled sandbox that is not the bound one.</li>
+			</ol>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-start"></div>
+				<figcaption><span>From <code>POST /v1/runs</code> to the first commit, on the live ACP path.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<p>Completion is reported, not observed. The only thing the reconciler infers from outside is a crash. When the runner's heartbeat is 60 s stale, <code>ProbeRunner</code> reads its state file through execd. Each turn report carries the cumulative patch, and the commit's tree, parent, author and date are fixed, so publishing it twice is a no-op.</p>
+		</section>
+
+		<section id="live">
+			<h2>A follow-up and a permission prompt</h2>
+			<p>A person's command is committed before anything acts on it, so a receipt means the intent is stored. Ingest then pushes the attempt's whole desired state as one <code>DirectiveSet</code> from <code>domain.directives_for</code>. Every item in the set has an identity, so a resent set is a no-op and a reconnect needs no catch-up protocol.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-live"></div>
+				<figcaption><span>A queued follow-up whose agent asks before running a shell command, in mode <code>ask</code>.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<p>The runner's <code>PermissionBroker</code> answers every request. The session's mode decides first, and only what the mode does not cover reaches a person.</p>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>Mode</th><th>Runs without asking</th><th>Asks a person</th></tr></thead>
+					<tbody>
+						<tr><td><code>auto</code> (batch default)</td><td>every tool kind, with the agent's allow-once option</td><td>nothing. Questions are declined</td></tr>
+						<tr><td><code>ask</code> (interactive default)</td><td><code>read</code>, <code>search</code>, <code>think</code></td><td>every other tool kind</td></tr>
+						<tr><td><code>edits</code></td><td><code>read</code>, <code>search</code>, <code>think</code>, <code>edit</code></td><td><code>execute</code>, <code>fetch</code>, <code>delete</code>, <code>move</code>, <code>other</code></td></tr>
+						<tr><td><code>plan</code></td><td><code>read</code>, <code>search</code>, <code>think</code></td><td>the rest. The agent's own plan mode writes nothing</td></tr>
+					</tbody>
+				</table>
+			</div>
+			<p>The runner never passes the agent's own "allow always", because an agent told "always" stops asking and no later mode switch could undo that. A person's "allow always" becomes a task allow rule keyed by the command prefix, path or URL. The broker checks those rules in <code>ask</code> and <code>edits</code>, and <code>plan</code> applies none. The turn's clock stops while a request waits on a person.</p>
+		</section>
+
+		<section id="lanes">
+			<h2>Three hops, two lanes</h2>
+			<p>Each hop speaks its own protocol. Clients speak <code>aidlc.session.v1</code> to dispatch-api. The runner speaks the link protocol to ingest. The agent speaks ACP v1 over stdio to the runner. ACP stops at the pod, so clients never see vendor <code>_meta</code>, and a vendor adapter upgrade changes one <code>Dialect</code>.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-lanes"></div>
+				<figcaption><span>Durable events go through the <code>event</code> table. Deltas go through <code>pg_notify</code> and are never stored.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<ul>
+				<li>The durable lane stores text as <code>agent.text</code> chunks every 250 ms. Prompts, turn boundaries and settings flush at once. A client resumes from its cursor, the event <code>id</code>.</li>
+				<li>The delta lane merges text for 50 ms in the runner and crosses replicas in a <code>pg_notify('task_live', ...)</code> payload of at most 4096 characters. A runner crash loses up to 250 ms of text that was not yet durable.</li>
+				<li>Both lanes address text by <code>(stream, offset)</code> in redacted characters, so a client merges a delta and the later durable chunk without doubling them. <code>StreamRedactor</code> holds back only a tail that could still grow into a known secret.</li>
+			</ul>
+		</section>
+
+		<section id="terminal">
+			<h2>Terminals</h2>
+			<p>A person can open a shell in the same sandbox the agent works in. <code>dispatch-attach</code> is its own Deployment because it holds the OpenSandbox key.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-terminal"></div>
+				<figcaption><span>A controlling terminal. Viewers attach upstream read-only.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<ul>
+				<li>The ticket is single-use and lasts 60 s. Only its hash is stored, and the browser sends it as the first frame, never in a URL.</li>
+				<li>One controller per task, held as a Postgres lease, because the OpenSandbox proxy hides execd's own single-controller lock. The terminal follows the session's driver lease.</li>
+				<li>Attach, deny, takeover, evict and detach are audited with byte and line counts, never keystrokes.</li>
+			</ul>
+		</section>
+
+		<section id="isolation">
+			<h2>Isolation and egress</h2>
+			<p>Pool mode takes no per-request network policy, so each egress profile is its own pool. <code>contracts.EGRESS</code> is the one source. <code>python -m aidlc.egress_render</code> renders every pool, its NetworkPolicy and its proxy port from it, and <code>up.sh</code> refuses to deploy files that drifted.</p>
+			<figure class="plate">
+				<div class="diagram" data-diagram="d-egress"></div>
+				<figcaption><span>Egress each pool adds. Every pool also reaches DNS, git-server and ingest :8081. No pool reaches another sandbox, the OpenSandbox server, Postgres, the apiserver or the internet. The kind-only stub pool is left out.</span><details><summary>Mermaid source</summary><pre></pre></details></figcaption>
+			</figure>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>Layer</th><th>On kind, verified by <code>check-isolation.sh</code></th><th>Production</th></tr></thead>
+					<tbody>
+						<tr><td>Runtime</td><td>gVisor from the pool template. An admission policy rejects any pod in <code>aidlc-os-sandboxes</code> without it.</td><td>Kata or Firecracker on KVM nodes. Change the pool's <code>runtimeClassName</code> and the policy.</td></tr>
+						<tr><td>Pod</td><td>PSS <code>restricted</code>, uid 10001, all capabilities dropped, RuntimeDefault seccomp, no service account token.</td><td>Same.</td></tr>
+						<tr><td>Network</td><td>Default deny. DNS, git-server and ingest, plus what the pool's rule allows. Ingress only from OpenSandbox to execd and task-executor.</td><td>Same, plus FQDN rules or the OpenSandbox egress sidecar on Kata pools.</td></tr>
+						<tr><td>Credentials</td><td>The grant and the link key travel only in the runner's start-command env. The runner is undumpable, so the agent's uid cannot read the link key.</td><td>Same, plus per-sandbox <code>secureAccess</code> tokens so attach needs no global key.</td></tr>
+					</tbody>
+				</table>
+			</div>
+		</section>
+
+		<section id="secrets">
+			<h2>Who holds which secret</h2>
+			<p>No Kubernetes Secret is mounted into a sandbox. The table lists each secret by the processes that hold it.</p>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>Secret</th><th>Held by</th><th>Notes</th></tr></thead>
+					<tbody>
+						<tr><td>Grant signing key</td><td>reconciler</td><td>Ingest, the gateway and the broker hold only the verify key.</td></tr>
+						<tr><td>Attempt grant</td><td>runner env, and the agent child as its gateway key</td><td>Budgeted and expiring. Never written to disk or to a CR. A person at the terminal can read it from the agent's environ.</td></tr>
+						<tr><td>Link key</td><td>runner only</td><td>Ingest stores its SHA-256 and refuses any call without it. Only the attempt's first start carries it.</td></tr>
+						<tr><td>Provider API keys</td><td>llm-gateway</td><td>Kiro has no custom base URL, so its key is fetched into the sandbox with the grant. Off unless the tenant opts in.</td></tr>
+						<tr><td>OpenSandbox API key</td><td>reconciler, attach</td><td>Unscoped. It can create, exec into and delete every sandbox.</td></tr>
+						<tr><td>Broker KEK</td><td>credential-broker</td><td>The only process that can decrypt a stored seat.</td></tr>
+						<tr><td>Owner's vendor sign-in</td><td>the vendor CLI in the owner's sandbox</td><td>Subscription mode only. Owner-only rules keep anyone else from driving that task or its terminal.</td></tr>
+					</tbody>
+				</table>
+			</div>
+		</section>
+
+		<section id="numbers">
+			<h2>Measured on kind</h2>
+			<p>Single replica on a loaded laptop, with the stub agent and canned gateway answers. These numbers show the overhead the platform adds. They say nothing about a real model's time to first token.</p>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>What</th><th>Median</th><th>Range, samples</th></tr></thead>
+					<tbody>
+						<tr><td>Claim from a warm pool</td><td class="num">0.35 s</td><td class="num">spike</td></tr>
+						<tr><td><code>POST /v1/runs</code> to <code>turn.started</code></td><td class="num">1.46 s</td><td class="num">max 1.49 s, n=5</td></tr>
+						<tr><td><code>send</code> command to <code>turn.started</code></td><td class="num">0.015 s</td><td class="num">0.014 to 0.025 s, n=5</td></tr>
+						<tr><td><code>turn.started</code> to the first delta</td><td class="num">0.062 s</td><td class="num">0.053 to 0.095 s, n=5</td></tr>
+						<tr><td>Answer sent to <code>request.resolved</code></td><td class="num">0.007 s</td><td class="num">0.007 to 0.009 s, n=4</td></tr>
+						<tr><td>Interrupt to <code>turn.finished interrupted</code></td><td class="num">0.046 s</td><td class="num">0.043 to 0.064 s, n=3</td></tr>
+						<tr><td>Pool miss, created to runner started</td><td class="num">11 to 21 s</td><td class="num">size <code>bufferMin</code> to the burst</td></tr>
+					</tbody>
+				</table>
+			</div>
+		</section>
+
+		<section id="risks">
+			<h2>Open risks</h2>
+			<ul>
+				<li>OpenSandbox's lifecycle API is version 0.1.0, and its server runs single-active. While it is down nothing starts or attaches, though nothing is wrongly failed either.</li>
+				<li>The kind cluster has no <code>/dev/kvm</code>, so gVisor plus NetworkPolicy is the only isolation proven here. Kata and Firecracker are configuration only.</li>
+				<li>Delta fan-out rides Postgres NOTIFY. Multi-replica dispatch-api was not tested, and the session count where deltas need their own broker is unknown.</li>
+				<li>Kiro has never run a turn against a real account. It stays experimental with conservative capabilities.</li>
+				<li><code>X-Actor</code> is trusted as sent on kind. Production needs a verified OIDC subject, and local clients need the OIDC device flow.</li>
+				<li>Codex's own bubblewrap sandbox inside a gVisor pod was not tested.</li>
+			</ul>
+		</section>
+	</main>
+</div>
+
+<footer class="colophon">
+	<p>Details live in the repo. <code>docs/design/DESIGN.md</code> has the reasons, <code>docs/design/RUNTIME.md</code> the names, ports and API, <code>docs/design/RUNNER-PROTOCOL.md</code> the sandbox side, and <code>docs/design/SUBSCRIPTIONS.md</code> the per-developer vendor plans.</p>
+	<p>To change a diagram, edit its <code>text/x-mermaid</code> block in <code>docs/architecture/index.html</code>, then run <code>node scripts/check_diagrams.mjs</code>. The script renders every diagram with the Pele build this page pins and fails on any error.</p>
+</footer>
+
+<script type="text/x-mermaid" id="d-overview">
+flowchart TB
+  subgraph people["People and the app"]
+    app["AIDLC app"]
+    cli["aidlc attach · aidlc acp"]
+    tty["browser terminal"]
+  end
+  subgraph cp["aidlc-system · control plane"]
+    api["dispatch-api<br/>:8080 public · :8081 ingest"]
+    att["dispatch-attach :8082"]
+    rec["dispatch-reconciler<br/>decide() every 2 s"]
+    pg[("Postgres<br/>rows · event log · NOTIFY")]
+  end
+  subgraph oss["opensandbox-system"]
+    os["OpenSandbox server"]
+  end
+  subgraph sbx["aidlc-os-sandboxes · gVisor · default deny"]
+    box["warm sandbox pod<br/>execd · runner daemon · agent"]
+  end
+  subgraph svc["aidlc-system · services sandboxes call"]
+    git["git-server"]
+    gw["llm-gateway<br/>KEDA 0..N"]
+    px["egress-proxy"]
+    br["credential-broker :8083"]
+  end
+  vendors(["model vendors"])
+  app -- "REST · SSE · WS" --> api
+  cli -- "WS aidlc.session.v1" --> api
+  tty -- "WS, ticket first" --> att
+  api --> pg
+  att --> pg
+  rec --> pg
+  rec -- "claim · start runner · delete" --> os
+  att -- "PTY" --> os
+  os -- "execd :44772" --> box
+  box -- "link WS · reports" --> api
+  box -- "clone" --> git
+  rec -- "push commits" --> git
+  box -- "LLM calls with grant" --> gw
+  box -. "vendor pools" .-> px
+  box -. "stored seats, TLS" .-> br
+  br --> pg
+  gw --> vendors
+  px -.-> vendors
+</script>
+
+<script type="text/x-mermaid" id="d-domain">
+erDiagram
+  TASK ||--|{ TURN : "runs in order"
+  TASK ||--|{ ATTEMPT : "sandbox incarnations"
+  TURN ||--o{ TURN_RUN : "handed out as"
+  ATTEMPT ||--o{ TURN_RUN : runs
+  ATTEMPT ||--o| ATTEMPT_REPORT : "final report"
+  ATTEMPT ||--o{ EVENT : logs
+  TASK {
+    jsonb spec "api"
+    text owner "api"
+    text phase "reconciler"
+  }
+  TURN {
+    int turn_no PK
+    text instruction "api"
+    text published_sha "reconciler"
+  }
+  ATTEMPT {
+    int attempt_no PK
+    text sandbox_id "reconciler, once"
+    timestamptz runner_seen_at "ingest"
+    jsonb outcome "reconciler"
+  }
+  TURN_RUN {
+    jsonb report "ingest"
+  }
+  ATTEMPT_REPORT {
+    jsonb report "ingest"
+  }
+  EVENT {
+    bigint id PK "ingest, client cursor"
+    int seq "ingest, from the runner"
+  }
+</script>
+
+<script type="text/x-mermaid" id="d-live-rows">
+erDiagram
+  TASK ||--o{ TURN : "queue"
+  TURN ||--o{ STEER : "joins the running turn"
+  ATTEMPT ||--o{ PERMISSION_REQUEST : "opened by ingest"
+  PERMISSION_REQUEST ||--o| PERMISSION_ANSWER : "first answer wins"
+  TASK ||--o{ ALLOW_RULE : "allow always"
+  TASK ||--o| DRIVER_LEASE : "one driver"
+  TASK ||--o{ LIVE_COMMAND : "receipts and audit"
+  TASK ||--|{ ATTEMPT : attempts
+</script>
+
+<script type="text/x-mermaid" id="d-lifecycle">
+stateDiagram-v2
+  [*] --> queued : POST /v1/runs
+  queued --> starting : admitted, sandbox bound
+  starting --> awaiting_credential : no usable sign-in
+  awaiting_credential --> working : owner signs in
+  starting --> working : repo cloned
+  working --> idle : turn reported, queue empty
+  idle --> working : follow-up
+  working --> blocked : vendor limit
+  blocked --> working : resets_at or resume
+  working --> queued : sandbox lost, attempt n+1
+  working --> closing : batch turn 1 done
+  idle --> closing : close, idle or deadline
+  closing --> succeeded
+  closing --> failed
+  closing --> timed_out
+  queued --> timed_out : queue_timeout_s
+  working --> timed_out : runner ignored a deadline
+  working --> failed : retries used up
+  queued --> cancelled : cancel
+  working --> cancelled : cancel
+  succeeded --> [*]
+  failed --> [*]
+  timed_out --> [*]
+  cancelled --> [*]
+</script>
+
+<script type="text/x-mermaid" id="d-start">
+sequenceDiagram
+  autonumber
+  participant App as app
+  participant API as dispatch-api
+  participant Rec as reconciler
+  participant OS as OpenSandbox
+  participant Run as runner
+  participant Ag as ACP agent
+  participant Git as git-server
+  App->>API: POST /v1/runs
+  API->>API: insert task, turn 1
+  Rec->>Rec: decide()<br/>inserts attempt 1
+  Rec->>OS: list by label,<br/>then claim
+  OS-->>Rec: sandbox id
+  Rec->>Rec: bind once,<br/>mint grant
+  Rec->>OS: execd command,<br/>grant + link key
+  OS->>Run: start daemon
+  Run->>Run: PR_SET_DUMPABLE(0)
+  Run->>API: link WS :8081, Hello
+  Run->>Git: clone at start_sha
+  Run->>API: LinkState ready
+  API-->>Run: Directives, run 1
+  Run->>Ag: session/prompt
+  Ag-->>Run: text, tool calls
+  Run->>API: Events, Deltas
+  Run->>API: PUT TurnReport,<br/>cumulative patch
+  Rec->>Git: push to aidlc/{task_id}
+</script>
+
+<script type="text/x-mermaid" id="d-live">
+sequenceDiagram
+  participant C as client, driver
+  participant API as dispatch-api
+  participant PG as Postgres
+  participant Run as runner
+  participant Ag as ACP agent
+  C->>API: command send, dispatch queue
+  API->>PG: live_command receipt and turn row, one transaction
+  API-->>C: receipt
+  PG-->>API: NOTIFY
+  API->>Run: Directives, turn n run
+  Run->>Ag: session/prompt
+  Ag->>Run: session/request_permission, execute
+  Note over Run: mode ask parks the agent on a Future
+  Run->>API: event request.opened
+  API->>PG: event row and permission_request
+  API-->>C: event request.opened
+  C->>API: command answer allow_once
+  API->>PG: permission_answer, first wins
+  API->>Run: Directives with the answer
+  Run->>Ag: the agent's allow-once option
+  Run->>API: event request.resolved by person
+  Ag-->>Run: tool output and text
+  Run-->>API: Delta frames every 50 ms
+  API-->>C: delta through pg_notify task_live
+</script>
+
+<script type="text/x-mermaid" id="d-lanes">
+flowchart TB
+  subgraph clients["clients"]
+    web["AIDLC app"]
+    loc["aidlc attach · aidlc acp"]
+  end
+  subgraph api["dispatch-api replica"]
+    pub[":8080 session socket · SSE"]
+    hub["Hub"]
+    ing[":8081 ingest"]
+  end
+  ev[("event table<br/>durable · 250 ms chunks")]
+  nt{{"pg_notify task_live<br/>deltas · 50 ms · never stored"}}
+  subgraph pod["sandbox pod"]
+    run["runner daemon"]
+    ag["claude-agent-acp · codex-acp<br/>copilot shim · kiro-cli acp"]
+  end
+  web -- "aidlc.session.v1" --> pub
+  loc -- "aidlc.session.v1" --> pub
+  run -- "link WS, dialed out" --> ing
+  run -- "ACP v1 over stdio" --> ag
+  ing -- "Events" --> ev
+  ing -- "Delta" --> nt
+  ev --> hub
+  nt --> hub
+  hub --> pub
+</script>
+
+<script type="text/x-mermaid" id="d-terminal">
+sequenceDiagram
+  participant B as browser
+  participant API as dispatch-api
+  participant At as dispatch-attach
+  participant OS as OpenSandbox
+  participant X as execd
+  B->>API: POST /terminal,<br/>mode control
+  API->>API: authorize,<br/>store ticket hash
+  API-->>B: url, ticket (60 s)
+  B->>At: WS, first frame<br/>is the ticket
+  At->>At: redeem once,<br/>owner and driver checks
+  At->>At: take terminal_lease
+  At->>OS: PTY via proxy
+  OS->>X: shell
+  Note over B,At: takeover closes the old controller with 4410, the shell keeps running
+</script>
+
+<script type="text/x-mermaid" id="d-egress">
+flowchart LR
+  subgraph pools["aidlc-os-sandboxes · one pool per egress profile"]
+    p0["aidlc-runner<br/>company agents"]
+    pk["aidlc-runner-vendor<br/>Kiro"]
+    pa["aidlc-runner-anthropic<br/>Claude, own plan"]
+    po["aidlc-runner-openai<br/>Codex, own plan"]
+    pgh["aidlc-runner-github<br/>Copilot, own plan"]
+  end
+  gw["llm-gateway"]
+  br["credential-broker"]
+  subgraph px["egress-proxy · CONNECT only"]
+    x1[":3128<br/>.kiro.dev"]
+    x2[":3129<br/>.anthropic.com<br/>.claude.com · .claude.ai"]
+    x3[":3130<br/>chatgpt.com<br/>auth.openai.com"]
+    x4[":3131<br/>api.github.com<br/>.githubcopilot.com"]
+  end
+  p0 --> gw
+  pk --> gw
+  pk --> br
+  pk --> x1
+  pa --> x2
+  po --> br
+  po --> x3
+  pgh --> br
+  pgh --> x4
+</script>
+
+<script type="module">
+const PELE = 'https://cdn.jsdelivr.net/npm/pele@1.3.0/dist/pele.js'
+const targets = [...document.querySelectorAll('[data-diagram]')]
+const sourceOf = (el) => document.getElementById(el.dataset.diagram).textContent.trim()
+
+for (const el of targets) el.closest('figure').querySelector('details pre').textContent = sourceOf(el)
+
+function fallback(el, why) {
+	const pre = document.createElement('pre')
+	pre.className = 'fallback'
+	const note = document.createElement('strong')
+	note.textContent = why
+	pre.append(note, sourceOf(el))
+	el.replaceChildren(pre)
+}
+
+try {
+	const { mount } = await import(PELE)
+	await document.fonts.ready
+	const options = { fontFamily: '"IBM Plex Sans", system-ui, sans-serif', fontFamilyMono: '"IBM Plex Mono", ui-monospace, monospace', fontSize: 14 }
+	for (const el of targets) {
+		try {
+			mount(el, sourceOf(el), options)
+		} catch (e) {
+			fallback(el, `Pele could not render this diagram (${e.code ?? 'error'}, line ${e.line ?? '?'}). Its Mermaid source:`)
+		}
+	}
+} catch {
+	for (const el of targets) fallback(el, 'The Pele renderer did not load. The Mermaid source:')
+}
+</script>

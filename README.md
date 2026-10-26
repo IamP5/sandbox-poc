@@ -2,6 +2,7 @@
 
 This PoC runs coding agents for the AIDLC app in isolated OpenSandbox sandboxes on Kubernetes. A tech lead or developer starts a task with Claude Code, GitHub Copilot, Codex or Kiro. They follow the agent live, send it follow-up instructions, and open a terminal into the same sandbox. Every turn lands as a commit on the branch `aidlc/<task_id>`. Batch fan-out with nobody watching uses the same API. Everything runs on a local kind cluster.
 
+- Architecture diagrams, one page to open in a browser: [docs/architecture/index.html](docs/architecture/index.html). `node scripts/check_diagrams.mjs` renders each one.
 - Design and the reasons behind it: [docs/design/DESIGN.md](docs/design/DESIGN.md)
 - Names, ports, Secrets, env vars and the API: [docs/design/RUNTIME.md](docs/design/RUNTIME.md)
 - The sandbox's side of the protocol: [docs/design/RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md)
