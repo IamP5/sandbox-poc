@@ -45,6 +45,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="line-oriented output and commands read from stdin, for scripts (implied without a TTY)")
     connection_flags(attach)
 
+    shell = sub.add_parser("shell", help="a terminal on the task's sandbox",
+                           description="Open the sandbox's shared shell in this terminal, the one the agent works in. "
+                                       "Sign in to a vendor's CLI here for a subscription task. Ctrl-] detaches and "
+                                       "leaves the shell running.")
+    shell.add_argument("task", help="the task id")
+    shell.add_argument("--view", action="store_true", help="watch only: your keystrokes are not sent")
+    shell.add_argument("--takeover", action="store_true", help="take control from another of your own terminals")
+    connection_flags(shell)
+
     acp = sub.add_parser("acp", help="an ACP agent on stdio, for Zed and other ACP editors",
                          description="Speak ACP v1 on stdin/stdout, bridged to the task's live session. Point the "
                                      "editor's custom agent at `aidlc acp <task>`.")
@@ -75,6 +84,16 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(run_attach(client, args.watch, plain))
         except KeyboardInterrupt:
             return 130
+
+    if args.cmd == "shell":
+        from .shell import ShellError
+        from .shell import shell as run_shell
+
+        try:
+            return asyncio.run(run_shell(cfg, args.task, args.view, args.takeover))
+        except ShellError as exc:
+            print(f"aidlc: {exc}", file=sys.stderr)
+            return 1
 
     from .acp import NewTask, serve_stdio
 

@@ -141,6 +141,14 @@ aidlc attach <task-id>
 
 `aidlc attach <task-id> --watch` only watches. `--plain` reads commands from stdin and prints lines, for scripts.
 
+Open the task sandbox's shell in your terminal, the same shell the agent works in. On a subscription task, this is where you sign in, for example with `claude auth login --claudeai`. Ctrl-] detaches and leaves the shell running:
+
+```bash
+aidlc shell <task-id>
+```
+
+`--view` only watches, and `--takeover` takes control from another of your own terminals.
+
 To drive the task from Zed or another ACP editor, add a custom agent that runs `aidlc acp`. In Zed's `settings.json`:
 
 ```json
