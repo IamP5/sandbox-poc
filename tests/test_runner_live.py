@@ -385,10 +385,10 @@ def answer(request_id: str, decision: str = "allow_once", **kw) -> Answer:
                   actor="alice", **kw)
 
 
-async def test_batch_never_asks_and_picks_allow_always():
+async def test_batch_never_asks_and_never_lets_the_agent_stop_asking():
     emitted = Emitted()
     broker = PermissionBroker(1, "auto", emitted)
-    assert await broker.ask(1, req("execute"), 60) == Reply("selected", "always")
+    assert await broker.ask(1, req("execute"), 60) == Reply("selected", "allow"), "allow once, not the agent's always"
     assert await broker.ask(1, req(None, "question"), 60) == Reply("declined")
     assert emitted == []
 
@@ -420,8 +420,18 @@ async def test_switching_to_auto_or_a_new_rule_releases_what_waits():
     assert await edit == Reply("selected", "allow")
     assert not run.done()
     broker.set_mode("auto")
-    assert await run == Reply("selected", "always")
+    assert await run == Reply("selected", "allow")
     assert [d["by"] for t, d, _ in emitted if t == "request.resolved"] == ["policy", "policy"]
+
+
+async def test_a_persons_allow_always_is_the_tasks_rule_and_only_an_allow_once_to_the_agent():
+    emitted = Emitted()
+    broker = PermissionBroker(1, "ask", emitted)
+    asked = asyncio.ensure_future(broker.ask(1, req("execute", key="make"), 120))
+    await asyncio.sleep(0)
+    broker.answer(answer("r1-1", "allow_always", option_id="always"))
+    assert await asked == Reply("selected", "allow")
+    assert emitted[1][1]["option_id"] == "allow"
 
 
 async def test_nobody_answering_denies_at_the_deadline_and_turn_end_cancels():

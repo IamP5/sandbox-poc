@@ -80,13 +80,14 @@ def pick(options: Iterable[RequestOption], prefer: tuple[OptionKind, ...]) -> Re
     return next((by_kind[k] for k in prefer if k in by_kind), None)
 
 
-ALLOW_STICKY: tuple[OptionKind, ...] = ("allow_always", "allow_once")  # the agent stops asking for it
+# Never the agent's own allow always: the agent would stop asking for that action class, and no later mode switch
+# could take it back. A person's allow always is the task's AllowRule, which the broker applies in every mode.
 ALLOW_ONCE: tuple[OptionKind, ...] = ("allow_once", "allow_always")
 REJECT: tuple[OptionKind, ...] = ("reject_once", "reject_always")
 
 
-def allowed(req: AgentRequest, prefer: tuple[OptionKind, ...]) -> Reply:
-    option = pick(req.options, prefer)
+def allowed(req: AgentRequest) -> Reply:
+    option = pick(req.options, ALLOW_ONCE)
     return Reply("selected", option.option_id) if option else CANCELLED
 
 
@@ -144,7 +145,7 @@ class PermissionBroker:
     async def ask(self, turn_no: int, req: AgentRequest, turn_left_s: float) -> Reply:
         match verdict(self.mode, self.rules, req):
             case "allow":
-                return allowed(req, ALLOW_STICKY if self.mode == "auto" else ALLOW_ONCE)
+                return allowed(req)
             case "decline":
                 self.denials[turn_no] = Denial(None, req.title, "policy", None)
                 return denied(req)
@@ -168,14 +169,14 @@ class PermissionBroker:
         if p is None:
             return
         req = p.request
-        option_id = a.option_id if any(o.option_id == a.option_id for o in req.options) else None
+        kind = next((o.kind for o in req.options if o.option_id == a.option_id), None)
         if a.decision == "answer" and req.kind == "question":
             self._resolve(p, Reply("accepted", values=a.values or {}), "answered", "person", a)
         elif a.decision in ("allow_once", "allow_always") and req.kind == "permission":
-            prefer = ALLOW_STICKY if a.decision == "allow_always" else ALLOW_ONCE
-            reply = Reply("selected", option_id) if option_id else allowed(req, prefer)
+            reply = Reply("selected", a.option_id) if kind == "allow_once" else allowed(req)
             self._resolve(p, reply, "allowed" if reply.outcome == "selected" else "cancelled", "person", a)
         else:
+            option_id = a.option_id if kind in REJECT else None
             self._resolve(p, denied(req, a.reason, option_id), "denied", "person", a)
 
     def set_mode(self, mode: Mode) -> None:
@@ -202,7 +203,7 @@ class PermissionBroker:
         """A mode switch or a new rule re-runs the policy over what is still open."""
         for p in list(self.open.values()):
             if verdict(self.mode, self.rules, p.request) == "allow":
-                reply = allowed(p.request, ALLOW_STICKY if self.mode == "auto" else ALLOW_ONCE)
+                reply = allowed(p.request)
                 self._resolve(p, reply, "allowed" if reply.outcome == "selected" else "cancelled", "policy")
 
     def _expire(self, request_id: str) -> None:

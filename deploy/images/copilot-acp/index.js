@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // aidlc-copilot-acp: an ACP v1 agent over @github/copilot-sdk, with the runner as its one client.
-// `copilot --acp` approves tool calls itself (github/copilot-cli#4537). Here every permission the Copilot runtime
-// asks becomes a session/request_permission, so the runner's broker decides it.
+// `copilot --acp` approves tool calls itself (github/copilot-cli#4537). Here, in ask, every permission the Copilot
+// runtime asks becomes a session/request_permission, so the runner's broker decides it; in auto the shim approves it
+// once, as the other vendors' native auto modes do.
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { CopilotClient } from "@github/copilot-sdk";
 
 const STEER = "_session/steering";
+const MODES = ["auto", "ask"];
 const env = process.env;
 
 const TOOL_KINDS = {
@@ -43,16 +45,6 @@ function describe(req) {
   }
 }
 
-function sessionApproval(req) {
-  switch (req.kind) {
-    case "shell": return { kind: "commands", commandIdentifiers: (req.commands || []).map((c) => c.identifier) };
-    case "write": return { kind: "write" };
-    case "read": return { kind: "read" };
-    case "mcp": return { kind: "mcp", serverName: req.serverName, toolName: req.toolName };
-    default: return undefined;
-  }
-}
-
 class Turn {
   constructor() {
     this.cancelled = false;
@@ -76,11 +68,12 @@ class Session {
     this.conn.sessionUpdate({ sessionId: this.id, update }).catch(() => {});
   }
 
+  // Never "approve-for-session": the runtime would stop asking for that action class, and a later switch to ask could
+  // not take it back. An allow always is the runner's own rule, which it applies to every request it is asked.
   async permission(req) {
+    if (this.mode === "auto") return { kind: "approve-once" };
     const { kind, title, rawInput } = describe(req);
-    const approval = req.canOfferSessionApproval ? sessionApproval(req) : undefined;
     const options = [{ optionId: "allow_once", name: "Allow", kind: "allow_once" },
-      ...(approval ? [{ optionId: "allow_always", name: "Allow for this session", kind: "allow_always" }] : []),
       { optionId: "reject_once", name: "Reject", kind: "reject_once" }];
     const toolCall = compact({ toolCallId: req.toolCallId || `perm-${Date.now()}`, title, kind, status: "pending", rawInput });
     let res;
@@ -92,13 +85,21 @@ class Session {
     const outcome = res?.outcome;
     if (outcome?.outcome !== "selected") return { kind: "user-not-available" };
     if (outcome.optionId === "allow_once") return { kind: "approve-once", approvedInteractively: true };
-    if (outcome.optionId === "allow_always") return { kind: "approve-for-session", approval };
     return compact({ kind: "reject", feedback: res?._meta?.aidlc?.reason });
+  }
+
+  // The turn ends on idle, on an error, and when the runtime goes away; otherwise its prompt would never answer.
+  endTurn(error) {
+    const turn = this.turn;
+    if (!turn) return;
+    if (error && !turn.error) turn.error = error;
+    turn.end();
   }
 
   onEvent(e) {
     const d = e.data || {};
     const turn = this.turn;
+    if (e.agentId && (e.type === "session.error" || e.type === "session.idle")) return;  // a subagent's, not the turn's
     switch (e.type) {
       case "assistant.message_delta":
         if (d.parentToolCallId || !d.deltaContent) return;
@@ -133,10 +134,9 @@ class Session {
           _meta: { copilot: compact({ model: d.model, inputTokens: d.inputTokens, outputTokens: d.outputTokens,
             cacheReadTokens: d.cacheReadTokens, cost: d.cost }) } });
       case "session.error":
-        if (turn && !turn.error) turn.error = d;
-        return;
+        return this.endTurn(d);
       case "session.idle":
-        return turn?.end();
+        return this.endTurn();
       default:
     }
   }
@@ -187,6 +187,7 @@ class CopilotAcpAgent {
     session = new Session(sdk.sessionId, this.conn);
     session.sdk = sdk;
     sdk.on((e) => session.onEvent(e));
+    sdk._setOnDisconnected?.(() => this.runtimeGone("the copilot runtime disconnected"));
     this.sessions.set(session.id, session);
     return {
       sessionId: session.id,
@@ -195,8 +196,19 @@ class CopilotAcpAgent {
   }
 
   async setSessionMode({ sessionId, modeId }) {
-    this.session(sessionId).mode = modeId;
+    const s = this.session(sessionId);
+    if (!MODES.includes(modeId)) throw acp.RequestError.invalidParams(undefined, `unknown mode ${modeId}`);
+    s.mode = modeId;
+    s.update({ sessionUpdate: "current_mode_update", currentModeId: modeId });
     return {};
+  }
+
+  // The runtime is this agent's whole engine: end what runs, then exit, so the runner sees the agent die and
+  // respawns it instead of prompting a session that can no longer answer.
+  runtimeGone(reason) {
+    for (const s of this.sessions.values()) s.endTurn({ message: reason });
+    process.stderr.write(`aidlc-copilot-acp: ${reason}\n`);
+    setTimeout(() => process.exit(1), 200);
   }
 
   // No model list is advertised: under BYOK the gateway decides which model names exist.
@@ -245,4 +257,4 @@ class CopilotAcpAgent {
 
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
 const connection = new acp.AgentSideConnection((conn) => new CopilotAcpAgent(conn), stream);
-connection.closed.then(() => process.exit(0));
+connection.closed.then(() => process.exit(0));  // the runner went away: nobody is left to answer a prompt
