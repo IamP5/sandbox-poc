@@ -424,8 +424,9 @@ async def test_a_deposit_seals_the_key_for_the_tickets_seat(broker, api, rec, ad
 async def test_a_deposit_ticket_is_single_use_and_expires(broker, api, admin):
     ticket = await kiro_ticket(api)
     assert (await broker.post("/v1/deposit", json={"ticket": ticket, "value": KIRO_KEY})).status_code == 201
-    r = await broker.post("/v1/deposit", json={"ticket": ticket, "value": KIRO_KEY})
-    assert (r.status_code, r.json()) == (410, {"error": "ticket_used"})
+    for _ in range(3):
+        r = await broker.post("/v1/deposit", json={"ticket": ticket, "value": KIRO_KEY})
+        assert (r.status_code, r.json()) == (410, {"error": "ticket_used"})
     stale = await kiro_ticket(api)
     await admin.execute("UPDATE deposit_ticket SET expires_at = now() - interval '1 second' WHERE used_at IS NULL")
     r = await broker.post("/v1/deposit", json={"ticket": stale, "value": KIRO_KEY})
@@ -433,8 +434,7 @@ async def test_a_deposit_ticket_is_single_use_and_expires(broker, api, admin):
     r = await broker.post("/v1/deposit", json={"ticket": "never-minted", "value": KIRO_KEY})
     assert (r.status_code, r.json()) == (401, {"error": "invalid_ticket"})
     assert (await seat_row(admin, KIRO))["generation"] == 1
-    codes = [d["code"] for a, d in await audit(admin) if a == "denied"]
-    assert codes == ["ticket_used", "ticket_expired"]
+    assert await audit(admin) == [("deposited", {})], "a spent or expired ticket, which anyone may replay, writes no audit"
 
 
 async def test_a_deposit_is_checked_at_the_boundary_and_against_the_switch_and_consent(broker, api, admin):

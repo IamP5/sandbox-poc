@@ -232,6 +232,11 @@ def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: by
                 log.info("deposit refused: unknown ticket")
                 return _error("invalid_ticket")
             key = ticket.key
+            if ticket.used or ticket.expired:
+                # A log line, not an audit row: anyone holding a spent ticket could replay it into the owner's audit.
+                code = "ticket_used" if ticket.used else "ticket_expired"
+                log.info("deposit refused: seat=%s code=%s", _seat(key), code)
+                return _error(code)
             seat, _ = await tx.lock_seat(key)
 
             async def refuse(code: str) -> JSONResponse:
@@ -240,8 +245,6 @@ def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: by
                 log.info("deposit denied: seat=%s code=%s", _seat(key), code)
                 return _error(code)
 
-            if ticket.used or ticket.expired:
-                return await refuse("ticket_used" if ticket.used else "ticket_expired")
             if (refusal := refuse_deposit(key, Actor(key.owner), *await tx.deposit_gate(key, seat))) is not None:
                 return await refuse(refusal.value)
             step = deposit(key.agent, seat)
