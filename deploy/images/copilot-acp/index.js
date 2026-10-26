@@ -57,7 +57,7 @@ class Session {
     this.sdk = null;
     this.mode = "ask";
     this.turn = null;
-    this.context = {};
+    this.usageInfo = {};
   }
 
   update(update) {
@@ -121,11 +121,11 @@ class Session {
           content: typeof text === "string" && text ? [{ type: "content", content: { type: "text", text } }] : undefined }));
       }
       case "session.usage_info":
-        this.context = d;
+        this.usageInfo = d;
         return;
       case "assistant.usage":
-        return this.update({ sessionUpdate: "usage_update", used: this.context.currentTokens ?? 0,
-          size: this.context.tokenLimit ?? 0,
+        return this.update({ sessionUpdate: "usage_update", used: this.usageInfo.currentTokens ?? 0,
+          size: this.usageInfo.tokenLimit ?? 0,
           _meta: { copilot: compact({ model: d.model, inputTokens: d.inputTokens, outputTokens: d.outputTokens,
             cacheReadTokens: d.cacheReadTokens, cost: d.cost }) } });
       case "session.error":
@@ -182,7 +182,7 @@ class CopilotAcpAgent {
     session = new Session(sdk.sessionId, this.conn);
     session.sdk = sdk;
     sdk.on((e) => session.onEvent(e));
-    sdk._setOnDisconnected?.(() => this.runtimeGone("the copilot runtime disconnected"));
+    sdk._setOnDisconnected?.(() => this.endTurnsAndExit("the copilot runtime disconnected"));
     this.sessions.set(session.id, session);
     return {
       sessionId: session.id,
@@ -198,7 +198,7 @@ class CopilotAcpAgent {
     return {};
   }
 
-  runtimeGone(reason) {
+  endTurnsAndExit(reason) {
     for (const s of this.sessions.values()) s.endTurn({ message: reason });
     process.stderr.write(`aidlc-copilot-acp: ${reason}\n`);
     setTimeout(() => process.exit(1), 200);
