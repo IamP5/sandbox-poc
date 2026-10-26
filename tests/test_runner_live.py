@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ from hypothesis import strategies as st
 from pydantic import TypeAdapter
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Response
 
 from aidlc.contracts import (
@@ -73,6 +75,7 @@ VERIFY = f"{sys.executable} -m pytest -q -p no:cacheprovider tests"
 STUB_SECRET = "sk-ant-oat01-STUBSECRETSTUBSECRET2"
 LINK_KEY = "link-key-0123456789abcdef"
 GONE = object()
+FAKE_INGEST_TICK_S = 0.2
 RUNNER_FRAME = TypeAdapter(RunnerFrame)
 OPTIONS = (RequestOption(option_id="allow", kind="allow_once", label="Allow"),
            RequestOption(option_id="always", kind="allow_always", label="Always"),
@@ -595,6 +598,19 @@ class FakeLinkServer:
     async def handle(self, conn: ServerConnection) -> None:
         self.connects += 1
         self.conn, self.pushed = conn, None
+        timer = asyncio.ensure_future(self.tick_every(FAKE_INGEST_TICK_S))
+        try:
+            await self.receive(conn)
+        finally:
+            timer.cancel()
+
+    async def tick_every(self, interval_s: float) -> None:
+        while True:
+            await asyncio.sleep(interval_s)
+            with contextlib.suppress(ConnectionClosed):
+                await self.tick()
+
+    async def receive(self, conn: ServerConnection) -> None:
         async for raw in conn:
             frame = RUNNER_FRAME.validate_json(raw)
             if isinstance(frame, Hello):
@@ -972,20 +988,8 @@ async def test_live_waiting_on_a_person_does_not_count_against_the_turn(tmp_path
                     answers=tuple(answer(e.data["request_id"]) for e in opened))
 
     asked: dict[int, float] = {}
-    h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask")
-    monkeypatch.setattr(daemon_mod, "PermissionBroker", lambda n, mode, emit, _t: PermissionBroker(n, mode, emit, 6))
-
-    async def nudge():
-        while 1 not in h.link.turns:
-            await asyncio.sleep(0.2)
-            if h.link.conn is not None:
-                await h.link.tick()
-
-    nudger = asyncio.ensure_future(nudge())
-    try:
-        assert await h.run(monkeypatch) == 0
-    finally:
-        nudger.cancel()
+    h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask", permission_timeout_s=30)
+    assert await h.run(monkeypatch) == 0
     assert h.link.turns[1].status == "succeeded", h.link.turns[1].reason
     [resolved] = h.link.of("request.resolved", 1)
     assert resolved.data["by"] == "person"
