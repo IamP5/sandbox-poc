@@ -879,8 +879,7 @@ def _sse(event: str, data: object, event_id: int | None = None) -> str:
 async def _event_stream(deps: Deps, tenant_id: str, run_id: str, cursor: int, only_task: str | None) -> AsyncIterator[str]:
     """A `state` snapshot per task on connect, then live states and runner events after `cursor`."""
     store = deps.store
-    run = await store.run(tenant_id, run_id)
-    keys = {t.id: t.key for t in run.tasks if only_task is None or t.id == only_task}
+    keys = {t.id: t.key for t in (await store.run(tenant_id, run_id)).tasks if only_task is None or t.id == only_task}
     with deps.hub.subscribe(keys) as queue:
 
         async def states(task_ids: set[str] | None = None) -> AsyncIterator[str]:
