@@ -88,8 +88,8 @@ def parse_line(line: str, prompt_open: bool) -> Action | str | None:
     line = line.strip()
     if not line:
         return None
-    if prompt_open and line.isdigit():
-        return Answer(option=int(line))
+    if line.isdigit():
+        return Answer(option=int(line)) if prompt_open else "no prompt is waiting (/queue <text> sends a bare number)"
     if not line.startswith("/"):
         return SendText(line)
     word, _, rest = line[1:].partition(" ")

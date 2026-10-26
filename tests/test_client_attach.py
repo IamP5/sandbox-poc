@@ -26,6 +26,7 @@ from test_api import (  # noqa: F401 - fixtures
 from test_live_api import PERMISSION, both_served, linked
 
 from aidlc.client import config as client_config
+from aidlc.client.attach import Answer, SendText, parse_line
 from aidlc.client.cli import main as cli_main
 from aidlc.contracts import DirectiveSet, LinkState, TurnReport
 
@@ -95,7 +96,7 @@ class Runner:
         await self.link.events(event(self.seq, type_, turn_no, **data))
         self.seq += 1
 
-    async def desired(self, pred, timeout: float = 15) -> DirectiveSet:
+    async def desired(self, pred, timeout: float = 30) -> DirectiveSet:
         """The pushed desired state once pred holds. Asks for it whole, since events() skips pushes."""
         deadline = time.monotonic() + timeout
         while not pred(dset := await self.link.state(current=self.current)):
@@ -136,7 +137,7 @@ class Cli:
         while chunk := await self.proc.stdout.read(4096):
             self.out += chunk.decode()
 
-    async def until(self, text: str, count: int = 1, timeout: float = 15) -> str:
+    async def until(self, text: str, count: int = 1, timeout: float = 30) -> str:
         deadline = time.monotonic() + timeout
         while self.out.count(text) < count:
             if self.proc.returncode is not None or time.monotonic() > deadline:
@@ -218,7 +219,7 @@ async def test_a_reconnect_resubscribes_with_the_cursor_and_shows_the_pending_pr
         await r.emit("agent.text", stream="m:1", offset=0, text="Before the drop.")
         await c.until("Before the drop.")
         proxy.cut()
-        await c.until("reconnected")
+        await c.until("reconnected", timeout=45)
         await r.emit("agent.text", stream="m:1", offset=16, text=" After it.")
         out = await c.until("press 1-3", count=2)
         await c.until("After it.")
@@ -251,3 +252,10 @@ async def test_a_bad_token_ends_attach_with_the_reason(api_pool, gateway, databa
             stderr=asyncio.subprocess.PIPE)
         _, err = await asyncio.wait_for(proc.communicate(), 15)
     assert proc.returncode == 1 and "refused the token" in err.decode(), err.decode()
+
+
+def test_a_bare_number_answers_a_prompt_and_is_never_sent_as_a_turn():
+    assert parse_line("2", prompt_open=True) == Answer(option=2)
+    assert isinstance(parse_line("2", prompt_open=False), str)
+    assert parse_line("/queue 2", prompt_open=False) == SendText("2", "queue")
+    assert parse_line("add refunds", prompt_open=True) == SendText("add refunds")

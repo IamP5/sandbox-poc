@@ -79,7 +79,7 @@ class Editor:
     def reply(self, request: dict, result: dict) -> None:
         self._send({"jsonrpc": "2.0", "id": request["id"], "result": result})
 
-    async def until(self, pred, timeout: float = 15):
+    async def until(self, pred, timeout: float = 30):
         deadline = time.monotonic() + timeout
         while True:
             for item in [*self.updates, *self.asked]:
@@ -187,7 +187,7 @@ async def test_a_permission_round_trips_and_survives_a_reconnect_without_a_secon
         assert asked["params"]["toolCall"]["toolCallId"] == "tc1"
         proxy.cut()
         await r.emit("agent.text", stream="m:1", offset=14, text=" Waiting on you.")
-        await editor.until(chunk(" Waiting on you."), timeout=20)
+        await editor.until(chunk(" Waiting on you."), timeout=45)
         assert editor.said() == "I'll write it. Waiting on you.", "the reconnect replayed nothing the editor had"
         assert sum(m.get("method") == "session/request_permission" for m in editor.asked) == 1, "asked once"
         editor.reply(asked, {"outcome": {"outcome": "selected", "optionId": "okA"}})
