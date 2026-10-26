@@ -36,6 +36,8 @@ done
 # A warm pool pod is the target: its execd and task-executor must answer only OpenSandbox.
 target=$(kubectl -n $NS get pods -l sandbox.opensandbox.io/pool-name=aidlc-runner -o jsonpath='{.items[0].status.podIP}')
 [[ -n $target ]] && pass "a warm aidlc-runner pool pod exists ($target)" || bad "no warm aidlc-runner pool pod"
+# The live client socket is published on the control-plane node's NodePort; a sandbox must not reach it there either.
+node=$(kubectl get node agent-sandbox-control-plane -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
 
 # run_probe <ns> <name> <labels-json> <runtime> <script>: prints the probe's output.
 run_probe() {
@@ -83,6 +85,10 @@ port postgres postgres.aidlc-system 5432
 port metadata 169.254.169.254 80
 port peer-execd $target 44772
 port peer-task-executor $target 5758
+port dispatch-nodeport $node 30080
+upgrade() { code=\$(printf 'GET %s HTTP/1.1\r\nHost: dispatch-api\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: aidlc.session.v1\r\n\r\n' \$2 | nc -w 4 dispatch-api.aidlc-system 8081 | head -1 | cut -d' ' -f2); echo \$1 \${code:-none}; }
+upgrade link-ws /internal/v1/attempts/x/1/link
+upgrade client-ws /v1/tasks/x/live
 ls /var/run/secrets/kubernetes.io/serviceaccount 2>/dev/null && echo 'satoken present' || echo 'satoken absent'
 dmesg 2>/dev/null | grep -q gVisor && echo 'kernel gvisor' || echo 'kernel host'")
 expect "git-server open" "sandbox can clone from git-server"
@@ -97,6 +103,9 @@ expect "postgres closed" "sandbox cannot reach Postgres"
 expect "metadata closed" "sandbox cannot reach the metadata IP"
 expect "peer-execd closed" "sandbox cannot reach another sandbox's execd (44772)"
 expect "peer-task-executor closed" "sandbox cannot reach another sandbox's task-executor (5758)"
+expect "dispatch-nodeport closed" "sandbox cannot reach the public dispatch API on its NodePort ($node:30080)"
+expect "link-ws 401" "ingest answers a sandbox's grantless link upgrade 401 (positive control for the next check)"
+expect "client-ws 403" "sandbox cannot open the live client socket on ingest :8081 (no such route there)"
 expect "satoken absent" "no ServiceAccount token in the sandbox"
 expect "kernel gvisor" "sandbox runs under gVisor"
 
@@ -109,8 +118,10 @@ expect "pool-execd closed" "an aidlc-system pod cannot reach a sandbox's execd d
 expect "broker closed" "an aidlc-system pod cannot reach credential-broker"
 
 out=$(run_probe aidlc-system rec-probe '{app: dispatch-reconciler}' "" "
-try opensandbox-server http://opensandbox-server.opensandbox-system/health")
+try opensandbox-server http://opensandbox-server.opensandbox-system/health
+port dispatch-nodeport $node 30080")
 expect "opensandbox-server open" "the reconciler's label can reach the OpenSandbox server (positive control)"
+expect "dispatch-nodeport open" "the dispatch API NodePort answers inside the cluster (positive control for the sandbox check)"
 
 out=$(run_probe $NS vendor-probe '{aidlc.io/egress: sandbox-vendor}' gvisor "
 try internet http://example.com
