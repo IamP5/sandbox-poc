@@ -22,7 +22,7 @@ import secrets
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import asyncpg
@@ -276,7 +276,7 @@ SELECT t.id, t.run_id, t.key, t.owner, (t.spec->>'interactive')::bool AS interac
        t.cancel_requested_at, t.close_requested_at, t.created_at, t.terminal_at,
        a.attempt_no, (a.sandbox_id IS NOT NULL AND a.outcome IS NULL) AS attempt_live, a.outcome IS NULL AS attempt_live_any,
        a.final_published_sha, a.close_reason,
-       l.actor AS controller, t.spec,
+       l.actor AS controller, t.spec, t.settings, t.settings_rev,
        coalesce((SELECT jsonb_agg(to_jsonb(p)) FROM permission_request p
                  WHERE p.task_id = t.id AND p.attempt_no = a.attempt_no AND p.resolved_at IS NULL), '[]') AS open_requests,
        coalesce((SELECT jsonb_agg(to_jsonb(w)) FROM permission_answer w JOIN permission_request p USING (task_id, request_id)
@@ -515,14 +515,14 @@ class ApiStore:
                 return Receipt(id=command_id, ok=False, error="id_taken", detail="another person's command has this id")
             if stored is not None:
                 return Receipt.model_validate(stored["receipt"])
-            ctx, lease = await _command_context(conn, task_id, task, cmd)
+            ctx = await _command_context(conn, task_id, task, cmd)
             planned = plan_command(ctx, actor, cmd, now)
             if isinstance(planned, Denied):
                 receipt = Receipt(id=command_id, ok=False, error=planned.code, detail=planned.why)
             else:
                 turn_no = None
                 for effect in planned:
-                    turn_no = await _apply(conn, task_id, command_id, actor.id, effect, lease) or turn_no
+                    turn_no = await _apply(conn, task_id, command_id, actor.id, effect) or turn_no
                 receipt = Receipt(id=command_id, ok=True, turn_no=turn_no)
                 await conn.execute("SELECT pg_notify('task_changed', $1), pg_notify('attempt_inbox', $1)", task_id)
             await conn.execute(
@@ -582,7 +582,6 @@ class ApiStore:
             if row is None:
                 return None
             high_water = await conn.fetchval("SELECT coalesce(max(id), 0) FROM event WHERE task_id = $1", task_id)
-            task = await conn.fetchrow("SELECT settings, settings_rev FROM task WHERE id = $1", task_id)
             latest = await conn.fetchrow(
                 """SELECT attempt_no, outcome IS NULL AS live, settings_applied_rev FROM attempt WHERE task_id = $1
                    ORDER BY attempt_no DESC LIMIT 1""",
@@ -607,7 +606,7 @@ class ApiStore:
             runs = await conn.fetch("SELECT * FROM turn_run WHERE task_id = $1 ORDER BY attempt_no, turn_no", task_id)
             lease = await conn.fetchrow("SELECT actor, lease_until FROM driver_lease WHERE task_id = $1", task_id)
         return SessionRows(
-            task=_task_record(row), settings=LiveSettings.model_validate(task["settings"]), settings_rev=task["settings_rev"],
+            task=_task_record(row), settings=LiveSettings.model_validate(row["settings"]), settings_rev=row["settings_rev"],
             settings_applied_rev=latest["settings_applied_rev"] if latest is not None else -1, live_attempt=live_attempt,
             running_turn=running, requests=tuple(_request_row(r) for r in requests),
             answers=tuple(_answer_row(a) for a in answers), steers=tuple(_steer_row(r) for r in steers),
@@ -955,7 +954,7 @@ class ApiStore:
 
 
 async def _command_context(conn: asyncpg.Connection, task_id: str, task: asyncpg.Record,
-                           cmd: Command) -> tuple[CommandContext, DriverLease | None]:
+                           cmd: Command) -> CommandContext:
     latest = await conn.fetchrow(
         "SELECT attempt_no, outcome IS NULL AS live, close_reason FROM attempt WHERE task_id = $1 ORDER BY attempt_no DESC LIMIT 1",
         task_id,
@@ -975,28 +974,26 @@ async def _command_context(conn: asyncpg.Connection, task_id: str, task: asyncpg
         "SELECT * FROM permission_answer WHERE task_id = $1 AND request_id = ANY($2::text[])",
         task_id, [r.request_id for r in requests],
     )]
-    ctx = CommandContext(
+    return CommandContext(
         spec=_spec(task["spec"]), phase=TaskPhase(task["phase"]), cancel_requested=task["cancel_requested_at"] is not None,
         close_requested=task["close_requested_at"] is not None,
         closing=latest is not None and latest["close_reason"] is not None,
         settings=LiveSettings.model_validate(task["settings"]), settings_rev=task["settings_rev"], lease=lease,
         live_attempt=live_attempt, running_turn=running, requests=tuple(requests), answers=tuple(answers),
     )
-    return ctx, lease
 
 
-async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor: str, effect: Effect,
-                 lease: DriverLease | None) -> int | None:
+async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor: str, effect: Effect) -> int | None:
     """One planned Effect as SQL. Returns the turn it concerns, for the receipt. The command id is the steer's and
     the answer's id, and, prefixed cmd:, the new turn's idempotency key, which cannot then meet turn 1's turn-1."""
     match effect:
-        case SetLease(actor=holder, until=until):
+        case SetLease(actor=holder, until=until, changed_hands=changed_hands):
             await conn.execute(
                 """INSERT INTO driver_lease (task_id, actor, lease_until) VALUES ($1, $2, $3)
                    ON CONFLICT (task_id) DO UPDATE SET actor = $2, lease_until = $3""",
                 task_id, holder, until,
             )
-            if lease is None or lease.actor != holder or lease.until <= datetime.now(UTC):
+            if changed_hands:
                 await conn.execute("SELECT pg_notify('driver_lease', $1)", task_id)
         case DropLease():
             if await conn.fetchval("DELETE FROM driver_lease WHERE task_id = $1 RETURNING 1", task_id):

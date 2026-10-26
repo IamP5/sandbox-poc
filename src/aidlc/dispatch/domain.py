@@ -86,6 +86,7 @@ from aidlc.live_protocol import (
     AnswerRequest,
     Command,
     Configure,
+    DenialCode,
     InterruptTurn,
     Release,
     RequestFate,
@@ -613,7 +614,7 @@ SUBSCRIPTION_RULES: Mapping[Act, Who] = MappingProxyType({
 
 @dataclass(frozen=True)
 class Denied:
-    code: str
+    code: DenialCode
     why: str
 
 
@@ -1200,10 +1201,12 @@ def acts_for(cmd: Command) -> tuple[Act, ...]:
 
 @dataclass(frozen=True)
 class SetLease:
-    """Take or renew the driver lease. The store NOTIFYs driver_lease when the holder changes."""
+    """Take or renew the driver lease. changed_hands: the lease was free, lapsed or someone else's as of the plan's
+    `now`, so the store NOTIFYs driver_lease and every watcher's UI hears of it."""
 
     actor: str
     until: datetime
+    changed_hands: bool
 
 
 @dataclass(frozen=True)
@@ -1297,7 +1300,7 @@ def plan_command(ctx: CommandContext, actor: Actor, cmd: Command, now: datetime)
     planned = _plan(ctx, cmd)
     if isinstance(planned, Denied):
         return planned
-    return (SetLease(actor.id, now + timedelta(seconds=DRIVER_LEASE_S)), *planned)
+    return (SetLease(actor.id, now + timedelta(seconds=DRIVER_LEASE_S), changed_hands=not mine), *planned)
 
 
 def _plan(ctx: CommandContext, cmd: Command) -> tuple[Effect, ...] | Denied:

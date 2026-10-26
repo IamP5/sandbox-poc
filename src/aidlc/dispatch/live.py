@@ -28,8 +28,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
+from typing import Protocol
 
 import asyncpg
 from fastapi import WebSocket, WebSocketDisconnect
@@ -78,6 +80,12 @@ REPLAY_MAX = 10_000  # durable events a subscribe replays; further behind, the c
 LEASE_RENEW_S = 10.0
 
 _runner_frame: TypeAdapter[RunnerFrame] = TypeAdapter(RunnerFrame)
+
+
+class Notes(Protocol):
+    """api.Hub as the link and the socket use it: a queue of (channel, payload) for the tasks named."""
+
+    def subscribe(self, task_ids: Iterable[str] | None = None) -> AbstractContextManager[asyncio.Queue[tuple[str, str]]]: ...
 
 
 class BadFrame(Exception):
@@ -167,7 +175,7 @@ def _wakes(note: tuple[str, str], task_id: str) -> bool:
     return channel == "*" or (channel == "attempt_inbox" and payload == task_id)
 
 
-async def serve_link(ws: WebSocket, store: ApiStore, hub, task_id: str, attempt_no: int) -> None:
+async def serve_link(ws: WebSocket, store: ApiStore, hub: Notes, task_id: str, attempt_no: int) -> None:
     """One runner link, after the upgrade passed the grant and liveness checks."""
     await ws.accept()
     try:
@@ -361,7 +369,7 @@ class _Client:
                 await self.send(Error(code="bad_frame", detail="already authenticated"))
 
 
-async def serve_client(ws: WebSocket, store: ApiStore, hub, tenant_id: str, task_id: str, actor: Actor,
+async def serve_client(ws: WebSocket, store: ApiStore, hub: Notes, tenant_id: str, task_id: str, actor: Actor,
                        view: Callable[[TaskRecord], dict]) -> None:
     """One person's socket on one task, already accepted and authorized to READ it."""
     client = _Client(ws, store, tenant_id, task_id, actor, view)

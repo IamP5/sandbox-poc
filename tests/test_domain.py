@@ -629,7 +629,7 @@ def cctx(s: TaskSpec | None = None, lease: DriverLease | None = None, running: i
         answers=tuple(kw.pop("answers", ())))
 
 
-TAKE = SetLease("alice", T0 + timedelta(seconds=DRIVER_LEASE_S))
+TAKE = SetLease("alice", T0 + timedelta(seconds=DRIVER_LEASE_S), changed_hands=True)
 
 
 def subscription_spec(kind: AgentKind = AgentKind.STUB) -> TaskSpec:
@@ -646,10 +646,12 @@ def test_another_person_is_not_driver_until_they_take_control_or_the_lease_lapse
     held = DriverLease("alice", T0 + timedelta(seconds=10))
     denied = plan_command(cctx(lease=held), BOB, Send(text="mine"), T0)
     assert isinstance(denied, Denied) and denied.code == "not_driver"
-    assert plan_command(cctx(lease=held), BOB, TakeControl(), T0) == (SetLease("bob", TAKE.until),)
-    assert plan_command(cctx(lease=held), ALICE, InterruptTurn(), T0) == (TAKE, MarkInterrupt(1)), "the holder renews"
+    assert plan_command(cctx(lease=held), BOB, TakeControl(), T0) == (SetLease("bob", TAKE.until, changed_hands=True),)
+    renew = SetLease("alice", TAKE.until, changed_hands=False)
+    assert plan_command(cctx(lease=held), ALICE, InterruptTurn(), T0) == (renew, MarkInterrupt(1)), "the holder renews"
     lapsed = DriverLease("alice", T0)
-    assert plan_command(cctx(lease=lapsed), BOB, Send(text="mine"), T0)[0] == SetLease("bob", TAKE.until)
+    assert plan_command(cctx(lease=lapsed), BOB, Send(text="mine"), T0)[0] == SetLease("bob", TAKE.until, changed_hands=True)
+    assert plan_command(cctx(lease=lapsed), ALICE, Send(text="back"), T0)[0] == TAKE, "a lapsed lease taken again is news"
 
 
 def test_release_drops_only_your_own_lease():
