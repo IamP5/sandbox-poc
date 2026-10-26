@@ -520,8 +520,8 @@ class LiveSession(Session):
     def turn_left(self) -> float:
         assert self.broker and self.turn_no is not None
         now = asyncio.get_running_loop().time()
-        return self.turn_started + self.turn_timeout_s + paused(self.broker.turn_waits(self.turn_no), self.turn_started,
-                                                                now) - now
+        waited = paused(self.broker.turn_waits(self.turn_no), self.turn_started, now)
+        return self.turn_started + self.turn_timeout_s + waited - now
 
     async def on_request(self, req: AgentRequest) -> Reply:
         if self.turn_no is None or self.broker is None:
