@@ -67,7 +67,7 @@ def _prctl(option: int, arg: int) -> None:
 
 
 def make_undumpable() -> None:
-    """The agent runs as our uid. Undumpable, it cannot read /proc/<runner>/environ, which holds AIDLC_GRANT."""
+    """The agent runs as our uid. Undumpable, it cannot read /proc/<runner>/environ, which holds AIDLC_LINK_KEY."""
     _prctl(PR_SET_DUMPABLE, 0)
 
 

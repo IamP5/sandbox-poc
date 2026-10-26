@@ -21,6 +21,7 @@ from live_kit import LinkRunner, event, serving
 from test_cp_pg import token_header
 
 from aidlc.contracts import (
+    GRANT_ENV,
     LINK_GONE,
     LINK_KEY_ENV,
     LINK_KEY_HEADER,
@@ -63,6 +64,7 @@ class FakeOpenSandbox:
         self.exit_codes: dict[str, int] = {}
         self.lose_next_create_response = False
         self.lose_next_start_response = False
+        self.starts: list[dict[str, str]] = []  # every StartRunner's env, repeats included
         self.pool_capacity: int | None = None
         self.n = 0
 
@@ -85,6 +87,7 @@ class FakeOpenSandbox:
         return sid
 
     async def start_runner(self, sandbox_id: str, env: dict[str, str]) -> None:
+        self.starts.append(env)
         self.envs.setdefault(sandbox_id, env)  # a second start finds the runner's lock taken and exits
         if self.lose_next_start_response:
             self.lose_next_start_response = False
@@ -423,14 +426,17 @@ async def test_runner_env_holds_only_the_grant_the_link_key_and_service_urls(wor
     assert stored == hashlib.sha256(env["AIDLC_LINK_KEY"].encode()).hexdigest(), "only the key's hash is stored"
 
 
-async def test_a_runner_started_twice_keeps_a_link_key_that_works(world) -> None:
+async def test_a_runner_started_twice_gets_the_link_key_once_and_the_first_keeps_working(world) -> None:
     """The start response is lost, so the next tick starts the runner again; the first one holds the lock and is
-    the one that dials ingest, with the key from the first start."""
+    the one that dials ingest, with the key from the first start. The repeat gets no key: while it boots, before it
+    can make itself undumpable, the first runner's agent could read its environ."""
     world.backend.lose_next_start_response = True
     [tid] = await world.post("orders", interactive=True)
     r = await world.runner()
     assert (await r.poll())["kind"] == "run"
     assert (await world.task(tid))["turns"][0]["state"] == "running"
+    first, again = world.backend.starts
+    assert LINK_KEY_ENV in first and LINK_KEY_ENV not in again and again[GRANT_ENV] == first[GRANT_ENV]
 
 
 async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world, reconciler_pool) -> None:

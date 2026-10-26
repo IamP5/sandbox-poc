@@ -792,6 +792,10 @@ async def attempt(cfg: Config) -> int:
 
 async def daemon(cfg: Config) -> int:
     make_undumpable()
+    if not cfg.link_key:
+        log.error("no %s: a repeated start of this attempt's runner gets none, and the first start's runner is the "
+                  "attempt's", LINK_KEY_ENV)
+        return int(ExitCode.DUPLICATE)
     lock = take_lock(cfg.runner_dir)
     if lock is None:
         return int(ExitCode.DUPLICATE)

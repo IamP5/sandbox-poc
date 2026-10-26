@@ -38,7 +38,7 @@ class ExitCode(IntEnum):
 
     OK = 0  # closed by directive, FinalReport stored
     INFRA = 4  # clone failed, ingest unreachable, a turn hit infra. Retried as a new attempt
-    DUPLICATE = 5  # another runner holds the attempt lock in this sandbox; never classified
+    DUPLICATE = 5  # another runner holds the attempt lock here, or a repeated start came keyless; never classified
     SIGTERM = 143  # sandbox deleted under us
 
 
@@ -910,8 +910,8 @@ EVENTS_PER_BATCH_MAX = 100  # the runner sends at most this many per Events fram
 
 
 class Events(BaseModel):
-    """A durable batch, of at most EVENTS_PER_BATCH_MAX events. Ingest dedupes on (task, attempt, seq), so the runner resends every unacked event after a
-    reconnect."""
+    """A durable batch, of at most EVENTS_PER_BATCH_MAX events. Ingest dedupes on (task, attempt, seq), so the runner
+    resends every unacked event after a reconnect."""
 
     type: Literal["events"] = "events"
     events: tuple[RunnerEvent, ...] = Field(min_length=1)

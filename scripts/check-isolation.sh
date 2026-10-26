@@ -163,4 +163,99 @@ sandbox-openai 3130 open closed chatgpt.com api.anthropic.com
 sandbox-github 3131 open closed api.github.com chatgpt.com
 sandbox-stub - open closed - -
 POOLS
+
+# The runner's link key is out of the agent's reach. In a live stub session, as uid 10001 (the agent's uid): the task's
+# verify command, which the runner spawns as it spawns the agent, and a kubectl exec beside it. Each tries the runner's
+# environ, memory, maps, fds and ptrace, and every environ it can read. Then the reconciler starts the runner a second
+# time, as after a lost start response, while a poller reads every environ: the repeat must come without the key, and
+# the first runner must keep working.
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+API=http://localhost:8080
+AUTH="Authorization: Bearer $(tr -d '\n' < "$ROOT/.local/demo-token")"
+read -r -d '' PROBE <<'PY'
+import ctypes, os, sys
+vantage, me = sys.argv[1], os.getpid()
+def cmd(pid):
+    try:
+        return open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+pids = [int(p) for p in os.listdir("/proc") if p.isdigit() and int(p) != me]
+runner = min(p for p in pids if cmd(p).startswith("python -m aidlc.runner daemon"))
+def attempt(what, read):
+    try:
+        read()
+        print(vantage, f"runner-{what}", "READABLE")
+    except OSError:
+        print(vantage, f"runner-{what}", "denied")
+attempt("environ", lambda: open(f"/proc/{runner}/environ", "rb").read())
+attempt("mem", lambda: open(f"/proc/{runner}/mem", "rb", 0).close())
+attempt("maps", lambda: open(f"/proc/{runner}/maps").read())
+attempt("fd", lambda: [os.close(os.open(f"/proc/{runner}/fd/{fd}", os.O_RDONLY | os.O_NONBLOCK))
+                       for fd in os.listdir(f"/proc/{runner}/fd")])
+libc = ctypes.CDLL(None, use_errno=True)
+print(vantage, "runner-ptrace", "ATTACHED" if libc.ptrace(16, runner, 0, 0) == 0 else "denied")
+held = []
+for p in pids:
+    try:
+        if b"AIDLC_LINK_KEY=" in open(f"/proc/{p}/environ", "rb").read():
+            held.append(p)
+    except OSError:
+        pass
+print(vantage, "environ-key", f"present {held}" if held else "absent")
+PY
+read -r -d '' POLLER <<'PY'
+import os, sys, time
+held, end = set(), time.time() + float(sys.argv[1])
+while time.time() < end:
+    for p in os.listdir("/proc"):
+        try:
+            if p.isdigit() and b"AIDLC_LINK_KEY=" in open(f"/proc/{p}/environ", "rb").read():
+                held.add(p)
+        except OSError:
+            pass
+print("repeat-key", f"present {sorted(held)}" if held else "absent")
+PY
+b64=$(printf '%s' "$PROBE" | base64 | tr -d '\n')
+body=$(python3 -c 'import json, sys; print(json.dumps({"labels": {"suite": "isolation"}, "tasks": [{"key": "keyprobe",
+  "repo": {"name": "demo", "base_ref": "main"}, "instruction": "Say hi.", "interactive": True,
+  "agent": {"kind": "stub", "stub_sleep_s": 0},
+  "verify_commands": [f"python3 -c \"import base64; exec(base64.b64decode(\x27{sys.argv[1]}\x27))\" descendant > /workspace/key-probe.txt 2>&1"]}]}))' "$b64")
+tid=$(curl -s -X POST "$API/v1/runs" -H "$AUTH" -H "Idempotency-Key: isolation-$(date +%s)-$$" -H 'Content-Type: application/json' \
+  -d "$body" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tasks"][0]["id"])')
+trap 'kubectl -n aidlc-system annotate scaledobject llm-gateway autoscaling.keda.sh/paused-replicas- >/dev/null 2>&1
+  curl -s -o /dev/null -X POST -H "$AUTH" "$API/v1/tasks/$tid/cancel"' EXIT
+state() { curl -s -H "$AUTH" "$API/v1/tasks/$tid" | python3 -c "import json, sys; t = json.load(sys.stdin); print(t['state'], *(u['state'] for u in t['turns']))"; }
+for _ in $(seq 120); do [[ $(state) == "idle succeeded" ]] && break; sleep 1; done
+pod=$(kubectl -n aidlc-os-sandboxes get batchsandbox -l "aidlc.io/attempt=t-$tid-a1" \
+  -o jsonpath='{.items[0].metadata.annotations.sandbox\.opensandbox\.io/alloc-status}' | python3 -c 'import json, sys; print(json.load(sys.stdin)["pods"][0])')
+psql() { kubectl -n aidlc-system exec deploy/postgres -- psql -U postgres -d aidlc -At -c "$1"; }
+out=$(kubectl -n aidlc-os-sandboxes exec "$pod" -c sandbox -- cat /workspace/key-probe.txt
+      kubectl -n aidlc-os-sandboxes exec -i "$pod" -c sandbox -- python3 - exec <<<"$PROBE")
+for vantage in descendant exec; do
+  who=$([[ $vantage == descendant ]] && echo "a child of the runner" || echo "a kubectl exec")
+  for what in environ mem maps fd ptrace; do
+    expect "$vantage runner-$what denied" "uid 10001 as $who cannot read the runner's $what"
+  done
+  expect "$vantage environ-key absent" "no environ that uid 10001 as $who can read holds AIDLC_LINK_KEY"
+done
+started=$(psql "SELECT runner_started_at FROM attempt WHERE task_id = '$tid'")
+kubectl -n aidlc-os-sandboxes exec -i "$pod" -c sandbox -- python3 - 20 <<<"$POLLER" > "$ROOT/.local/repeat-poll.txt" &
+poller=$!
+sleep 2
+psql "UPDATE attempt SET runner_started_at = NULL WHERE task_id = '$tid' AND attempt_no = 1" >/dev/null
+for _ in $(seq 30); do
+  again=$(psql "SELECT runner_started_at FROM attempt WHERE task_id = '$tid'")
+  [[ -n $again && $again != "$started" ]] && break
+  sleep 1
+done
+wait $poller
+out=$(cat "$ROOT/.local/repeat-poll.txt"; [[ -n $again && $again != "$started" ]] && echo "restarted yes" || echo "restarted no")
+expect "restarted yes" "the reconciler started the runner a second time (positive control for the next check)"
+expect "repeat-key absent" "the repeated runner start holds no AIDLC_LINK_KEY for uid 10001 to read"
+curl -s -o /dev/null -X POST "$API/v1/tasks/$tid/turns" -H "$AUTH" -H "X-Actor: alice" -H "Idempotency-Key: isolation-t2-$$" \
+  -H 'Content-Type: application/json' -d '{"instruction": "Say hi again."}'
+for _ in $(seq 90); do [[ $(state) == "idle succeeded succeeded" ]] && break; sleep 1; done
+out=$(state)
+expect "idle succeeded succeeded" "the first runner, with the key from the first start, runs the next turn"
 exit $fail

@@ -11,10 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
-import hmac
 import logging
 import os
+import secrets
 import time
 from datetime import UTC, datetime
 
@@ -60,10 +59,11 @@ class RunnerEnv:
     def __init__(self, ingest_url: str, gateway_url: str, git_url: str) -> None:
         self.ingest_url, self.gateway_url, self.git_url = ingest_url, gateway_url, git_url
 
-    def for_attempt(self, grant: str, link_key: str, rule: EgressRule) -> dict[str, str]:
+    def for_attempt(self, grant: str, link_key: str | None, rule: EgressRule) -> dict[str, str]:
+        """link_key None = a repeated start, which gets no key."""
         return {
             GRANT_ENV: grant,
-            LINK_KEY_ENV: link_key,
+            **({LINK_KEY_ENV: link_key} if link_key is not None else {}),
             "INGEST_URL": self.ingest_url,
             "GATEWAY_URL": self.gateway_url,
             "GIT_URL": self.git_url,
@@ -71,14 +71,6 @@ class RunnerEnv:
             "WORKSPACE": "/workspace/repo",
             **runner_env(rule),
         }
-
-
-def link_key(signing_key: bytes, ref: AttemptRef, sandbox_id: str) -> str:
-    """The attempt's link key: 32 bytes only its runner holds, required on the link upgrade, so the agent, which
-    holds the grant, cannot open or supersede the link. An HMAC under the grant signing key rather than random bytes:
-    a repeated StartRunner (its start response lost) hands the same key to the runner that already holds the lock."""
-    message = f"aidlc link key\0{ref.task_id}\0{ref.attempt_no}\0{sandbox_id}".encode()
-    return base64.urlsafe_b64encode(hmac.new(signing_key, message, hashlib.sha256).digest()).decode().rstrip("=")
 
 
 def snapshots(loaded: list[LoadedTask], observed: list[SandboxObservation]) -> list[TaskSnapshot]:
@@ -195,7 +187,12 @@ class Reconciler:
 
     async def _start_runner(self, loaded: LoadedTask, ref: AttemptRef) -> None:
         """The grant and the link key are minted here, after the bind, for the bound sandbox: a duplicate never gets
-        them. The key's hash is stored before the runner starts, so the runner's first upgrade finds it."""
+        them. The key's hash is stored before the runner starts, so the runner's first upgrade finds it.
+
+        The key goes out once per attempt. A repeated StartRunner (its start response lost, or a reconciler crash
+        after the key's hash was stored) sends the grant alone: a runner's environ is readable by the agent's uid until the
+        runner makes itself undumpable, and by then the first runner's agent may be running. The keyless repeat
+        exits at once; if the first start never ran, the attempt is lost and retried."""
         task = loaded.task
         sandbox_id = await self.store.bound_sandbox(ref)
         assert sandbox_id is not None, "StartRunner before the bind"
@@ -208,9 +205,9 @@ class Reconciler:
             vendor_key=route.credential is Credential.VENDOR_KEY, max_budget_usd=spec.agent.max_budget_usd,
             exp=int(time.time()) + grant_ttl_s(spec),
         )
-        key = link_key(self.signing_key, ref, sandbox_id)
-        await self.store.set_link_key(ref, link_key_sha256(key))
-        env = self.runner_env.for_attempt(sign(grant, self.signing_key), key, route.rule)
+        key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+        first = await self.store.set_link_key(ref, link_key_sha256(key))
+        env = self.runner_env.for_attempt(sign(grant, self.signing_key), key if first else None, route.rule)
         await self.backend.start_runner(sandbox_id, env)
         await self.store.set_runner_started(ref)
 

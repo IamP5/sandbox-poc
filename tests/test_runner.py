@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import os
@@ -405,6 +406,18 @@ def test_duplicate_daemon_exits_5_without_touching_ingest(tmp_path, git_url, gat
         os.close(held)
     assert h.ingest.requests == 0
     assert h.state() == {"pid": 4242, "exit_code": None}
+
+
+def test_a_daemon_started_without_the_link_key_exits_5_before_the_lock_ingest_or_the_state_file(tmp_path, git_url,
+                                                                                                gateway):
+    """Only a repeated StartRunner comes without the key; the attempt's runner is the first one, or nobody."""
+    h = Harness(tmp_path, git_url, gateway, lambda f, cur: close())
+    h.cfg = dataclasses.replace(h.cfg, link_key="")
+    assert h.run() == 5
+    assert h.ingest.requests == 0 and not (h.cfg.runner_dir / "state.json").exists()
+    held = take_lock(h.cfg.runner_dir)
+    assert held is not None, "it never took the lock"
+    os.close(held)
 
 
 def test_status_states(tmp_path):

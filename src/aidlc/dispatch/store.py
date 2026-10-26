@@ -779,11 +779,13 @@ class ReconcilerStore:
             "UPDATE attempt SET phase = $3 WHERE task_id = $1 AND attempt_no = $2", ref.task_id, ref.attempt_no, phase.value
         )
 
-    async def set_link_key(self, ref: AttemptRef, key_sha256: str) -> None:
-        await self.pool.execute(
-            "UPDATE attempt SET link_key_sha256 = $3 WHERE task_id = $1 AND attempt_no = $2",
+    async def set_link_key(self, ref: AttemptRef, key_sha256: str) -> bool:
+        """Set once per attempt. False when an earlier StartRunner already set it."""
+        return await self.pool.fetchval(
+            """UPDATE attempt SET link_key_sha256 = $3
+               WHERE task_id = $1 AND attempt_no = $2 AND link_key_sha256 IS NULL RETURNING true""",
             ref.task_id, ref.attempt_no, key_sha256,
-        )
+        ) is not None
 
     async def set_runner_started(self, ref: AttemptRef) -> None:
         await self.pool.execute(
