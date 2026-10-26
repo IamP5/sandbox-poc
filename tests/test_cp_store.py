@@ -24,7 +24,6 @@ from aidlc.contracts import (
     Purpose,
     RunTurn,
     TurnReport,
-    Wait,
 )
 from aidlc.dispatch.domain import (
     Actor,
@@ -135,10 +134,10 @@ async def add_turn(api: LiveStore, task_id: str, text: str, actor: str = "ana", 
 
 
 async def poll(api: LiveStore, task_id: str, attempt_no: int, current: int | None, ready: bool,
-               signed_in: bool | None = None) -> RunTurn | Interrupt | Close | Wait:
+               signed_in: bool | None = None) -> RunTurn | Interrupt | Close | None:
     epoch = await api.open_link(task_id, attempt_no)
     await api.record_link(task_id, attempt_no, ready, signed_in)
-    return (await api.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))).turn or Wait()
+    return (await api.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))).turn
 
 
 async def run_turn(api: LiveStore, ref: AttemptRef, status: str = "succeeded") -> int:
@@ -523,7 +522,7 @@ async def test_link_hands_out_turn_1_once(api, rec):
     assert [(r.turn_no, r.attempt_no) for r in (await loaded(rec, task_id)).turn_runs] == [(1, 1)]
     assert (await api.task("acme", task_id)).turns[0].state == "running"
     again = await poll(api, task_id, 1, 1, True)
-    assert isinstance(again, Wait)
+    assert again is None
     assert len((await loaded(rec, task_id)).turn_runs) == 1
     assert ref.attempt_no == 1
 
@@ -540,7 +539,7 @@ async def test_link_re_hands_a_turn_the_runner_lost_without_a_second_row(api, re
 async def test_link_waits_when_there_is_nothing_to_run(api, rec):
     ref = await make_attempt(rec, await make_task(api))
     await run_turn(api, ref)
-    assert isinstance(await poll(api, ref.task_id, 1, None, True), Wait)
+    assert await poll(api, ref.task_id, 1, None, True) is None
 
 
 async def test_link_hands_out_a_follow_up_after_the_previous_turn_is_reported(api, rec):
@@ -555,7 +554,7 @@ async def test_link_does_not_start_turn_2_while_turn_1_runs(api, rec):
     ref = await make_attempt(rec, await make_task(api))
     await poll(api, ref.task_id, 1, None, True)
     await add_turn(api, ref.task_id, "queued", key="k2")
-    assert isinstance(await poll(api, ref.task_id, 1, 1, True), Wait)
+    assert await poll(api, ref.task_id, 1, 1, True) is None
 
 
 async def test_link_interrupts_the_running_turn_for_a_later_interrupt_turn(api, rec):
@@ -569,7 +568,7 @@ async def test_link_interrupts_the_running_turn_for_a_later_interrupt_turn(api, 
 async def test_link_answers_close_once_the_attempt_has_a_close_reason(api, rec):
     ref = await make_attempt(rec, await make_task(api))
     await run_turn(api, ref)
-    assert isinstance(await poll(api, ref.task_id, 1, None, True), Wait)
+    assert await poll(api, ref.task_id, 1, None, True) is None
     await rec.request_close(ref, CloseReason.USER)
     d = await poll(api, ref.task_id, 1, None, True)
     assert isinstance(d, Close) and d.reason == "user"
@@ -1174,7 +1173,7 @@ async def test_an_enrollment_has_no_turn_and_its_runner_input_no_repo(api, rec):
     await make_attempt(rec, task_id)
     inp = await api.runner_input(task_id, 1)
     assert (inp.purpose, inp.repo) == (Purpose.ENROLL, None)
-    assert isinstance(await poll(api, task_id, 1, None, True, True), Wait)
+    assert await poll(api, task_id, 1, None, True, True) is None
 
 
 async def test_a_task_records_its_owner_and_turn_1_is_theirs(api):
@@ -1185,7 +1184,7 @@ async def test_a_task_records_its_owner_and_turn_1_is_theirs(api):
 
 async def test_signed_in_is_recorded_on_every_link_state_and_gates_turns(api, rec):
     ref = await make_attempt(rec, await make_sub_task(api))
-    assert isinstance(await poll(api, ref.task_id, 1, None, True, False), Wait)
+    assert await poll(api, ref.task_id, 1, None, True, False) is None
     row = await attempt_of(rec, ref)
     assert row.signed_in is False and row.signed_in_changed_at is None
     assert isinstance(await poll(api, ref.task_id, 1, None, True, True), RunTurn)
@@ -1204,7 +1203,7 @@ async def test_a_blocked_turn_reruns_after_resume_in_the_same_attempt(api, rec, 
     assert isinstance(first, RunTurn) and first.turn_no == 1
     later = datetime.now(UTC) + timedelta(hours=3)
     await api.put_turn_report(ref.task_id, 1, 1, blocked(resets_at=later))
-    assert isinstance(await poll(api, ref.task_id, 1, None, True, True), Wait)
+    assert await poll(api, ref.task_id, 1, None, True, True) is None
     task = await api.task("acme", ref.task_id)
     assert task.blocker == Blocker(kind="limit_reached", window="session", resets_at=later)
     with pytest.raises(ReportFrozen):  # a blocked report stands until the turn is handed out again
@@ -1217,7 +1216,7 @@ async def test_a_blocked_turn_reruns_after_resume_in_the_same_attempt(api, rec, 
     assert (run["tries"], run["report"], run["received_at"]) == (2, None, None)
     assert await admin.fetchval("SELECT count(*) FROM attempt WHERE task_id = $1", ref.task_id) == 1
     assert (await api.task("acme", ref.task_id)).blocker is None
-    assert isinstance(await poll(api, ref.task_id, 1, 1, True, True), Wait)
+    assert await poll(api, ref.task_id, 1, 1, True, True) is None
     assert await admin.fetchval("SELECT tries FROM turn_run WHERE task_id = $1", ref.task_id) == 2
     await api.put_turn_report(ref.task_id, 1, 1, report(1))
     assert (await api.task("acme", ref.task_id)).turns[0].state == "succeeded"

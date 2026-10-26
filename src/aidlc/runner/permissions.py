@@ -68,12 +68,12 @@ def pick(options: Iterable[RequestOption], prefer: tuple[OptionKind, ...]) -> Re
     return next((by_kind[k] for k in prefer if k in by_kind), None)
 
 
-ALLOW_ONCE: tuple[OptionKind, ...] = ("allow_once", "allow_always")
+ALLOW_ONCE_ELSE_ALWAYS: tuple[OptionKind, ...] = ("allow_once", "allow_always")
 REJECT: tuple[OptionKind, ...] = ("reject_once", "reject_always")
 
 
 def allowed(req: AgentRequest) -> Reply:
-    option = pick(req.options, ALLOW_ONCE)
+    option = pick(req.options, ALLOW_ONCE_ELSE_ALWAYS)
     return Reply("selected", option.option_id) if option else CANCELLED
 
 

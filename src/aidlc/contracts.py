@@ -539,13 +539,6 @@ class Close(BaseModel):
     reason: str  # user | idle | deadline | batch_done | signin_timeout
 
 
-class Wait(BaseModel):
-    kind: Literal["wait"] = "wait"
-
-
-Directive = Annotated[RunTurn | Interrupt | Close | Wait, Field(discriminator="kind")]
-
-
 # --------------------------------------------------------------------------- outputs (runner -> ingest)
 
 TurnStatus = Literal["succeeded", "agent_failed", "capped", "timed_out", "interrupted", "infra", "blocked"]
