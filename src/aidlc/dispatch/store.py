@@ -250,7 +250,7 @@ class SessionRows:
     settings_applied_rev: int  # the latest attempt's; -1 before it applied any
     live_attempt: int | None  # the latest attempt, while it has no outcome
     running_turn: int | None
-    requests: tuple[PermissionRequestRow, ...]  # every unresolved one, any attempt
+    requests: tuple[PermissionRequestRow, ...]  # the live attempt's open ones, the latest finished attempt's expired ones
     answers: tuple[PermissionAnswerRow, ...]  # for those
     steers: tuple[SteerRow, ...]  # the undelivered ones
     runs: tuple[TurnRunRow, ...]
@@ -277,10 +277,10 @@ SELECT t.id, t.run_id, t.key, t.owner, (t.spec->>'interactive')::bool AS interac
        a.attempt_no, (a.sandbox_id IS NOT NULL AND a.outcome IS NULL) AS attempt_live, a.outcome IS NULL AS attempt_live_any,
        a.final_published_sha, a.close_reason,
        l.actor AS controller, t.spec,
-       coalesce((SELECT jsonb_agg(to_jsonb(p)) FROM permission_request p WHERE p.task_id = t.id AND p.resolved_at IS NULL),
-                '[]') AS open_requests,
+       coalesce((SELECT jsonb_agg(to_jsonb(p)) FROM permission_request p
+                 WHERE p.task_id = t.id AND p.attempt_no = a.attempt_no AND p.resolved_at IS NULL), '[]') AS open_requests,
        coalesce((SELECT jsonb_agg(to_jsonb(w)) FROM permission_answer w JOIN permission_request p USING (task_id, request_id)
-                 WHERE w.task_id = t.id AND p.resolved_at IS NULL), '[]') AS open_answers,
+                 WHERE w.task_id = t.id AND p.attempt_no = a.attempt_no AND p.resolved_at IS NULL), '[]') AS open_answers,
        coalesce((SELECT jsonb_agg(jsonb_build_object(
                    'turn_no', u.turn_no, 'actor', u.actor, 'instruction', u.instruction, 'created_at', u.created_at,
                    'published_sha', u.published_sha,
@@ -593,7 +593,11 @@ class ApiStore:
                 "SELECT turn_no FROM turn_run WHERE task_id = $1 AND attempt_no = $2 AND report IS NULL", task_id, live_attempt
             )
             requests = await conn.fetch(
-                "SELECT * FROM permission_request WHERE task_id = $1 AND resolved_at IS NULL ORDER BY opened_at", task_id
+                """SELECT * FROM permission_request WHERE task_id = $1 AND resolved_at IS NULL
+                     AND (attempt_no = $2 OR attempt_no = (SELECT max(attempt_no) FROM attempt
+                                                            WHERE task_id = $1 AND outcome IS NOT NULL))
+                   ORDER BY opened_at""",
+                task_id, live_attempt,
             )
             answers = await conn.fetch(
                 "SELECT * FROM permission_answer WHERE task_id = $1 AND request_id = ANY($2::text[])",

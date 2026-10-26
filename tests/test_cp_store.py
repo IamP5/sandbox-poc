@@ -1291,6 +1291,22 @@ async def test_a_task_starts_with_its_initial_settings_and_its_runner_input_carr
     assert (await api.runner_input(enrollment, 1)).live is None
 
 
+async def test_a_snapshot_lists_the_live_attempts_open_requests_and_only_the_last_finished_attempts_expired_ones(api, rec, admin):
+    task_id = await make_task(api)
+    request = """INSERT INTO permission_request (task_id, request_id, attempt_no, turn_no, kind, title, opened_at)
+                 VALUES ($1, $2, $3, 1, 'permission', 'Edit x', now())"""
+    for n in (1, 2):
+        ref = await make_attempt(rec, task_id, n, sandbox_id=f"sb-{n}")
+        await admin.execute(request, task_id, f"r-{n}", n)
+        await rec.finalize(ref, Outcome(kind=OutcomeKind.LOST))
+    rows = await api.session_rows("acme", task_id)
+    assert [r.request_id for r in rows.requests] == ["r-2"], "an older attempt's expired request does not pile up"
+    await make_attempt(rec, task_id, 3, sandbox_id="sb-3")
+    await admin.execute(request, task_id, "r-3", 3)
+    rows = await api.session_rows("acme", task_id)
+    assert sorted(r.request_id for r in rows.requests) == ["r-2", "r-3"]
+
+
 async def test_a_driver_lease_a_forgotten_tab_keeps_renewing_is_not_activity_on_the_idle_clock(api, rec, admin):
     task_id = await make_task(api)
     await make_attempt(rec, task_id)
