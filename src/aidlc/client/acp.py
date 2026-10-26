@@ -49,6 +49,12 @@ class AcpError(Exception):
         self.code, self.message = code, message
 
 
+@dataclass(frozen=True)
+class Reply:
+    result: Any
+    then: Callable[[], None]
+
+
 class Peer:
     def __init__(self, reader: asyncio.StreamReader, write: Callable[[bytes], None],
                  on_request: Callable[[str, dict], Awaitable[Any]], on_notify: Callable[[str, dict], Awaitable[None]]) -> None:
@@ -97,7 +103,11 @@ class Peer:
                 await self.on_notify(method, params)
             return
         try:
-            self.send({"jsonrpc": "2.0", "id": mid, "result": await self.on_request(method, params)})
+            reply = await self.on_request(method, params)
+            if not isinstance(reply, Reply):
+                reply = Reply(reply, then=lambda: None)
+            self.send({"jsonrpc": "2.0", "id": mid, "result": reply.result})
+            reply.then()
         except AcpError as exc:
             self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}})
         except ValidationError as exc:
@@ -175,7 +185,7 @@ class Bridge:
             case "session/load":
                 task_id = str(params.get("sessionId", ""))
                 await self._attach(task_id, history=True)
-                return self._session_info(with_id=False)
+                return Reply(self._session_info(with_id=False), then=self._opened)
             case "session/prompt":
                 return await self._prompt(params)
             case "_session/steering":
@@ -203,14 +213,12 @@ class Bridge:
         task_id = meta.get("task_id") or self.task_id
         if task_id:
             await self._attach(str(task_id), history=False)
-            return self._session_info(with_id=True)
+            return Reply(self._session_info(with_id=True), then=self._opened)
         if self.new_task is None:
             raise AcpError(INVALID_PARAMS, "name the task: `aidlc acp <task>`, or _meta.aidlc.task_id in session/new; "
                                            "or start the bridge with --repo and --agent to begin a new task")
         self.session_id = f"new-{uuid.uuid4().hex[:12]}"
-        info = self._session_info(with_id=True, caps=LIVE_CAPS.get(AgentKind(self.new_task.agent)))
-        asyncio.get_running_loop().call_soon(self.ready.set)
-        return info
+        return Reply(self._session_info(with_id=True, caps=LIVE_CAPS.get(AgentKind(self.new_task.agent))), then=self._opened)
 
     async def _prompt(self, params: dict) -> dict:
         text = self._text(params)
@@ -248,6 +256,7 @@ class Bridge:
         task_id = r.json()["tasks"][0]["id"]
         session_id = self.session_id
         await self._attach(task_id, history=False)
+        self.ready.set()
         self.session_id = session_id
         await self._say(f"Started AIDLC task {task_id}. `aidlc attach {task_id}` follows it in a terminal.\n\n")
         return 1
@@ -266,7 +275,11 @@ class Bridge:
         if not done.done():
             done.cancel()
             raise AcpError(REFUSED, self.failed or "the session socket closed before it caught up")
-        asyncio.get_running_loop().call_soon(self.ready.set)
+
+    def _opened(self) -> None:
+        self.peer.send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": self.session_id, "update": {
+            "sessionUpdate": "available_commands_update", "availableCommands": COMMANDS}}})
+        self.ready.set()
 
     async def _detach(self) -> None:
         if self.client is not None:
@@ -402,9 +415,6 @@ class Bridge:
             info["modes"] = {"currentModeId": mode, "availableModes": [
                 {"id": m, "name": m.capitalize(), "description": MODE_TEXT[m]} for m in MODES if m in caps.modes]}
             info["configOptions"] = self._config_options(caps)
-        asyncio.get_running_loop().call_soon(
-            lambda: asyncio.ensure_future(self.peer.notify("session/update", {"sessionId": self.session_id, "update": {
-                "sessionUpdate": "available_commands_update", "availableCommands": COMMANDS}})))
         return info
 
     def _config_options(self, caps: LiveCaps | None = None) -> list[dict]:
