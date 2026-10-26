@@ -12,6 +12,7 @@ import contextlib
 import difflib
 import shutil
 import sys
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -411,9 +412,9 @@ class PlainOut:
             self.open, self.newlines = None, 0
 
 
-async def stdin_lines() -> asyncio.Queue[str | None]:
-    """stdin as a queue of lines; None at EOF."""
-    queue: asyncio.Queue[str | None] = asyncio.Queue()
+async def stdin_lines() -> AsyncIterator[str]:
+    """stdin's lines until EOF. The pipe's reader lives in this generator's frame: StreamReaderProtocol holds it
+    only weakly, so a reader left to a task nobody references is collected with that task."""
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
     try:
@@ -421,21 +422,19 @@ async def stdin_lines() -> asyncio.Queue[str | None]:
     except ValueError:  # a regular file: read it in a thread that never blocks exit
         import threading
 
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+
         def pump() -> None:
             for line in sys.stdin:
                 loop.call_soon_threadsafe(queue.put_nowait, line)
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
         threading.Thread(target=pump, daemon=True).start()
-        return queue
-
-    async def pump_async() -> None:
-        while line := await reader.readline():
-            queue.put_nowait(line.decode(errors="replace"))
-        queue.put_nowait(None)
-
-    asyncio.ensure_future(pump_async())
-    return queue
+        while (line := await queue.get()) is not None:
+            yield line
+        return
+    while line := await reader.readline():
+        yield line.decode(errors="replace")
 
 
 async def run_plain(client: LiveClient, watch: bool) -> int:
@@ -460,9 +459,8 @@ async def run_plain(client: LiveClient, watch: bool) -> int:
                 done.set()
 
     async def read() -> None:
-        lines = await stdin_lines()
         await synced.wait()
-        while (line := await lines.get()) is not None:
+        async for line in stdin_lines():
             action = parse_line(line, bool(client.transcript.pending))
             if isinstance(action, str):
                 out.line(action)

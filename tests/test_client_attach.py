@@ -216,10 +216,11 @@ async def test_a_reconnect_resubscribes_with_the_cursor_and_shows_the_pending_pr
                                                                                            api, rec):
     async with world(api_pool, gateway, database, api, rec) as (r, proxy), cli(proxy.url, "attach", r.task_id, "--plain") as c:
         await ask(r)
+        await c.until("press 1-3")
         await r.emit("agent.text", stream="m:1", offset=0, text="Before the drop.")
         await c.until("Before the drop.")
         proxy.cut()
-        await c.until("reconnected", timeout=45)
+        await c.until("reconnected")
         await r.emit("agent.text", stream="m:1", offset=16, text=" After it.")
         out = await c.until("press 1-3", count=2)
         await c.until("After it.")
@@ -252,6 +253,25 @@ async def test_a_bad_token_ends_attach_with_the_reason(api_pool, gateway, databa
             stderr=asyncio.subprocess.PIPE)
         _, err = await asyncio.wait_for(proc.communicate(), 15)
     assert proc.returncode == 1 and "refused the token" in err.decode(), err.decode()
+
+
+async def test_stdin_lines_survive_a_garbage_collection():
+    script = ("import asyncio, gc\n"
+              "from aidlc.client.attach import stdin_lines\n"
+              "async def main():\n"
+              "    lines = stdin_lines()\n"
+              "    first = await anext(lines)\n"
+              "    gc.collect()\n"
+              "    print(first.strip(), (await asyncio.wait_for(anext(lines), 5)).strip())\n"
+              "asyncio.run(main())\n")
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", script, stdin=asyncio.subprocess.PIPE,
+                                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    proc.stdin.write(b"1\n")
+    await proc.stdin.drain()
+    await asyncio.sleep(0.5)
+    proc.stdin.write(b"2\n")
+    out, err = await asyncio.wait_for(proc.communicate(), 10)
+    assert out.decode().strip() == "1 2", err.decode()
 
 
 def test_a_bare_number_answers_a_prompt_and_is_never_sent_as_a_turn():
