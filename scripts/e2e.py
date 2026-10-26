@@ -464,7 +464,6 @@ def s_agents() -> None:
                   show[:300])
         finally:
             await c.close()
-            await cancel(tid)
 
     async def all_ask() -> None:
         await asyncio.gather(*(asks(a) for a in agents))
@@ -787,10 +786,27 @@ def live_task(key: str, instruction: str, mode: str | None = None, permission_ti
     return body
 
 
+LIVE_TASKS: list[str] = []  # every task post_live started; the scenario loop cancels what a scenario leaves live
+
+
 def post_live(body: dict) -> str:
     r = post_run([body])
     assert r.status_code == 201, r.text
-    return r.json()["tasks"][0]["id"]
+    LIVE_TASKS.append(r.json()["tasks"][0]["id"])
+    return LIVE_TASKS[-1]
+
+
+def cancel_all(task_ids: list[str]) -> None:
+    """A live session left idle keeps llm-gateway scaled up for its idle_timeout_s, and gateway_idle fails on it.
+    Cancelling a finished task changes nothing."""
+    for tid in task_ids:
+        try:
+            r = httpx.post(f"{API}/v1/tasks/{tid}/cancel", headers=HEADERS, timeout=10)
+            ok, detail = r.status_code in (200, 202), r.text[:200]
+        except httpx.HTTPError as exc:
+            ok, detail = False, repr(exc)
+        if not ok:
+            check(False, f"cancel the scenario's task {tid}", detail)
 
 
 def is_event(f: dict, name: str, turn_no: int | None = None, **data) -> bool:
@@ -906,11 +922,6 @@ async def wait_idle(task_id: str, turns: int, timeout: float = 180) -> dict:
                                     and t["turns"][turns - 1]["state"] not in ("pending", "running")))[task_id]
 
 
-async def cancel(task_id: str) -> None:
-    async with httpx.AsyncClient(timeout=10) as http:
-        await http.post(f"{API}/v1/tasks/{task_id}/cancel", headers=HEADERS)
-
-
 async def _live_stream() -> None:
     tid = post_live(live_task("live-stream", "Say hello."))
     await wait_idle(tid, 1)
@@ -954,7 +965,6 @@ async def _live_stream() -> None:
             check(r.status_code == 202, f"live stream: POST /turns queued turn {n}", r.text[:200])
             await finished(c, n)
     await c.close()
-    await cancel(tid)
 
 
 def datetime_of(ts: str) -> float:
@@ -1047,7 +1057,6 @@ async def _live_permission() -> None:
         await answer_when_asked(c, n)
         await finished(c, n)
     await c.close()
-    await cancel(tid)
 
 
 def s_live_permission() -> None:
@@ -1080,7 +1089,6 @@ async def _live_interrupt() -> None:
     refs = await asyncio.to_thread(psql, f"SELECT DISTINCT report->>'agent_session_ref' FROM turn_run WHERE task_id = '{tid}'")
     check(len(refs) == 1 and refs[0], "live interrupt: every turn ran in the same agent session", refs)
     await c.close()
-    await cancel(tid)
 
 
 def s_live_interrupt() -> None:
@@ -1108,7 +1116,6 @@ async def _live_stuck() -> None:
     done = await finished(c, 3)
     check(done["data"]["status"] == "succeeded", "live stuck: the session continues and the next turn succeeds", done["data"])
     await c.close()
-    await cancel(tid)
 
 
 def s_live_stuck() -> None:
@@ -1135,7 +1142,6 @@ async def _live_steer() -> None:
     idle = await c.command({"kind": "send", "text": "too late", "dispatch": "steer"})
     check(not idle["ok"] and idle["error"] == "not_running", "live steer: a steer with nothing running is refused not_running", idle)
     await c.close()
-    await cancel(tid)
 
 
 def s_live_steer() -> None:
@@ -1167,7 +1173,6 @@ async def _live_settings() -> None:
           "live settings: the snapshot shows plan desired and applied", (snap["settings"], snap["settings_rev"],
                                                                          snap["settings_applied_rev"]))
     await c.close()
-    await cancel(tid)
 
 
 def s_live_settings() -> None:
@@ -1215,7 +1220,6 @@ async def _live_driver() -> None:
             await ws.close()
     for c in (alice, bob, carol):
         await c.close()
-    await cancel(tid)
 
 
 def s_live_driver() -> None:
@@ -1256,7 +1260,6 @@ async def _live_cp_restart() -> None:
     v = get_task(tid)
     check(v["attempt"] == 1, "live cp restart: the same attempt carried on", v["attempt"])
     await c.close()
-    await cancel(tid)
 
 
 def s_live_cp_restart() -> None:
@@ -1287,7 +1290,6 @@ async def _live_lost() -> None:
     done = await c.until(lambda f: is_event(f, "turn.finished", 2) and f["attempt"] == 2, 60)
     check(done["data"]["status"] == "succeeded", "live lost: the re-run turn succeeds in attempt 2", done["data"])
     await c.close()
-    await cancel(tid)
 
 
 def s_live_lost() -> None:
@@ -1318,7 +1320,6 @@ async def _live_timeout() -> None:
     done = await finished(c, 1)
     check(done["data"]["status"] == "succeeded", "live timeout: the turn finishes", done["data"])
     await c.close()
-    await cancel(tid)
 
 
 def s_live_timeout() -> None:
@@ -1354,7 +1355,6 @@ async def _live_leaks() -> None:
         check(not any(n in text for n in SECRET_NEEDLES), f"live leaks: the split secret appears in no {name}",
               [n for n in SECRET_NEEDLES if n in text])
     await c.close()
-    await cancel(tid)
 
 
 def s_live_leaks() -> None:
@@ -1418,7 +1418,6 @@ async def _live_local_client() -> None:
     await wait_idle(tid, 2)
     show = await asyncio.to_thread(turn_commit, tid, 2)
     check(f"+++ b/{module(tid, 2)}" in show, "local client: the file allowed from aidlc attach is in the turn's commit", show[:300])
-    await cancel(tid)
 
 
 def s_live_local_client() -> None:
@@ -1510,7 +1509,6 @@ async def _live_acp_bridge() -> None:
     await wait_idle(tid, 3)
     show = await asyncio.to_thread(turn_commit, tid, 3)
     check(f"+++ b/{module(tid, 3)}" in show, "acp bridge: the file the editor allowed is in the turn's commit", show[:300])
-    await cancel(tid)
 
 
 def s_live_acp_bridge() -> None:
@@ -1538,10 +1536,13 @@ SCENARIOS = {
 if __name__ == "__main__":
     for name in sys.argv[1:] or SCENARIOS:
         print(f"--- {name}", flush=True)
+        started = len(LIVE_TASKS)
         try:
             SCENARIOS[name]()
         except Exception as exc:  # a crashed scenario is a failure, keep running the others
             check(False, f"{name}: scenario raised", repr(exc))
+        finally:
+            cancel_all(LIVE_TASKS[started:])
     print_timings()
     print(f"\n{len(failures)} failed" if failures else "\nall checks passed")
     sys.exit(1 if failures else 0)
