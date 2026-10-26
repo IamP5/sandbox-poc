@@ -14,7 +14,7 @@ import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, OutcomeDigest, Wire
+from aidlc.contracts import LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app
 from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
@@ -296,7 +296,8 @@ async def test_task_view_for_a_fresh_interactive_task(api):
     assert task["interactive"] is True and task["state"] == "queued" and task["attempt"] is None
     assert task["cancelling"] is False and task["closing"] is False and task["finished_at"] is None
     assert [(t["turn_no"], t["actor"], t["state"], t["published_sha"]) for t in task["turns"]] == [(1, "app", "pending", None)]
-    assert task["caps"] == {"follow_up": True, "terminal": False}
+    assert {k: v for k, v in task["caps"].items() if k != "live"} == {"follow_up": True, "terminal": False}
+    assert LiveCaps.model_validate(task["caps"]["live"]) == LIVE_CAPS[AgentKind.STUB] and task["needs"] is None
     assert task["terminal"] == {"available": False, "controller": None}
     assert task["branch"] is None and task["result"] is None
 
@@ -341,7 +342,7 @@ async def test_succeeded_task_exposes_a_result(deps, api, rec, ingest):
     view = await get_task(api, task["id"])
     assert view["state"] == "succeeded" and view["finished_at"] is not None
     assert view["result"] == {"branch": f"aidlc/{task['id']}", "head_sha": "1" * 40, "summary": "did it", "verification_passed": None}
-    assert view["caps"] == {"follow_up": False, "terminal": False}
+    assert (view["caps"]["follow_up"], view["caps"]["terminal"]) == (False, False)
 
 
 async def test_run_state_is_derived_from_its_tasks(api, rec):
@@ -380,7 +381,7 @@ async def test_follow_up_turn_is_accepted_and_replays(api):
     replay = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t2"})
     assert replay.status_code == 202 and replay.json()["turn_no"] == 2
     assert len((await get_task(api, task["id"]))["turns"]) == 2
-    third = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t3"})
+    third = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t3", "X-Actor": "ana"})
     assert third.json()["turn_no"] == 3
 
 

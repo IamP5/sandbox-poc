@@ -19,7 +19,7 @@ import os
 import signal
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 import uvicorn
@@ -38,6 +38,7 @@ from aidlc.contracts import (
     FinalReport,
     LINK_PATH,
     GatewayHealth,
+    LiveCaps,
     Purpose,
     Storage,
     SubscriptionProfile,
@@ -62,7 +63,6 @@ from aidlc.dispatch.store import (
     ApiStore,
     AttemptGone,
     IdempotencyMismatch,
-    Refused,
     ReportFrozen,
     RunRecord,
     TaskRecord,
@@ -72,6 +72,7 @@ from aidlc.dispatch.store import (
     listen_forever,
 )
 from aidlc.grant import AttemptGrant, GrantError, verify
+from aidlc.live_protocol import DENIAL_STATUS, Command, CommandFrame, Receipt, Send
 from aidlc.seats import Refusal, SeatState, SeatStatus, TenantSubscription, refuse_deposit, refuse_start
 
 log = logging.getLogger(__name__)
@@ -134,6 +135,7 @@ class TerminalView(BaseModel):
 class Caps(BaseModel):
     follow_up: bool
     terminal: bool
+    live: LiveCaps | None  # what the live agent can do; None = this session runs turn by turn
 
 
 class ResultView(BaseModel):
@@ -164,6 +166,7 @@ class TaskView(BaseModel):
     caps: Caps
     result: ResultView | None
     blocker: Blocker | None  # what only the owner, or time, can fix: wait for resets_at, sign in again, or resume
+    needs: Literal["answer"] | None  # the agent waits on a person's answer
 
 
 class TenantSubscriptionView(BaseModel):
@@ -239,9 +242,10 @@ def task_view(t: TaskRecord) -> TaskView:
                         verification_passed=u.verification_passed) for u in t.turns],
         terminal=TerminalView(available=t.attempt_live and live, controller=t.controller),
         caps=Caps(follow_up=t.interactive and live and t.close_requested_at is None and t.cancel_requested_at is None,
-                  terminal=t.attempt_live and live),
+                  terminal=t.attempt_live and live, live=t.live_caps),
         result=result,
         blocker=t.blocker,
+        needs=t.needs,
     )
 
 
@@ -541,23 +545,45 @@ def build_public_app(deps: Deps) -> FastAPI:
         tenant = await tenant_of(request)
         return respond(task_view(await task_or_404(tenant, task_id)), 200)
 
+    async def submit(tenant: Tenant, task_id: str, actor: Actor, client_id: str | None, command_id: str,
+                     cmd: Command) -> Receipt:
+        try:
+            return await store.submit(tenant.id, task_id, actor, client_id, command_id, cmd, datetime.now(UTC))
+        except UnknownTask:
+            raise HTTPException(404, "task not found") from None
+
+    def refusal(receipt: Receipt) -> JSONResponse:
+        return JSONResponse({"error": receipt.error, "detail": receipt.detail, "receipt": receipt.model_dump(mode="json")},
+                            status_code=DENIAL_STATUS[receipt.error])
+
+    @app.post("/v1/tasks/{task_id}/commands")
+    async def command(task_id: str, request: Request) -> JSONResponse:
+        """One CommandFrame's {id, cmd} over HTTP, for backends without a socket. 202 with the Receipt, or the
+        refusal's status with it."""
+        tenant, actor = await caller(request)
+        try:
+            frame = CommandFrame.model_validate({**(await request.json()), "type": "command"})
+        except ValueError as exc:
+            return _invalid(exc)
+        receipt = await submit(tenant, task_id, actor, None, frame.id, frame.cmd)
+        return refusal(receipt) if not receipt.ok else respond(receipt, 202)
+
     @app.post("/v1/tasks/{task_id}/turns")
     async def add_turn(task_id: str, request: Request) -> JSONResponse:
+        """The app's follow-up call, kept: a send with dispatch queue or interrupt, its Idempotency-Key as the
+        command id."""
         tenant, actor = await caller(request)
         key = idempotency_key(request)
         try:
             body = TurnRequest.model_validate(await request.json())
         except ValueError as exc:
             return _invalid(exc)
-        await authorized(tenant, task_id, actor, Act.INTERRUPT if body.interrupt else Act.FOLLOW_UP)
-        try:
-            turn_no = await store.add_turn(tenant.id, task_id, body.instruction, actor.id, body.interrupt, key)
-        except UnknownTask:
-            raise HTTPException(404, "task not found") from None
-        except Refused as exc:
-            raise HTTPException(409, str(exc)) from None
+        cmd = Send(text=body.instruction, dispatch="interrupt" if body.interrupt else "queue")
+        receipt = await submit(tenant, task_id, actor, None, key, cmd)
+        if not receipt.ok:
+            return refusal(receipt)
         view = task_view(await task_or_404(tenant, task_id))
-        return JSONResponse({"turn_no": turn_no, "task": view.model_dump(mode="json")}, status_code=202)
+        return JSONResponse({"turn_no": receipt.turn_no, "task": view.model_dump(mode="json")}, status_code=202)
 
     @app.post("/v1/tasks/{task_id}/resume")
     async def resume_task(task_id: str, request: Request) -> JSONResponse:

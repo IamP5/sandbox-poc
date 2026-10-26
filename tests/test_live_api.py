@@ -11,7 +11,9 @@ import websockets
 from live_kit import LinkRunner, event, serving, upgrade_status
 from test_api import (  # noqa: F401 - fixtures
     ACME,
+    MATE,
     OTHER_PRIVATE,
+    OWNER,
     PUBLIC,
     admin,
     api,
@@ -25,6 +27,7 @@ from test_api import (  # noqa: F401 - fixtures
     listening,
     new_task,
     rec,
+    sub_task,
     turn_report,
 )
 
@@ -289,3 +292,137 @@ def test_a_delta_too_long_for_one_notify_splits_at_advancing_offsets():
     assert "".join(p.text for p in pieces) == text
     assert [p.offset for p in pieces] == [100 + sum(len(q.text) for q in pieces[:i]) for i in range(len(pieces))]
 
+
+
+# --------------------------------------------------------------------------- commands: POST /commands and the one path
+
+ANA = {"X-Actor": "ana"}
+BEN = {"X-Actor": "ben"}
+PERMISSION = dict(kind="permission", title="Edit app.py", tool_call_id="tc1", tool_kind="edit", rule_prefix="Edit",
+                  options=[{"option_id": "ok1", "kind": "allow_once", "label": "Allow"},
+                           {"option_id": "okA", "kind": "allow_always", "label": "Always"},
+                           {"option_id": "no1", "kind": "reject_once", "label": "Reject"}])
+
+
+async def command(api, task_id: str, cmd: dict, who: dict = ANA, command_id: str | None = None):
+    body = {"id": command_id or f"c-{asyncio.get_running_loop().time()}", "cmd": cmd}
+    return await api.post(f"/v1/tasks/{task_id}/commands", json=body, headers={**ACME, **who})
+
+
+async def running_with_a_request(runner: LinkRunner, request_id: str = "r-1") -> None:
+    assert (await runner.directives()).turn.turn_no == 1
+    await runner.events(event(0, "request.opened", request_id=request_id, **PERMISSION))
+
+
+async def test_a_command_resent_with_its_id_returns_the_same_receipt_and_writes_once(api, admin):
+    task = await new_task(api)
+    first = await command(api, task["id"], {"kind": "send", "text": "add refunds"}, command_id="01K1")
+    assert first.status_code == 202
+    assert first.json() == {"type": "receipt", "id": "01K1", "ok": True, "error": None, "detail": "", "turn_no": 2}
+    again = await command(api, task["id"], {"kind": "send", "text": "add refunds"}, command_id="01K1")
+    assert again.json() == first.json()
+    assert await admin.fetchval("SELECT count(*) FROM turn WHERE task_id = $1", task["id"]) == 2
+    assert await admin.fetchval("SELECT count(*) FROM live_command") == 1
+
+
+async def test_a_second_person_is_not_the_driver_until_they_take_control(api, admin):
+    task = await new_task(api)
+    assert (await command(api, task["id"], {"kind": "send", "text": "one"}, ANA)).status_code == 202
+    refused = await command(api, task["id"], {"kind": "send", "text": "two"}, BEN)
+    assert refused.status_code == 409 and refused.json()["error"] == "not_driver"
+    assert (await command(api, task["id"], {"kind": "take_control"}, BEN)).status_code == 202
+    assert await admin.fetchval("SELECT actor FROM driver_lease") == "ben"
+    assert (await command(api, task["id"], {"kind": "send", "text": "two"}, BEN)).json()["turn_no"] == 3
+    assert (await command(api, task["id"], {"kind": "send", "text": "three"}, ANA)).json()["error"] == "not_driver"
+    audit = await admin.fetch("SELECT actor, kind, receipt FROM live_command ORDER BY received_at")
+    assert [(r["actor"], r["kind"], json.loads(r["receipt"])["ok"]) for r in audit] == [
+        ("ana", "send", True), ("ben", "send", False), ("ben", "take_control", True), ("ben", "send", True),
+        ("ana", "send", False)]
+
+
+async def test_a_released_lease_goes_to_the_next_sender(api, admin):
+    task = await new_task(api)
+    await command(api, task["id"], {"kind": "send", "text": "one"}, ANA)
+    assert (await command(api, task["id"], {"kind": "release"}, BEN)).status_code == 202, "a watcher's release is a no-op"
+    assert await admin.fetchval("SELECT actor FROM driver_lease") == "ana"
+    assert (await command(api, task["id"], {"kind": "release"}, ANA)).status_code == 202
+    assert await admin.fetchval("SELECT count(*) FROM driver_lease") == 0
+    assert (await command(api, task["id"], {"kind": "send", "text": "two"}, BEN)).status_code == 202
+
+
+async def test_on_a_subscription_task_only_the_owner_drives(api, admin):
+    task = await sub_task(api, admin)
+    teammate = await command(api, task["id"], {"kind": "send", "text": "x"}, MATE)
+    assert teammate.status_code == 403 and teammate.json()["error"] == "not_owner"
+    assert (await command(api, task["id"], {"kind": "take_control"}, MATE)).json()["error"] == "not_owner"
+    assert (await command(api, task["id"], {"kind": "configure", "mode": "plan"}, MATE)).json()["error"] == "not_owner"
+    assert (await command(api, task["id"], {"kind": "send", "text": "x"}, OWNER)).status_code == 202
+
+
+async def test_a_batch_task_takes_no_command_and_a_bad_body_is_422(api):
+    batch = await new_task(api, interactive=False)
+    assert (await command(api, batch["id"], {"kind": "send", "text": "x"})).json()["error"] == "batch"
+    task = await new_task(api, key="other")
+    assert (await command(api, task["id"], {"kind": "sneeze"})).status_code == 422
+    assert (await api.post(f"/v1/tasks/{task['id']}/commands", json={"cmd": {"kind": "interrupt"}}, headers=ACME)).status_code == 422
+    assert (await command(api, "nope", {"kind": "interrupt"})).status_code == 404
+
+
+async def test_an_answer_reaches_the_runner_and_a_second_answer_is_refused(api_pool, gateway, database, api, rec, admin):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+        await running_with_a_request(runner)
+        assert (await get_task(api, task["id"]))["needs"] == "answer"
+        answered = await command(api, task["id"], {"kind": "answer", "request_id": "r-1", "decision": "allow_always"},
+                                 command_id="a-1")
+        assert answered.status_code == 202
+        while not (pushed := await runner.directives()).answers:
+            pass
+        assert [(a.answer_id, a.request_id, a.decision, a.option_id, a.actor) for a in pushed.answers] == [
+            ("a-1", "r-1", "allow_always", "okA", "ana")]
+        assert [(r.tool_kind, r.title_prefix) for r in pushed.rules] == [("edit", "Edit")]
+        assert (await get_task(api, task["id"]))["needs"] is None
+        late = await command(api, task["id"], {"kind": "answer", "request_id": "r-1", "option_id": "no1"})
+        assert late.status_code == 409 and late.json()["error"] == "already_answered"
+        await runner.events(event(1, "request.resolved", request_id="r-1", outcome="allowed", option_id="okA", by="person",
+                                  answer_id="a-1", actor="ana"))
+        while (await runner.directives()).answers:
+            pass
+    unknown = await command(api, task["id"], {"kind": "answer", "request_id": "r-9", "decision": "deny"})
+    assert unknown.status_code == 404 and unknown.json()["error"] == "unknown_request"
+
+
+async def test_a_steer_joins_the_running_turn_and_a_bare_interrupt_stops_it(api_pool, gateway, database, api, rec):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    idle = await command(api, task["id"], {"kind": "send", "text": "faster", "dispatch": "steer"})
+    assert idle.json()["error"] == "not_running"
+    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+        await runner.directives()
+        steer = await command(api, task["id"], {"kind": "send", "text": "use decimals", "dispatch": "steer"}, command_id="s-1")
+        assert steer.json()["turn_no"] == 1
+        while not (pushed := await runner.directives()).steers:
+            pass
+        assert [(s.steer_id, s.turn_no, s.text, s.actor) for s in pushed.steers] == [("s-1", 1, "use decimals", "ana")]
+        await runner.events(event(0, "user.message", source="steer", steer_id="s-1", actor="ana", text="use decimals"))
+        while (await runner.directives()).steers:
+            pass
+        stop = await command(api, task["id"], {"kind": "interrupt", "turn_no": 1})
+        assert stop.json()["ok"] is True
+        assert (await next_turn(runner)).model_dump() == {"kind": "interrupt", "turn_no": 1}
+        assert (await command(api, task["id"], {"kind": "interrupt", "turn_no": 2})).json()["error"] == "not_running"
+
+
+async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, gateway, database, api, rec, admin):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+        assert (await runner.directives()).settings.rev == 0
+        assert (await command(api, task["id"], {"kind": "configure", "mode": "plan"})).status_code == 202
+        while (pushed := await runner.directives()).settings.rev == 0:
+            pass
+        assert (pushed.settings.rev, pushed.settings.settings.mode) == (1, "plan")
+        same = await command(api, task["id"], {"kind": "configure", "mode": "plan"})
+        assert same.status_code == 202
+    assert await admin.fetchval("SELECT settings_rev FROM task") == 1, "configuring what is already set changes nothing"

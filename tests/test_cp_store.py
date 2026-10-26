@@ -27,6 +27,7 @@ from aidlc.contracts import (
     Wait,
 )
 from aidlc.dispatch.domain import (
+    Actor,
     AttemptRef,
     CloseReason,
     Outcome,
@@ -44,13 +45,13 @@ from aidlc.dispatch.store import (
     AttemptGone,
     IdempotencyMismatch,
     ReconcilerStore,
-    Refused,
     ReportFrozen,
     UnknownTask,
     create_pool,
     new_ulid,
     ticket_sha256,
 )
+from aidlc.live_protocol import Receipt, Release, Send
 from aidlc.seats import SeatState
 
 pytest_plugins = ["test_cp_pg"]
@@ -123,6 +124,13 @@ async def loaded(rec: ReconcilerStore, task_id: str):
 
 async def attempt_of(rec: ReconcilerStore, ref: AttemptRef):
     return (await loaded(rec, ref.task_id)).attempts[ref.attempt_no - 1]
+
+
+async def add_turn(api: ApiStore, task_id: str, text: str, actor: str = "ana", interrupt: bool = False, key: str = "k",
+                   tenant: str = "acme") -> Receipt:
+    """A follow-up through the one command path, as POST /turns sends it."""
+    cmd = Send(text=text, dispatch="interrupt" if interrupt else "queue")
+    return await api.submit(tenant, task_id, Actor(actor), None, key, cmd, datetime.now(UTC))
 
 
 async def poll(api: ApiStore, task_id: str, attempt_no: int, current: int | None, ready: bool,
@@ -210,69 +218,65 @@ async def test_existing_run_and_reads_are_tenant_scoped(api):
     assert await api.task("globex", task_id) is None
 
 
-# --------------------------------------------------------------------------- add_turn
+# --------------------------------------------------------------------------- follow-ups through submit
 
 
 async def test_follow_up_turns_are_numbered_from_2_and_carry_instruction_and_actor(api):
     task_id = await make_task(api)
-    assert await api.add_turn("acme", task_id, "second", "ana", False, "k2") == 2
-    assert await api.add_turn("acme", task_id, "third", "bob", True, "k3") == 3
+    assert (await add_turn(api, task_id, "second", "ana", key="k2")).turn_no == 2
+    assert (await api.submit("acme", task_id, Actor("ana"), None, "r", Release(), datetime.now(UTC))).ok
+    assert (await add_turn(api, task_id, "third", "bob", True, key="k3")).turn_no == 3
     turns = (await api.task("acme", task_id)).turns
     assert [(u.turn_no, u.actor, u.instruction) for u in turns] == [(1, "app", "build orders"), (2, "ana", "second"), (3, "bob", "third")]
 
 
 async def test_replayed_turn_key_returns_the_same_turn_and_adds_nothing(api):
     task_id = await make_task(api)
-    first = await api.add_turn("acme", task_id, "second", "ana", False, "k2")
-    assert await api.add_turn("acme", task_id, "second", "ana", False, "k2") == first
+    first = await add_turn(api, task_id, "second", key="k2")
+    assert await add_turn(api, task_id, "second", key="k2") == first
     assert len((await api.task("acme", task_id)).turns) == 2
 
 
 async def test_concurrent_follow_ups_get_distinct_consecutive_numbers(api):
     task_id = await make_task(api)
-    numbers = await asyncio.gather(*(api.add_turn("acme", task_id, f"t{i}", "ana", False, f"k{i}") for i in range(6)))
-    assert sorted(numbers) == [2, 3, 4, 5, 6, 7]
+    receipts = await asyncio.gather(*(add_turn(api, task_id, f"t{i}", key=f"k{i}") for i in range(6)))
+    assert sorted(r.turn_no for r in receipts) == [2, 3, 4, 5, 6, 7]
 
 
 async def test_follow_up_on_another_tenants_task_is_unknown(api):
     task_id = await make_task(api)
     with pytest.raises(UnknownTask):
-        await api.add_turn("globex", task_id, "hi", "eve", False, "k")
+        await add_turn(api, task_id, "hi", "eve", tenant="globex")
 
 
 async def test_batch_tasks_take_no_follow_up(api):
     task_id = await make_task(api, interactive=False)
-    with pytest.raises(Refused):
-        await api.add_turn("acme", task_id, "more", "ana", False, "k")
+    assert (await add_turn(api, task_id, "more")).error == "batch"
 
 
 async def test_follow_up_refused_after_cancel(api):
     task_id = await make_task(api)
     assert await api.request_cancel("acme", task_id=task_id) == 1
-    with pytest.raises(Refused):
-        await api.add_turn("acme", task_id, "more", "ana", False, "k")
+    assert (await add_turn(api, task_id, "more")).error == "refused"
 
 
 async def test_follow_up_refused_after_close_requested(api):
     task_id = await make_task(api)
     assert await api.request_close("acme", task_id)
-    with pytest.raises(Refused):
-        await api.add_turn("acme", task_id, "more", "ana", False, "k")
+    assert (await add_turn(api, task_id, "more")).error == "refused"
 
 
 async def test_follow_up_refused_once_the_attempt_has_a_close_reason(api, rec):
     task_id = await make_task(api)
     ref = await make_attempt(rec, task_id)
     assert await rec.request_close(ref, CloseReason.DEADLINE)
-    with pytest.raises(Refused):
-        await api.add_turn("acme", task_id, "more", "ana", False, "k")
+    assert (await add_turn(api, task_id, "more")).error == "refused"
 
 
 async def test_follow_up_refused_on_a_terminal_task(api, rec):
     task_id = await make_task(api)
     await rec.set_task_phase(task_id, TaskPhase.SUCCEEDED, "")
-    with pytest.raises(Refused):
-        await api.add_turn("acme", task_id, "more", "ana", False, "k")
+    assert (await add_turn(api, task_id, "more")).error == "refused"
 
 
 # --------------------------------------------------------------------------- close vs follow-up
@@ -294,7 +298,7 @@ async def test_idle_close_succeeds_once_the_turn_report_is_done_and_not_before_a
     task_id = await make_task(api)
     ref = await make_attempt(rec, task_id)
     await run_turn(api, ref, "agent_failed")  # any non-infra status is done
-    await api.add_turn("acme", task_id, "again", "ana", False, "k2")
+    await add_turn(api, task_id, "again", key="k2")
     assert await rec.request_close(ref, CloseReason.IDLE) is False
     await run_turn(api, ref)
     assert await rec.request_close(ref, CloseReason.IDLE) is True
@@ -322,17 +326,18 @@ async def test_a_follow_up_racing_an_idle_close_is_accepted_xor_the_close_wins(a
         ref = await make_attempt(rec, task_id, sandbox_id=f"sb-{i}")
         await run_turn(api, ref)
         turn, close = await asyncio.gather(
-            api.add_turn("acme", task_id, "more", "ana", False, "k2"),
+            add_turn(api, task_id, "more", key="k2"),
             rec.request_close(ref, CloseReason.IDLE),
             return_exceptions=True,
         )
         close_reason = (await attempt_of(rec, ref)).close_reason
         turns = (await api.task("acme", task_id)).turns
-        if turn == 2:
+        if turn.ok:
+            assert turn.turn_no == 2
             assert close is False and close_reason is None and len(turns) == 2
             outcomes.add("turn")
         else:
-            assert isinstance(turn, Refused) and close is True and close_reason is CloseReason.IDLE and len(turns) == 1
+            assert turn.error == "refused" and close is True and close_reason is CloseReason.IDLE and len(turns) == 1
             outcomes.add("close")
     assert outcomes <= {"turn", "close"}
 
@@ -547,7 +552,7 @@ async def test_link_waits_when_there_is_nothing_to_run(api, rec):
 async def test_link_hands_out_a_follow_up_after_the_previous_turn_is_reported(api, rec):
     ref = await make_attempt(rec, await make_task(api))
     await run_turn(api, ref)
-    await api.add_turn("acme", ref.task_id, "next please", "ana", False, "k2")
+    await add_turn(api, ref.task_id, "next please", key="k2")
     d = await poll(api, ref.task_id, 1, None, True)
     assert isinstance(d, RunTurn) and (d.turn_no, d.instruction) == (2, "next please")
 
@@ -555,14 +560,14 @@ async def test_link_hands_out_a_follow_up_after_the_previous_turn_is_reported(ap
 async def test_link_does_not_start_turn_2_while_turn_1_runs(api, rec):
     ref = await make_attempt(rec, await make_task(api))
     await poll(api, ref.task_id, 1, None, True)
-    await api.add_turn("acme", ref.task_id, "queued", "ana", False, "k2")
+    await add_turn(api, ref.task_id, "queued", key="k2")
     assert isinstance(await poll(api, ref.task_id, 1, 1, True), Wait)
 
 
 async def test_link_interrupts_the_running_turn_for_a_later_interrupt_turn(api, rec):
     ref = await make_attempt(rec, await make_task(api))
     await poll(api, ref.task_id, 1, None, True)
-    await api.add_turn("acme", ref.task_id, "stop that", "ana", True, "k2")
+    await add_turn(api, ref.task_id, "stop that", interrupt=True, key="k2")
     d = await poll(api, ref.task_id, 1, 1, True)
     assert isinstance(d, Interrupt) and d.turn_no == 1
 
@@ -580,7 +585,7 @@ async def test_a_retry_attempt_re_runs_an_infra_turn_with_history_of_finished_tu
     task_id = await make_task(api)
     first = await make_attempt(rec, task_id)
     await run_turn(api, first)
-    await api.add_turn("acme", task_id, "second", "ana", False, "k2")
+    await add_turn(api, task_id, "second", key="k2")
     await run_turn(api, first, "infra")
     await rec.finalize(first, Outcome(kind=OutcomeKind.INFRA_FAILED, reason="gateway"))
     second = await make_attempt(rec, task_id, 2, sandbox_id="sb-2", start_sha=SHA)

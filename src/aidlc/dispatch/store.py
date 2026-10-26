@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import asyncpg
 
@@ -31,15 +31,28 @@ from aidlc.contracts import (
     Blocker,
     DirectiveSet,
     FinalReport,
+    LiveCaps,
     LiveSettings,
     RunnerInput,
     TurnReport,
 )
 from aidlc.dispatch.domain import (
+    DRIVER_LEASE_S,
+    Actor,
     AttemptRef,
     AttemptRow,
     AttemptView,
     CloseReason,
+    CommandContext,
+    Denied,
+    DriverLease,
+    DropLease,
+    Effect,
+    InsertAllowRule,
+    InsertAnswer,
+    InsertSteer,
+    InsertTurn,
+    MarkInterrupt,
     OpenRequest,
     Outcome,
     PermissionAnswerRow,
@@ -48,6 +61,8 @@ from aidlc.dispatch.domain import (
     RowEffect,
     SandboxPhase,
     SeatKey,
+    SetLease,
+    SetSettings,
     SettingsApplied,
     SteerDelivered,
     SteerRow,
@@ -57,12 +72,14 @@ from aidlc.dispatch.domain import (
     TerminateReason,
     TurnRow,
     TurnRunRow,
-    accepts_follow_up,
     blocker_of,
     directives_for,
     initial_settings,
     live_policy,
+    needs_of,
+    plan_command,
 )
+from aidlc.live_protocol import AnswerRequest, Command, Receipt
 from aidlc.seats import SeatState, SeatStatus, TenantSubscription
 
 log = logging.getLogger(__name__)
@@ -124,10 +141,6 @@ class UnknownTask(Exception):
     pass
 
 
-class Refused(Exception):
-    """The request is valid but the task's state does not allow it. The message says why."""
-
-
 class AttemptGone(Exception):
     """The attempt is not the task's live attempt any more (ingest answers 410)."""
 
@@ -178,6 +191,8 @@ class TaskRecord:
     turns: list[TurnRecord]
     controller: str | None
     blocker: Blocker | None = None
+    needs: Literal["answer"] | None = None  # the agent waits on a person
+    live_caps: LiveCaps | None = None  # None = turn by turn, with no live agent
 
 
 @dataclass(frozen=True)
@@ -236,8 +251,13 @@ def turn_state(runs: list[dict]) -> tuple[str, dict | None]:
 _TASK_SQL = """
 SELECT t.id, t.run_id, t.key, t.owner, (t.spec->>'interactive')::bool AS interactive, t.phase, t.phase_reason,
        t.cancel_requested_at, t.close_requested_at, t.created_at, t.terminal_at,
-       a.attempt_no, (a.sandbox_id IS NOT NULL AND a.outcome IS NULL) AS attempt_live, a.final_published_sha, a.close_reason,
-       l.actor AS controller,
+       a.attempt_no, (a.sandbox_id IS NOT NULL AND a.outcome IS NULL) AS attempt_live, a.outcome IS NULL AS attempt_live_any,
+       a.final_published_sha, a.close_reason,
+       l.actor AS controller, t.spec,
+       coalesce((SELECT jsonb_agg(to_jsonb(p)) FROM permission_request p WHERE p.task_id = t.id AND p.resolved_at IS NULL),
+                '[]') AS open_requests,
+       coalesce((SELECT jsonb_agg(to_jsonb(w)) FROM permission_answer w JOIN permission_request p USING (task_id, request_id)
+                 WHERE w.task_id = t.id AND p.resolved_at IS NULL), '[]') AS open_answers,
        coalesce((SELECT jsonb_agg(jsonb_build_object(
                    'turn_no', u.turn_no, 'actor', u.actor, 'instruction', u.instruction, 'created_at', u.created_at,
                    'published_sha', u.published_sha,
@@ -256,6 +276,7 @@ LEFT JOIN terminal_lease l ON l.task_id = t.id AND l.lease_until > now()
 
 
 def _task_record(row: asyncpg.Record) -> TaskRecord:
+    spec = _spec(row["spec"])
     turns = []
     runs = [TurnRunRow(turn_no=u["turn_no"], attempt_no=r["attempt_no"], started_at=datetime.fromisoformat(r["started_at"]),
                        report=TurnReport.model_validate(r["report"]) if r["report"] else None)
@@ -276,6 +297,9 @@ def _task_record(row: asyncpg.Record) -> TaskRecord:
         attempt_live=bool(row["attempt_live"]), head_sha=shas[-1] if shas else None, turns=turns,
         controller=row["controller"],
         blocker=blocker_of(CloseReason(row["close_reason"]) if row["close_reason"] else None, runs),
+        needs=needs_of([_request_row(r) for r in row["open_requests"]], [_answer_row(a) for a in row["open_answers"]],
+                       row["attempt_no"] if row["attempt_live_any"] else None),
+        live_caps=spec.agent.live_caps if live_policy(spec) is not None else None,
     )
 
 
@@ -442,41 +466,54 @@ class ApiStore:
         )
         return bool(rows)
 
-    async def add_turn(self, tenant_id: str, task_id: str, instruction: str, actor: str, interrupt: bool, idempotency_key: str) -> int:
-        """Queue a follow-up and return its turn_no. A replayed key returns the original turn.
+    async def submit(self, tenant_id: str, task_id: str, actor: Actor, client_id: str | None, command_id: str,
+                     cmd: Command, now: datetime) -> Receipt:
+        """The one path for a person's command, from the client socket, POST /commands and POST /turns.
 
-        Takes the task row lock, the same lock ReconcilerStore.request_close takes, so a follow-up and a
-        close decision cannot both succeed against a stale view of each other."""
+        Under the task row lock, the same lock ReconcilerStore.request_close takes: a resent command id returns its
+        stored receipt and writes nothing. Otherwise load the CommandContext, run plan_command, apply its effects in
+        order, and store the receipt, accepted or refused, as the audit. Raises UnknownTask."""
         async with self.pool.acquire() as conn, conn.transaction():
             task = await conn.fetchrow(
-                """SELECT spec, phase, cancel_requested_at, close_requested_at FROM task
+                """SELECT spec, phase, cancel_requested_at, close_requested_at, settings, settings_rev FROM task
                    WHERE id = $1 AND tenant_id = $2 FOR UPDATE""",
                 task_id, tenant_id,
             )
             if task is None:
                 raise UnknownTask(task_id)
-            existing = await conn.fetchval(
-                "SELECT turn_no FROM turn WHERE task_id = $1 AND idempotency_key = $2", task_id, idempotency_key
+            stored = await conn.fetchval(
+                "SELECT receipt FROM live_command WHERE task_id = $1 AND command_id = $2", task_id, command_id
             )
-            if existing is not None:
-                return existing
-            closing = await conn.fetchval(
-                """SELECT close_reason IS NOT NULL FROM attempt WHERE task_id = $1
-                   ORDER BY attempt_no DESC LIMIT 1""",
-                task_id,
+            if stored is not None:
+                return Receipt.model_validate(stored)
+            ctx, lease = await _command_context(conn, task_id, task, cmd)
+            planned = plan_command(ctx, actor, cmd, now)
+            if isinstance(planned, Denied):
+                receipt = Receipt(id=command_id, ok=False, error=planned.code, detail=planned.why)
+            else:
+                turn_no = None
+                for effect in planned:
+                    turn_no = await _apply(conn, task_id, command_id, actor.id, effect, lease) or turn_no
+                receipt = Receipt(id=command_id, ok=True, turn_no=turn_no)
+                await conn.execute("SELECT pg_notify('task_changed', $1), pg_notify('attempt_inbox', $1)", task_id)
+            await conn.execute(
+                """INSERT INTO live_command (task_id, command_id, actor, client_id, kind, receipt)
+                   VALUES ($1, $2, $3, $4, $5, $6)""",
+                task_id, command_id, actor.id, client_id, cmd.kind, receipt.model_dump(mode="json"),
             )
-            why = accepts_follow_up(_spec(task["spec"]), TaskPhase(task["phase"]), task["cancel_requested_at"] is not None,
-                                    task["close_requested_at"] is not None, bool(closing))
-            if why is not None:
-                raise Refused(why)
-            turn_no = await conn.fetchval(
-                """INSERT INTO turn (task_id, turn_no, instruction, actor, interrupt, idempotency_key)
-                   SELECT $1, coalesce(max(turn_no), 0) + 1, $2, $3, $4, $5 FROM turn WHERE task_id = $1
-                   RETURNING turn_no""",
-                task_id, instruction, actor, interrupt, idempotency_key,
-            )
-            await conn.execute("SELECT pg_notify('task_changed', $1), pg_notify('attempt_inbox', $1)", task_id)
-            return turn_no
+            return receipt
+
+    async def driver(self, task_id: str) -> DriverLease | None:
+        row = await self.pool.fetchrow("SELECT actor, lease_until FROM driver_lease WHERE task_id = $1", task_id)
+        return DriverLease(row["actor"], row["lease_until"]) if row else None
+
+    async def renew_driver(self, task_id: str, actor: str) -> None:
+        """A live socket of the holder keeps the lease; it never takes a free one, only a command does."""
+        await self.pool.execute(
+            """UPDATE driver_lease SET lease_until = now() + $3::interval
+               WHERE task_id = $1 AND actor = $2 AND lease_until > now()""",
+            task_id, actor, timedelta(seconds=DRIVER_LEASE_S),
+        )
 
     async def patch(self, tenant_id: str, task_id: str) -> str | None:
         """The newest checkpoint's cumulative patch: the latest final report, else the latest turn report."""
@@ -816,6 +853,96 @@ class ApiStore:
             return len(inserted)
 
 
+async def _command_context(conn: asyncpg.Connection, task_id: str, task: asyncpg.Record,
+                           cmd: Command) -> tuple[CommandContext, DriverLease | None]:
+    latest = await conn.fetchrow(
+        "SELECT attempt_no, outcome IS NULL AS live, close_reason FROM attempt WHERE task_id = $1 ORDER BY attempt_no DESC LIMIT 1",
+        task_id,
+    )
+    live_attempt = latest["attempt_no"] if latest is not None and latest["live"] else None
+    running = await conn.fetchval(
+        "SELECT turn_no FROM turn_run WHERE task_id = $1 AND attempt_no = $2 AND report IS NULL", task_id, live_attempt
+    )
+    lease_row = await conn.fetchrow("SELECT actor, lease_until FROM driver_lease WHERE task_id = $1", task_id)
+    lease = DriverLease(lease_row["actor"], lease_row["lease_until"]) if lease_row else None
+    named = cmd.request_id if isinstance(cmd, AnswerRequest) else None
+    requests = [_request_row(r) for r in await conn.fetch(
+        "SELECT * FROM permission_request WHERE task_id = $1 AND (attempt_no = $2 OR request_id = $3)",
+        task_id, live_attempt, named,
+    )]
+    answers = [_answer_row(r) for r in await conn.fetch(
+        "SELECT * FROM permission_answer WHERE task_id = $1 AND request_id = ANY($2::text[])",
+        task_id, [r.request_id for r in requests],
+    )]
+    ctx = CommandContext(
+        spec=_spec(task["spec"]), phase=TaskPhase(task["phase"]), cancel_requested=task["cancel_requested_at"] is not None,
+        close_requested=task["close_requested_at"] is not None,
+        closing=latest is not None and latest["close_reason"] is not None,
+        settings=LiveSettings.model_validate(task["settings"]), settings_rev=task["settings_rev"], lease=lease,
+        live_attempt=live_attempt, running_turn=running, requests=tuple(requests), answers=tuple(answers),
+    )
+    return ctx, lease
+
+
+async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor: str, effect: Effect,
+                 lease: DriverLease | None) -> int | None:
+    """One planned Effect as SQL. Returns the turn it concerns, for the receipt. The command id is the steer's,
+    the answer's and the new turn's idempotency key."""
+    match effect:
+        case SetLease(actor=holder, until=until):
+            await conn.execute(
+                """INSERT INTO driver_lease (task_id, actor, lease_until) VALUES ($1, $2, $3)
+                   ON CONFLICT (task_id) DO UPDATE SET actor = $2, lease_until = $3""",
+                task_id, holder, until,
+            )
+            if lease is None or lease.actor != holder or lease.until <= datetime.now(UTC):
+                await conn.execute("SELECT pg_notify('driver_lease', $1)", task_id)
+        case DropLease():
+            if await conn.fetchval("DELETE FROM driver_lease WHERE task_id = $1 RETURNING 1", task_id):
+                await conn.execute("SELECT pg_notify('driver_lease', $1)", task_id)
+        case InsertTurn(text=text, interrupt=interrupt):
+            return await conn.fetchval(
+                """INSERT INTO turn (task_id, turn_no, instruction, actor, interrupt, idempotency_key)
+                   SELECT $1, coalesce(max(turn_no), 0) + 1, $2, $3, $4, $5 FROM turn WHERE task_id = $1
+                   RETURNING turn_no""",
+                task_id, text, actor, interrupt, command_id,
+            )
+        case InsertSteer(turn_no=turn_no, text=text):
+            await conn.execute(
+                "INSERT INTO steer (task_id, steer_id, turn_no, text, actor) VALUES ($1, $2, $3, $4, $5)",
+                task_id, command_id, turn_no, text, actor,
+            )
+            return turn_no
+        case MarkInterrupt(turn_no=turn_no):
+            await conn.execute(
+                """UPDATE turn SET interrupt_requested_at = now()
+                   WHERE task_id = $1 AND turn_no = $2 AND interrupt_requested_at IS NULL""",
+                task_id, turn_no,
+            )
+            return turn_no
+        case InsertAnswer():
+            await conn.execute(
+                """INSERT INTO permission_answer (task_id, request_id, attempt_no, answer_id, decision, option_id,
+                     answer_values, reason, actor)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
+                task_id, effect.request_id, effect.attempt_no, command_id, effect.decision, effect.option_id,
+                effect.values, effect.reason, actor,
+            )
+        case InsertAllowRule(rule=rule):
+            await conn.execute(
+                """INSERT INTO allow_rule (task_id, tool_kind, title_prefix, answer_id, actor) VALUES ($1, $2, $3, $4, $5)
+                   ON CONFLICT DO NOTHING""",
+                task_id, rule.tool_kind, rule.title_prefix, command_id, actor,
+            )
+        case SetSettings(settings=settings, rev=rev):
+            if not await conn.fetchval(
+                "UPDATE task SET settings = $2, settings_rev = $3 WHERE id = $1 AND settings_rev = $3 - 1 RETURNING 1",
+                task_id, settings.model_dump(mode="json"), rev,
+            ):
+                raise RuntimeError(f"task {task_id}: settings rev {rev - 1} moved under the row lock")
+    return None
+
+
 async def _project(conn: asyncpg.Connection, task_id: str, attempt_no: int, effect: RowEffect) -> bool:
     """One RowEffect as the conditional write its docstring names. True when a row changed."""
     match effect:
@@ -992,7 +1119,7 @@ class ReconcilerStore:
         )
 
     async def request_close(self, ref: AttemptRef, reason: CloseReason) -> bool:
-        """Set close_reason once, under the task row lock that ApiStore.add_turn also takes.
+        """Set close_reason once, under the task row lock that ApiStore.submit also takes.
 
         An idle close is refused if a turn arrived that has no done report: the snapshot `decide` saw
         was stale. Other reasons close regardless; the API stops accepting turns once they are set."""
