@@ -405,6 +405,7 @@ async def test_a_steer_joins_the_running_turn_and_a_bare_interrupt_stops_it(api_
     assert idle.json()["error"] == "not_running"
     async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
         await runner.directives()
+        await runner.state(current=1)
         steer = await command(api, task["id"], {"kind": "send", "text": "use decimals", "dispatch": "steer"}, command_id="s-1")
         assert steer.json()["turn_no"] == 1
         while not (pushed := await runner.directives()).steers:

@@ -1046,11 +1046,13 @@ def _turn_directive(view: AttemptView, current: int | None, now: datetime) -> tu
     running = next((r for r in mine if r.report is None), None)
     if running is not None:
         turn = next(t for t in turns if t.turn_no == running.turn_no)
+        if current != running.turn_no:
+            # The runner lost it, or never took it: the link keeps only the newest set, so a RunTurn followed at
+            # once by an Interrupt reaches it as the Interrupt alone. Hand it out again; the stop follows once it runs.
+            return _run(spec, turn, turns, runs, mine), None
         later_interrupt = any(t.interrupt and t.turn_no > running.turn_no for t in turns)
         if attempt.close_reason is CloseReason.DEADLINE or later_interrupt or turn.interrupt_requested_at is not None:
             return Interrupt(turn_no=running.turn_no), None
-        if current != running.turn_no:  # the runner lost it (restart, lost response): hand it out again
-            return _run(spec, turn, turns, runs, mine), None
         return None, None
     if attempt.close_reason is not None:
         return Close(reason=attempt.close_reason.value), None

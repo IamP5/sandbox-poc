@@ -408,6 +408,15 @@ def test_directive_interrupts_when_a_later_turn_asks():
     assert _dir(bound(), [turn(1), turn(2, interrupt=True)], [run(1, status=None)], current=1)[0] == Interrupt(turn_no=1)
 
 
+def test_directive_hands_a_turn_out_again_before_interrupting_a_runner_that_never_took_it():
+    turns = [turn(1), turn(2, interrupt=True)]
+    d, handed = _dir(bound(), turns, [run(1, status=None)], current=None)
+    assert isinstance(d, RunTurn) and d.turn_no == 1 and handed is None
+    assert _dir(bound(), turns, [run(1, status=None)], current=1)[0] == Interrupt(turn_no=1)
+    deadline = bound(close_reason=CloseReason.DEADLINE)
+    assert isinstance(_dir(deadline, [turn(1)], [run(1, status=None)], current=None)[0], RunTurn)
+
+
 def test_directive_close_only_after_running_turn_reports():
     closing = bound(close_reason=CloseReason.USER)
     assert _dir(closing, [turn(1)], [run(1, status=None)], current=1)[0] is None
