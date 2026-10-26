@@ -95,21 +95,6 @@ def denied(req: AgentRequest, reason: str = "", option_id: str | None = None) ->
     return Reply("selected", option_id, reason=reason) if option_id else Reply("cancelled", reason=reason)
 
 
-def paused_s(waits: Iterable[tuple[float, float | None, float | None]], started: float, now: float) -> float:
-    """Seconds the turn's clock stood still: domain.turn_deadline's rule, on the runner's monotonic clock.
-    Each wait is (opened, resolved or None while open, its own deadline or None). Overlaps count once."""
-    spans = sorted((max(opened, started), min(t for t in (resolved if resolved is not None else now, deadline)
-                                              if t is not None))
-                   for opened, resolved, deadline in waits)
-    paused, until = 0.0, started
-    for start, end in spans:
-        start = max(start, until)
-        if end > start:
-            paused += end - start
-            until = end
-    return paused
-
-
 @dataclass
 class Pending:
     request_id: str

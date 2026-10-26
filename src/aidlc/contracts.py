@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntEnum, StrEnum
 from types import MappingProxyType
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -388,6 +388,22 @@ LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
     AgentKind.KIRO: _L(modes=frozenset({"auto", "ask"}), steer=False, model_switch=False, questions=False, diffs=False,
                        usage=False, reload=True, deny_reason="none", subscription=True),
 })
+
+
+def paused[T](waits: Iterable[tuple[T, T | None, T | None]], start: T, now: T) -> Any:
+    """How long a turn's clock stood still since `start`: the sum of its waits on a person, each (opened, resolved or
+    None while open, its own deadline or None). An open wait counts up to now, none past its deadline (the runner
+    denies it there) or before `start`, and overlapping waits count once. Any ordered T with a difference: seconds
+    in, seconds out; datetimes in, a timedelta out."""
+    spans = sorted((max(opened, start), min(t for t in (now if resolved is None else resolved, deadline) if t is not None))
+                   for opened, resolved, deadline in waits)
+    total, until = now - now, start
+    for begin, end in spans:
+        begin = max(begin, until)
+        if end > begin:
+            total += end - begin
+            until = end
+    return total
 
 
 class LivePolicy(BaseModel):

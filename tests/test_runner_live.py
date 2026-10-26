@@ -48,6 +48,7 @@ from aidlc.contracts import (
     RunTurn,
     Steer,
     TurnReport,
+    paused,
 )
 from aidlc.dispatch.domain import PermissionRequestRow, TurnRunRow, turn_deadline
 from aidlc.grant import AttemptGrant, new_keypair, sign
@@ -57,7 +58,7 @@ from aidlc.runner.daemon import Config, daemon
 from aidlc.runner.dialects import DIALECTS, SessionContext
 from aidlc.runner.events import Gone
 from aidlc.runner.link import Link, link_url, split_delta
-from aidlc.runner.permissions import AgentRequest, PermissionBroker, Reply, paused_s, verdict
+from aidlc.runner.permissions import AgentRequest, PermissionBroker, Reply, verdict
 from aidlc.runner.seat import CLAUDE_TOKEN, Redactor
 from aidlc.runner.streams import StreamRedactor
 
@@ -432,11 +433,11 @@ waits = st.lists(st.tuples(st.integers(0, 100), st.integers(0, 60), st.one_of(st
 
 
 @given(waits, st.integers(0, 50), st.integers(0, 200))
-def test_the_runner_pauses_its_clock_by_the_control_planes_rule(spans, started, now):
+def test_one_pause_rule_on_the_runners_seconds_and_the_control_planes_datetimes(spans, started, now):
     base = datetime(2026, 10, 26, tzinfo=UTC)
     at = lambda s: base + timedelta(seconds=s)  # noqa: E731
     run = TurnRunRow(turn_no=1, attempt_no=1, started_at=at(started))
-    rows, floats = [], []
+    rows, floats, times = [], [], []
     for i, (opened, waited, resolved_after, timeout) in enumerate(spans):
         resolved = None if resolved_after is None else opened + resolved_after
         if (resolved if resolved is not None else opened) > now or opened > now:
@@ -446,8 +447,10 @@ def test_the_runner_pauses_its_clock_by_the_control_planes_rule(spans, started, 
                                          resolved_at=at(resolved) if resolved is not None else None))
         floats.append((float(opened), None if resolved is None else float(resolved),
                        None if timeout is None else float(opened + timeout)))
-    want = (turn_deadline(run, rows, 0, at(now)) - at(started)).total_seconds()
-    assert paused_s(floats, float(started), float(now)) == want
+        times.append(tuple(None if x is None else at(x) for x in floats[-1]))
+    want = turn_deadline(run, rows, 0, at(now)) - at(started)
+    assert paused(floats, float(started), float(now)) == want.total_seconds()
+    assert paused(times, at(started), at(now)) == want
 
 
 # --------------------------------------------------------------------------- streaming redaction

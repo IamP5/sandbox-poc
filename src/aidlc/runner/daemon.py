@@ -38,6 +38,7 @@ from aidlc.contracts import (
     TurnReport,
     TurnStatus,
     UserMessage,
+    paused,
 )
 from aidlc.grant import AttemptGrant
 
@@ -59,7 +60,7 @@ from .dialects import DIALECTS, Dialect, SessionContext
 from .driver import drive, killpg
 from .events import Gone, Ingest, IngestFailed
 from .link import Link
-from .permissions import AgentRequest, PermissionBroker, Reply, denied, paused_s
+from .permissions import AgentRequest, PermissionBroker, Reply, denied
 from .seat import CREDENTIAL_DIRS, Redactor, Seat, SeatClient, SeatUnavailable
 from .state import DEFAULT_DIR, runner_state, take_lock, write_state
 from .streams import TextStreams
@@ -517,8 +518,8 @@ class LiveSession(Session):
     def turn_left(self) -> float:
         assert self.broker and self.turn_no is not None
         now = asyncio.get_running_loop().time()
-        paused = paused_s(self.broker.turn_waits(self.turn_no), self.turn_started, now)
-        return self.turn_started + self.turn_timeout_s + paused - now
+        return self.turn_started + self.turn_timeout_s + paused(self.broker.turn_waits(self.turn_no), self.turn_started,
+                                                                now) - now
 
     async def on_request(self, req: AgentRequest) -> Reply:
         if self.turn_no is None or self.broker is None:
