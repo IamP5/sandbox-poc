@@ -202,3 +202,19 @@ async def test_session_new_needs_a_task(api_pool, gateway, database, api, rec):
         assert "name the task" in refused["error"]["message"]
         named = await editor.call("session/new", {"cwd": "/tmp", "mcpServers": [], "_meta": {"aidlc": {"task_id": r.task_id}}})
         assert named["result"]["sessionId"] == r.task_id
+
+
+async def test_set_mode_configures_and_steering_joins_the_running_turn(api_pool, gateway, database, api, rec):
+    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
+        await initialized(editor)
+        await editor.call("session/new", {"cwd": "/tmp", "mcpServers": []})
+        assert "result" in await editor.call("session/set_mode", {"sessionId": r.task_id, "modeId": "plan"})
+        dset = await r.desired(lambda d: d.settings.rev == 1)
+        assert dset.settings.settings.mode == "plan"
+        await r.start(1)
+        steered = await editor.call("_session/steering", {"sessionId": r.task_id, "prompt": text("use decimals")})
+        assert "result" in steered, steered
+        [steer] = (await r.desired(lambda d: bool(d.steers))).steers
+        assert (steer.turn_no, steer.text, steer.actor) == (1, "use decimals", "ana")
+        bad = await editor.call("session/set_mode", {"sessionId": r.task_id, "modeId": "yolo"})
+        assert bad["error"]["code"] == -32602

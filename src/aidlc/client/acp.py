@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from aidlc.contracts import LIVE_CAPS, MODES, AgentKind, AgentToolCall, DiffContent, LiveCaps, TextContent
 from aidlc.live_protocol import AnswerRequest, Configure, InterruptTurn, Release, RequestView, Send, TakeControl
@@ -118,6 +119,8 @@ class Peer:
             self.send({"jsonrpc": "2.0", "id": mid, "result": await self.on_request(method, params)})
         except AcpError as exc:
             self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}})
+        except ValidationError as exc:
+            self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": INVALID_PARAMS, "message": str(exc)[:300]}})
         except Exception as exc:  # one bad call must not take the bridge down
             log.exception("%s failed", method)
             self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}})
