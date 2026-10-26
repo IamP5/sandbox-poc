@@ -86,7 +86,6 @@ TASK_POINTER = "Context files, verify commands and rules for this task are in .a
 class Config:
     grant: str
     ingest_url: str
-    gateway_url: str
     git_url: str
     egress_proxy_url: str | None
     home: Path
@@ -94,7 +93,6 @@ class Config:
     runner_dir: Path
     path: str
     lang: str
-    gateway_wait_s: float = 120
     ingest_retry_s: float = 300
     broker_url: str | None = None  # credential-broker; set only in pools whose profile stores the credential
     broker_ca: str | None = None  # the broker's TLS CA bundle; None = system roots
@@ -107,7 +105,6 @@ class Config:
         return cls(
             grant=env.get(GRANT_ENV, ""),
             ingest_url=env["INGEST_URL"],
-            gateway_url=env["GATEWAY_URL"],
             git_url=env["GIT_URL"],
             egress_proxy_url=env.get("EGRESS_PROXY_URL") or None,
             home=Path(env.get("HOME", "/workspace/home")),
@@ -115,7 +112,6 @@ class Config:
             runner_dir=Path(env.get("AIDLC_RUNNER_DIR", str(DEFAULT_DIR))),
             path=env.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             lang=env.get("LANG", "C.UTF-8"),
-            gateway_wait_s=float(env.get("AIDLC_GATEWAY_WAIT_S", "120")),
             ingest_retry_s=float(env.get("AIDLC_INGEST_RETRY_S", "300")),
             broker_url=env.get("BROKER_URL") or None,
             broker_ca=env.get("BROKER_CA_FILE") or None,
@@ -542,9 +538,8 @@ class LiveSession(Session):
         assert self.inp and self.broker
         if self.driver is None:
             ctx = SessionContext(
-                inp=self.inp, workspace=self.cfg.workspace, home=self.cfg.home, grant=self.cfg.grant,
-                gateway_url=self.cfg.gateway_url, egress_proxy_url=self.cfg.egress_proxy_url, path=self.cfg.path,
-                lang=self.cfg.lang, gateway_wait_s=self.cfg.gateway_wait_s,
+                inp=self.inp, workspace=self.cfg.workspace, home=self.cfg.home,
+                egress_proxy_url=self.cfg.egress_proxy_url, path=self.cfg.path, lang=self.cfg.lang,
                 seat_env=self.seat.env() if self.seat else {})
             driver = AcpDriver(self.dialect, ctx, self.on_update, self.on_request, learn=self.redactor.learn)
             want = self.settings or ApplySettings(rev=-1, settings=LiveSettings(mode=self.broker.mode))
@@ -701,7 +696,7 @@ def clip_patch(patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Pa
 
 
 def open_seat(cfg: Config, inp: RunnerInput, http: httpx.AsyncClient, redactor: Redactor, link: Link) -> Seat | None:
-    """The attempt's seat, or None in gateway mode. A stored credential needs the broker; an unstored one must not
+    """The attempt's seat, or None for the keyless stub. A stored credential needs the broker; an unstored one must not
     have it (its pool has no route there anyway)."""
     sub = inp.agent.subscription
     if sub is None:

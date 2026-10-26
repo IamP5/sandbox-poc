@@ -29,11 +29,11 @@ async def _setup(name: str) -> None:
     db = await asyncpg.connect(ADMIN_DSN.rsplit("/", 1)[0] + f"/{name}")
     try:
         await db.execute(SCHEMA.read_text())
-        for role in ("aidlc_api", "aidlc_reconciler", "aidlc_keda", "aidlc_attach", "aidlc_broker"):
+        for role in ("aidlc_api", "aidlc_reconciler", "aidlc_attach", "aidlc_broker"):
             await db.execute(f"ALTER ROLE {role} PASSWORD 'pw'")
         await db.executemany(
-            """INSERT INTO tenant (id, token_sha256, max_concurrent, max_timeout_s, allow_vendor_keys, terminal_control)
-               VALUES ($1, $2, 2, 14400, $3, $3)""",
+            """INSERT INTO tenant (id, token_sha256, max_concurrent, max_timeout_s, terminal_control)
+               VALUES ($1, $2, 2, 14400, $3)""",
             [(t, hashlib.sha256(tok.encode()).hexdigest(), t == "acme") for t, tok in TOKENS.items()],
         )
     finally:
@@ -52,7 +52,6 @@ def database() -> dict[str, str]:
         "admin": ADMIN_DSN.rsplit("/", 1)[0] + f"/{name}",
         "api": f"postgresql://aidlc_api:pw@{base}/{name}",
         "reconciler": f"postgresql://aidlc_reconciler:pw@{base}/{name}",
-        "keda": f"postgresql://aidlc_keda:pw@{base}/{name}",
         "attach": f"postgresql://aidlc_attach:pw@{base}/{name}",
         "broker": f"postgresql://aidlc_broker:pw@{base}/{name}",
     }

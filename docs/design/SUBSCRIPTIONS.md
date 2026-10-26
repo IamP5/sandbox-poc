@@ -4,7 +4,7 @@ Status: built and verified on kind with fakes (commits `4a25eb6..bb7fd4b`). The 
 
 ## Problem
 
-A developer connects their own Claude, ChatGPT (Codex), GitHub Copilot or Kiro plan once in the AIDLC app. Then the tasks they start run on that plan instead of company API keys. That covers interactive sessions always, and unattended batch tasks where the vendor's terms allow it. Company mode through `llm-gateway` stays as it is.
+A developer connects their own Claude, ChatGPT (Codex), GitHub Copilot or Kiro plan once in the AIDLC app. Then the tasks they start run on that plan instead of company API keys. That covers interactive sessions always, and unattended batch tasks where the vendor's terms allow it. Company mode through `llm-gateway` was kept at first and removed later: every real agent now runs only on its owner's plan, and only the stub runs keyless ([As built](#as-built)).
 
 The vendors' terms decide the shape, and they cut against the platform as built:
 
@@ -27,7 +27,7 @@ DELETE /v1/subscriptions/kiro              # shred our copy, hard-cancel the own
 
 POST /v1/runs   X-Actor: u-17
 {"tasks": [{"key": "orders", "repo": {"name": "demo"}, "instruction": "...", "interactive": true,
-            "agent": {"kind": "claude_code", "auth": "subscription"}}]}   # "auth" defaults to "gateway"
+            "agent": {"kind": "claude_code"}}]}   # "auth" is "subscription" for every real agent, "none" for the stub
 POST /v1/tasks/{id}/resume                 # owner: re-run a blocked turn now (after signing in again, or to retry a limit)
 ```
 
@@ -49,7 +49,7 @@ Identity is an `X-Actor` header carried by an `ActorVerifier` seam. In productio
 | Thing | What it is | Single writer |
 |---|---|---|
 | Owner | `TaskSpec.owner`: the verified actor who created the task, stamped by the API, never taken from a body, kept across retries | API |
-| Auth mode | `AgentSpec.auth`: `gateway` (today) or `subscription` | API (spec) |
+| Auth mode | `AgentSpec.auth`: `subscription`, or `none` for the keyless stub (designed beside a `gateway` mode, since removed) | API (spec) |
 | Route | `AGENTS[kind].route(auth)` gives `(Credential, EgressProfile)`. `Credential` gains `USER_SEAT`. Pool, proxy port, host list and broker reachability all derive from `EGRESS` | `contracts.py` |
 | SubscriptionProfile | per vendor: `connect` (`in_session`, `enroll`, `paste`), `storage` (`none`, `sealed`), `rotates`, `max_live_per_owner`, `artifacts`, `tenant_attestation`, `disclosure_version`. `batch_allowed` is derived from it | `contracts.py` |
 | Seat | `(tenant, owner, agent)`: consent per disclosure version, plus a sealed credential with state `connected`, `expired` or `revoked` and a `generation` fence, for stored vendors only | consent: API. Credential, lease, audit: broker |
@@ -111,13 +111,13 @@ The egress lists are narrowed (graft from A). The proxy needs exact-host and suf
 | read state, events, patch, branch | anyone in the tenant (it's company work product; events are redacted in the sandbox) |
 | revoke a seat, read its audit | owner for their own seat; admin for any seat, without values |
 
-Revoking hard-cancels the owner's live tasks of that agent (graft from A). A graceful close would let a final check-in race the shred. Company-mode tasks keep today's rules.
+Revoking hard-cancels the owner's live tasks of that agent (graft from A). A graceful close would let a final check-in race the shred. The keyless stub runs on no one's plan, so it keeps the tenant-wide rules.
 
-### Network and gateway
+### Network
 
 - **Pools.** Each subscription vendor gets its own pool, label and `egress-proxy` port, rendered from `EGRESS`: `aidlc-runner-anthropic`, `-openai`, `-github`, and the existing `-vendor` for Kiro.
 - **Pool policy.** Each pool's NetworkPolicy allows DNS, git-server, ingest, its own proxy port, and the broker only where the profile says so. The proxy stays CONNECT-only. It cannot read, add or swap a header.
-- **Gateway.** It refuses grants with `auth=subscription`, so a seat never spends company keys. `keda_active_attempts` counts only gateway-mode attempts.
+- **No gateway.** The design kept `llm-gateway` for company keys and had it refuse subscription grants. It has since been removed, with KEDA, so no model traffic passes us at all.
 - **Pool template.** It sets `HTTPS_PROXY`, `NO_PROXY`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, so the owner's shell and the runner's CLI see the same sign-in. Claude subscription runs drop `--bare` (it ignores OAuth) and run with a clean `CLAUDE_CONFIG_DIR`, without our `ANTHROPIC_BASE_URL` or auth token.
 
 ### Compliance switches
@@ -144,7 +144,7 @@ A stub subscription profile (`stub` + `auth=subscription`, `connect=enroll`, `st
 | One person per credential | crypto test: a row moved to another seat fails to decrypt. Broker test: the seat always comes from the grant |
 | Codex single refresher | broker tests: a second checkout is refused while the holder is live, a zombie check-in fails the generation CAS, and an empty-seat deposit takes the lease. The simulator gains seat histories with crashes between rotation and check-in |
 | Blocked, not retried | simulator histories with `[stub:limit]` and `[stub:401]`: attempts never increase, the turn re-hands after `resets_at` and after resume, and a batch deadline ends `failed` with `blocker.kind` |
-| Per-vendor egress | proxy unit test per port. Isolation: the anthropic pool's CONNECT to `api.github.com` is refused, and the gateway is unreachable from subscription pools |
+| Per-vendor egress | proxy unit test per port. Isolation: the anthropic pool's CONNECT to `api.github.com` is refused, and each pool reaches only its own proxy port |
 | Revoke | revoking during a live session cancels it and shreds the sealed row, and the next checkout is 409 |
 
 ## As built
@@ -157,12 +157,13 @@ The build follows the shape above, with the deviations below. Each one has a row
 - **A deposit ticket minted before a revoke still works after it.** The same owner minted it within 5 minutes. Refusing it would need the broker to read the audit, which its role cannot.
 - **`TaskPhase.BLOCKED` is a non-terminal phase.** The task shows `blocked` while the latest attempt holds a blocked turn, and the task view carries the `blocker`. Candidate B's terminal `BLOCKED` is gone.
 - **A sign-in timeout ends the task, in every mode.** The reconciler closes the session with `CloseReason.SIGNIN_TIMEOUT`, and the task ends `failed` with reason `credential_required: ...`. A sandbox waiting for nobody is released. The idle clock does not run while the phase is `awaiting_credential`.
-- **The stub's Claude-shaped mode is a flag.** `AgentSpec.stub_in_session` selects the `STUB_IN_SESSION` profile: `in_session`, storage `none`, an unreadable artifact, and the anthropic pool. A new `AgentKind` would have spread into the gateway's wire tests and the API's agent gate. Running in the anthropic pool proves with a real runner that the pool has no route to the broker.
+- **The stub's Claude-shaped mode is a flag.** `AgentSpec.stub_in_session` selects the `STUB_IN_SESSION` profile: `in_session`, storage `none`, an unreadable artifact, and the anthropic pool. A new `AgentKind` would have spread into every per-agent registry. Running in the anthropic pool proves with a real runner that the pool has no route to the broker.
 - **Proxy ports.** Kiro keeps 3128, anthropic is 3129, openai 3130, and github 3131. The stub pool has no proxy and no internet. `egress-proxy` opens one listener per port from `egress_proxy.listeners()`, and its `PORT` env is gone.
-- **Kiro's allowlist is narrowed for company mode too.** Every Kiro task gets `.kiro.dev` and `q.us-east-1.amazonaws.com`. The old `.amazonaws.com` entry allowed all of S3. A Kiro profile outside us-east-1 is now refused. The Kiro pool keeps its `llm-gateway` route, because company Kiro fetches its key there. In that pool, the gateway refusing subscription grants is the guard.
+- **Kiro's allowlist is narrowed.** Every Kiro task gets `.kiro.dev` and `q.us-east-1.amazonaws.com`. The old `.amazonaws.com` entry allowed all of S3. A Kiro profile outside us-east-1 is now refused.
+- **`llm-gateway` is gone.** Company keys went with it: Claude Code, Codex, Copilot and Kiro run only on a person's plan, `AuthMode` is `subscription` or `none` (the stub alone), and the API refuses a real agent with `none`. The keyless stub runs in `aidlc-runner`, which has no internet at all. KEDA, `provider-keys`, the Kiro vendor-key opt-in and the agent-availability gate went too.
 - **Identity comes from `X-Actor` only.** `POST /turns` and `POST /terminal` no longer take a body `actor`, and a body that sends one gets 422. `trust_actor_header` reads `X-Actor` and `X-Actor-Admin: true`. A request without `X-Actor` is the app actor. dispatch-api logs at start that no OIDC verification exists.
 - **`AttemptGrant.storage`.** The reconciler stamps the profile's storage into the grant. The broker refuses a grant whose storage is not `sealed`, or whose agent is `claude_code`, before it touches the database. Both stub profiles name `agent=stub`, so without the field a `stub_in_session` grant would look servable.
-- **Credential directories stay out of patches in every mode.** The runner adds `.claude/`, `.codex/`, `.copilot/`, `.kiro/` and `.stub/` to the work tree's `.git/info/exclude` for company-mode tasks too. Untracked files there never publish. Tracked files there still do.
+- **Credential directories stay out of patches in every mode.** The runner adds `.claude/`, `.codex/`, `.copilot/`, `.kiro/` and `.stub/` to the work tree's `.git/info/exclude` for the keyless stub too. Untracked files there never publish. Tracked files there still do.
 - **An unset model passes no model flag on a plan.** The profile's default model may not be in the owner's plan, and the plan's own default always is. An explicit `AgentSpec.model` is passed through.
 - **Resume is accepted on any non-terminal task the owner may resume**, not only while the phase is `blocked`. The phase lags the runner's report by a reconciler tick. Ingest re-hands a blocked turn only for a resume newer than the blocked report, so an early resume does nothing.
 - **Deploy files are generated.** `python -m aidlc.egress_render` writes the pools, their NetworkPolicies, the broker's ingress policy and the `egress-proxy` Service from `EGRESS` into `deploy/opensandbox/20-pools.yaml` and `30-egress.yaml`. A test fails on drift, and `up.sh` runs `--check` before it deploys. The broker admits only the pools whose rule allows it. dispatch-api has no route to it, because it revokes in the database.
@@ -195,7 +196,7 @@ Rejected from A:
 
 - **The real credential sits in the sandbox.** The agent, a prompt injection, or the owner at the terminal can read it. We accept this in exchange for no interception and no swapping. It is the owner's own credential, in the owner's own sandbox, with egress to one vendor's hosts, and the paths into events and patches are guarded.
 - **Codex's refresh token lives in one sandbox at a time.** In exchange, the vendor CLI is the only refresher, which is OpenAI's documented CI pattern. If a sandbox dies within about 5 s of a rotation, the next run asks the owner to sign in again.
-- **No unattended Claude mode, and every Claude session needs a sign-in.** The disclosure points large fan-outs to company mode.
+- **No unattended Claude mode, and every Claude session needs a sign-in.** With company keys gone, a large Claude fan-out needs a person signed in to each session. The disclosure says so (version 2026-10-26.2).
 - **More warm pools**, one per vendor. Their `bufferMin` can be 0 or 1. A miss costs seconds, not correctness.
 - **`signed_in` is runner-reported.** A compromised runner can lie, but it holds only its own owner's credential.
 - **Identity rests on the app's verified user.** This is the biggest dependency. A bug there puts one person's plan under another's work.

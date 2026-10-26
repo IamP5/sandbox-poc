@@ -77,13 +77,3 @@ def test_attach_audits_only_input_sizes():
     assert input_counts(json.dumps({"type": "resize", "cols": 80, "rows": 24})) == (0, 0)
     assert input_counts(b"\x00echo hi\r") == (8, 1)
     assert input_counts(b"\x01not stdin") == (0, 0)
-
-
-async def test_agent_gate_reads_deployment_capabilities_not_a_live_gateway(tmp_path):
-    from aidlc.dispatch.api import gateway_capabilities
-
-    f = tmp_path / "capabilities.json"
-    f.write_text('{"ok": true, "upstreams": {"anthropic_messages": true, "openai_responses": false}, "vendor_keys": {"kiro": false}}')
-    health = await gateway_capabilities(str(f))()
-    assert health.upstreams["anthropic_messages"] and not health.upstreams["openai_responses"]
-    assert (await gateway_capabilities(str(tmp_path / "missing.json"))()).ok is False

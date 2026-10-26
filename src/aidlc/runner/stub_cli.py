@@ -1,6 +1,6 @@
-"""The stub's vendor: the gateway call, the deterministic files and the refusals stub_acp makes, and its login.
+"""The stub's vendor: the deterministic files and the refusals stub_acp makes, and its login.
 
-On a subscription the stub never calls the gateway. It reads its own credential file the way a vendor CLI does.
+Keyless, the stub calls no model at all. On a subscription it reads its own credential file the way a vendor CLI does.
 `--subscription sealed` is the enrolled, stored profile (a Codex stand-in); `--subscription none` is the
 in-session, never-stored one (a Claude stand-in) that the owner signs in to at the terminal with `aidlc-stub-login`.
 """
@@ -12,12 +12,9 @@ import json
 import os
 import sys
 import textwrap
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-import httpx
 
 LIMIT_RESET_S = 5
 
@@ -26,29 +23,6 @@ def result(session_id: str, *, is_error: bool, text: str, api_error_status: int 
     return {"type": "result", "subtype": "success", "is_error": is_error, "result": text, "num_turns": 1,
             "total_cost_usd": 0.0, "usage": {"input_tokens": 0, "output_tokens": 0}, "session_id": session_id,
             "api_error_status": api_error_status, "stop_reason": "end_turn"}
-
-
-def call_gateway(prompt: str, model: str, wait_s: float) -> tuple[str | None, int | None]:
-    """(reply text, None) on success; (None, status) on a refused call; (None, None) when unreachable."""
-    base = os.environ.get("ANTHROPIC_BASE_URL", "").rstrip("/")
-    headers = {"Authorization": f"Bearer {os.environ.get('ANTHROPIC_AUTH_TOKEN', '')}",
-               "anthropic-version": "2023-06-01"}
-    body = {"model": model, "max_tokens": 64, "messages": [{"role": "user", "content": prompt[:2000]}]}
-    give_up, delay = time.monotonic() + wait_s, 0.25
-    while True:
-        try:
-            resp = httpx.post(f"{base}/v1/messages", json=body, headers=headers, timeout=30)
-            if resp.status_code == 200:
-                blocks = resp.json().get("content", [])
-                return "".join(b.get("text", "") for b in blocks if b.get("type") == "text"), None
-            if resp.status_code < 500:
-                return None, resp.status_code
-        except httpx.HTTPError:
-            pass
-        if time.monotonic() + delay > give_up:
-            return None, None
-        time.sleep(delay)
-        delay = min(delay * 2, 5.0)
 
 
 def write_private(path: Path, content: str) -> None:

@@ -47,6 +47,22 @@ DISCLOSURES: Mapping[tuple[AgentKind, str], tuple[str, ...]] = MappingProxyType(
         "Use a Claude Team or Enterprise seat where you can, rather than a personal Pro or Max plan.",
         "To revoke: end your sessions here, then sign out of active sessions in your Claude account settings.",
     ),
+    (AgentKind.CLAUDE_CODE, "2026-10-26.2"): (
+        "You sign in with Anthropic's own login in the session terminal, every session. We never receive, store or "
+        "forward your Claude credential.",
+        f"While the session runs, the sign-in lives in your sandbox at ~/.claude/.credentials.json. {_TERMINAL} It is "
+        "deleted with the sandbox.",
+        "Live sessions run Claude Code through Anthropic's Agent SDK on your sign-in, so you can stream, steer and "
+        "answer its prompts. Anthropic may treat this as a third-party harness: it may bill these sessions as extra "
+        "usage instead of drawing on your plan limits, and its terms for Agent SDK products apply to your account.",
+        _ONLY_YOU,
+        _ONE_PLAN,
+        _LIMITS,
+        "There are no unattended Claude runs and no company key to fall back on: every Claude session runs on a "
+        "person's own plan and needs that person to sign in.",
+        "Use a Claude Team or Enterprise seat where you can, rather than a personal Pro or Max plan.",
+        "To revoke: end your sessions here, then sign out of active sessions in your Claude account settings.",
+    ),
     (AgentKind.CODEX, "2026-10-25.1"): (
         "You connect once by running `codex login --device-auth` in an enrollment session. Our credential broker keeps "
         "the resulting auth.json encrypted for your seat alone and hands it only to your own sessions.",

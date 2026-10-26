@@ -118,11 +118,10 @@ def test_per_vendor_shape_matches_the_spec():
     assert EGRESS[stub.egress].pool not in {EGRESS[p.egress].pool for k, p in SUBSCRIPTIONS.items() if k is not AgentKind.STUB}
 
 
-@pytest.mark.parametrize("kind", list(AgentKind))
-def test_gateway_routes_are_unchanged(kind):
-    route = AgentSpec(kind=kind).route
-    expected = ("aidlc-runner-vendor", Credential.VENDOR_KEY) if kind is AgentKind.KIRO else ("aidlc-runner", Credential.GATEWAY_GRANT)
-    assert (route.pool, route.credential) == expected
+def test_the_keyless_stub_runs_offline_with_nothing():
+    route = AgentSpec().route
+    assert (route.pool, route.credential) == ("aidlc-runner", Credential.NONE)
+    assert EGRESS[route.egress].proxy_port is None and not EGRESS[route.egress].broker
 
 
 def test_subscription_routes_use_the_owners_seat_and_the_vendor_pool():
@@ -139,7 +138,7 @@ def test_subscription_routes_use_the_owners_seat_and_the_vendor_pool():
 def test_agent_spec_knobs_belong_to_their_mode():
     assert AgentSpec(kind=AgentKind.COPILOT, auth=AuthMode.SUBSCRIPTION, max_ai_credits=30).max_ai_credits == 30
     for bad in (dict(kind=AgentKind.COPILOT, auth=AuthMode.SUBSCRIPTION, max_ai_credits=29),
-                dict(kind=AgentKind.COPILOT, max_ai_credits=50),
+                dict(kind=AgentKind.STUB, max_ai_credits=50),
                 dict(kind=AgentKind.CODEX, auth=AuthMode.SUBSCRIPTION, max_ai_credits=50),
                 dict(kind=AgentKind.STUB, stub_in_session=True)):
         with pytest.raises(ValidationError):
@@ -176,9 +175,9 @@ def test_admin_may_only_stop_a_subscription_session(act):
 
 
 @pytest.mark.parametrize("act", list(Act))
-def test_gateway_tasks_keep_todays_rules(act):
-    gateway = TaskSpec(key="k", repo=RepoRef(name="demo"), instruction="go", interactive=True)
-    assert authorize(gateway, MATE, act) is None
+def test_anyone_in_the_tenant_acts_on_a_keyless_stub_task(act):
+    keyless = TaskSpec(key="k", repo=RepoRef(name="demo"), instruction="go", interactive=True)
+    assert authorize(keyless, MATE, act) is None
 
 
 def test_seat_revoke_and_audit_are_the_owners_or_an_admins():
@@ -226,7 +225,7 @@ def test_enroll_rules():
         with pytest.raises(ValidationError):
             sub_spec(**bad)
     with pytest.raises(ValidationError):
-        TaskSpec(key="k", instruction="go", purpose=Purpose.ENROLL, interactive=True)  # gateway mode has nothing to enroll
+        TaskSpec(key="k", instruction="go", purpose=Purpose.ENROLL, interactive=True)  # the keyless stub has nothing to enroll
 
 
 # --------------------------------------------------------------------------- seats
@@ -363,8 +362,6 @@ def test_each_profile_renders_a_pool_and_a_policy_that_allow_exactly_its_rule(pr
     policy = network_policy(profile)
     assert meta["name"] == rule.pool and meta["labels"] == policy["spec"]["podSelector"]["matchLabels"]
     expected = {"kube-dns": [53, 53], "git-server": [8080], "dispatch-api": [8081]}
-    if rule.gateway:
-        expected["llm-gateway"] = [8080]
     if rule.proxy_port is not None:
         expected["egress-proxy"] = [rule.proxy_port]
         assert listeners()[rule.proxy_port] == rule.hosts
@@ -379,11 +376,6 @@ def test_pools_labels_and_proxy_ports_are_distinct():
     assert len({pool_meta(p)["labels"]["aidlc.io/egress"] for p in EgressProfile}) == len(rules)
     ports = [r.proxy_port for r in rules if r.proxy_port is not None]
     assert len(set(ports)) == len(ports)
-
-
-def test_subscription_pools_never_reach_the_gateway_except_the_shared_kiro_pool():
-    for kind, profile in SUBSCRIPTIONS.items():
-        assert EGRESS[profile.egress].gateway is (kind is AgentKind.KIRO)
 
 
 def test_deploy_files_match_egress():
@@ -430,12 +422,12 @@ def test_only_the_broker_pools_may_reach_the_broker_and_the_proxy_serves_every_p
 def test_the_reconciler_hands_each_runner_its_own_proxy_port_and_the_broker_only_where_stored():
     from aidlc.dispatch.reconciler import RunnerEnv
 
-    env = RunnerEnv("http://ingest", "http://gw", "http://git").for_first_start
+    env = RunnerEnv("http://ingest", "http://git").for_first_start
     claude_like = env("g", "k", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION, stub_in_session=True).route.rule)
     assert claude_like["EGRESS_PROXY_URL"].endswith(":3129") and "BROKER_URL" not in claude_like
     codex = env("g", "k", AgentSpec(kind=AgentKind.CODEX, auth=AuthMode.SUBSCRIPTION).route.rule)
     assert codex["EGRESS_PROXY_URL"].endswith(":3130") and codex["BROKER_URL"].startswith("https://credential-broker.")
     stub = env("g", "k", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION).route.rule)
     assert "EGRESS_PROXY_URL" not in stub and "BROKER_CA_FILE" in stub
-    company = env("g", "k", AgentSpec(kind=AgentKind.CLAUDE_CODE).route.rule)
-    assert not {"EGRESS_PROXY_URL", "BROKER_URL"} & set(company)
+    keyless = env("g", "k", AgentSpec().route.rule)
+    assert not {"EGRESS_PROXY_URL", "BROKER_URL"} & set(keyless)

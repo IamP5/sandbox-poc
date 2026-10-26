@@ -1,7 +1,7 @@
-"""Per-attempt credentials. The reconciler signs, the gateway and ingest verify.
+"""Per-attempt credentials. The reconciler signs; ingest and credential-broker verify.
 
 Only the reconciler holds the private key. Verifiers hold the public key, so a
-compromised gateway cannot mint grants. A grant is scoped to one attempt, names the
+compromised verifier cannot mint grants. A grant is scoped to one attempt, names the
 sandbox it was minted for (only the bound sandbox ever gets one), and expires shortly
 after the session deadline. In subscription mode it also names the seat, (tenant, owner, agent), which is
 the only seat credential-broker will serve it.
@@ -33,12 +33,10 @@ class AttemptGrant(BaseModel):
     sandbox_id: str
     tenant: str
     owner: str = "app"  # the task owner: the only person whose seat this attempt may check out
-    agent: AgentKind  # the gateway allows only this agent's wire, and its vendor key only if vendor_key
-    auth: AuthMode = AuthMode.GATEWAY  # the gateway refuses a subscription grant: a seat never spends company keys
+    agent: AgentKind
+    auth: AuthMode = AuthMode.NONE
     purpose: Purpose = Purpose.WORK
     storage: Storage | None = None  # subscription only: credential-broker serves SEALED alone (stub_in_session is NONE)
-    vendor_key: bool = False  # the tenant opted in and the agent needs its vendor's own key
-    max_budget_usd: float
     exp: int  # unix seconds
 
 

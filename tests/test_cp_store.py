@@ -91,13 +91,6 @@ def att(attach_pool) -> AttachStore:
 
 
 @pytest.fixture
-async def keda_pool(clean):
-    pool = await create_pool(clean["keda"], min_size=1, max_size=2)
-    yield pool
-    await pool.close()
-
-
-@pytest.fixture
 async def admin(clean):
     conn = await asyncpg.connect(clean["admin"])
     yield conn
@@ -580,7 +573,7 @@ async def test_a_retry_attempt_re_runs_an_infra_turn_with_history_of_finished_tu
     await run_turn(api, first)
     await add_turn(api, task_id, "second", key="k2")
     await run_turn(api, first, "infra")
-    await rec.finalize(first, Outcome(kind=OutcomeKind.INFRA_FAILED, reason="gateway"))
+    await rec.finalize(first, Outcome(kind=OutcomeKind.INFRA_FAILED, reason="ingest"))
     second = await make_attempt(rec, task_id, 2, sandbox_id="sb-2", start_sha=SHA)
     d = await poll(api, task_id, 2, None, True)
     assert isinstance(d, RunTurn) and d.turn_no == 2
@@ -796,9 +789,6 @@ DENIED = [
     ("attach", "UPDATE attach_ticket SET mode = 'control'"),
     ("attach", "INSERT INTO event (task_id, attempt_no, seq, ts, type, data) VALUES ('TASK', 1, 1, now(), 'x', '{}')"),
     ("attach", "UPDATE tenant SET terminal_control = true"),
-    ("keda", "SELECT * FROM task"),
-    ("keda", "SELECT * FROM attempt"),
-    ("keda", "UPDATE attempt SET outcome = '{}'"),
     ("api", "SELECT sealed FROM seat_credential"),
     ("api", "SELECT wrapped_dek FROM seat_credential"),
     ("api", "SELECT * FROM seat_credential"),
@@ -815,7 +805,6 @@ DENIED = [
     ("reconciler", "UPDATE attempt SET signed_in = true WHERE task_id = 'TASK'"),
     ("attach", "SELECT * FROM seat_credential"),
     ("attach", "SELECT * FROM deposit_ticket"),
-    ("keda", "SELECT * FROM seat_credential"),
     ("broker", "SELECT spec FROM task"),
     ("broker", "SELECT * FROM turn"),
     ("broker", "SELECT * FROM event"),
@@ -850,7 +839,6 @@ ALLOWED = [
     ("attach", "INSERT INTO terminal_lease (task_id, conn_id, actor, lease_until) VALUES ('TASK', 'c', 'a', now())"),
     ("attach", "INSERT INTO terminal_audit (task_id, attempt_no, actor, mode, action) VALUES ('TASK', 1, 'a', 'view', 'attached')"),
     ("attach", "SELECT * FROM attempt"),
-    ("keda", "SELECT n FROM keda_active_attempts"),
     ("api", "SELECT tenant_id, owner, agent, state, generation, hint, connected_at, last_used_at FROM seat_credential"),
     ("api", "UPDATE task SET resume_requested_at = now() WHERE id = 'TASK'"),
     ("api", "UPDATE attempt SET signed_in = true, signed_in_changed_at = now() WHERE task_id = 'TASK'"),
@@ -877,8 +865,8 @@ async def broker_pool(clean):
 
 
 @pytest.fixture
-async def role_pools(api_pool, reconciler_pool, attach_pool, keda_pool, broker_pool):
-    return {"api": api_pool, "reconciler": reconciler_pool, "attach": attach_pool, "keda": keda_pool, "broker": broker_pool}
+async def role_pools(api_pool, reconciler_pool, attach_pool, broker_pool):
+    return {"api": api_pool, "reconciler": reconciler_pool, "attach": attach_pool, "broker": broker_pool}
 
 
 @pytest.fixture
@@ -897,20 +885,6 @@ async def test_a_role_cannot_write_another_roles_columns(role_pools, seeded, rol
 @pytest.mark.parametrize(("role", "sql"), ALLOWED, ids=[f"{r}:{s[:60]}" for r, s in ALLOWED])
 async def test_a_role_can_write_its_own_columns(role_pools, seeded, role, sql):
     await role_pools[role].execute(sql.replace("TASK", seeded))
-
-
-# --------------------------------------------------------------------------- KEDA view
-
-
-async def test_keda_counts_attempts_without_an_outcome(api, rec, keda_pool):
-    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 0
-    a = await make_attempt(rec, await make_task(api, key="a"), sandbox_id=None)  # unbound still counts
-    b = await make_attempt(rec, await make_task(api, key="b"), sandbox_id="sb-b")
-    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 2
-    await rec.finalize(a, Outcome(kind=OutcomeKind.QUEUE_TIMEOUT))
-    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 1
-    await rec.finalize(b, Outcome(kind=OutcomeKind.CLOSED))
-    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 0
 
 
 # --------------------------------------------------------------------------- attach: tickets
@@ -1144,13 +1118,13 @@ async def test_revoke_shreds_the_blob_and_hard_cancels_the_owners_live_tasks_of_
     await make_attempt(rec, mine)
     other_agent = await make_sub_task(api, key="kiro", kind=AgentKind.KIRO)
     other_owner = await make_sub_task(api, key="theirs", owner="u-42")
-    gateway = await make_task(api, key="gw")
+    keyless = await make_task(api, key="keyless")
     done = await api.revoke_seat(STUB_SEAT, "u-17")
     assert (done.shredded, done.cancelled) == (True, 1)
     row = await admin.fetchrow("SELECT * FROM seat_credential")
     assert (row["state"], row["generation"], row["sealed"], row["wrapped_dek"], row["nonce"]) == ("revoked", 5, None, None, None)
     cancelled = {r["id"] for r in await admin.fetch("SELECT id FROM task WHERE cancel_requested_at IS NOT NULL")}
-    assert cancelled == {mine} and not cancelled & {other_agent, other_owner, gateway}
+    assert cancelled == {mine} and not cancelled & {other_agent, other_owner, keyless}
     again = await api.revoke_seat(STUB_SEAT, "u-99")
     assert (again.shredded, again.cancelled) == (False, 0)
     assert await admin.fetchval("SELECT generation FROM seat_credential") == 5
@@ -1253,13 +1227,6 @@ async def test_the_reconciler_loads_resume_and_signed_in(api, rec):
     loaded_task = await loaded(rec, ref.task_id)
     assert loaded_task.task.resume_requested_at is not None and loaded_task.attempts[0].signed_in is True
     assert loaded_task.turn_runs[0].tries == 1
-
-
-async def test_keda_counts_only_gateway_sessions(api, rec, keda_pool):
-    await make_attempt(rec, await make_sub_task(api), sandbox_id="sb-s")
-    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 0
-    await make_attempt(rec, await make_task(api, key="gw"), sandbox_id="sb-g")
-    assert await keda_pool.fetchval("SELECT n FROM keda_active_attempts") == 1
 
 
 async def test_attach_reads_the_task_spec_to_authorize_again(api, att):

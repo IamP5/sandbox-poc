@@ -3,21 +3,20 @@ import copy
 import json
 import os
 import sys
-import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from aidlc.contracts import LIVE_CAPS, AgentKind, AgentToolCall, LiveSettings, RunnerInput
-from aidlc.grant import AttemptGrant, new_keypair, sign
 from aidlc.runner.acp import AcpDriver, Rpc, RpcError
 from aidlc.runner.dialects import DIALECTS, AgentInfra, SessionContext
 from aidlc.runner.permissions import AgentRequest, Reply
 
+# Captured against the canned llm-gateway before it was removed, so their turns ran keyless; a recapture needs a real
+# plan per vendor. Claude's launch then also passed --hide-claude-auth.
 FIXTURES = Path(__file__).parent / "fixtures" / "acp"
 VENDORS = [AgentKind.CLAUDE_CODE, AgentKind.CODEX, AgentKind.COPILOT, AgentKind.KIRO]
-PRIV, _ = new_keypair()
 
 
 def fixture(kind: AgentKind) -> dict:
@@ -33,16 +32,15 @@ def updates(record: dict, start: int = 0) -> list[dict]:
     return [m["params"]["update"] for m in record["messages"][start:] if m.get("method") == "session/update"]
 
 
-def ctx_for(kind: AgentKind, tmp_path: Path, gateway: str = "http://gw:8080", **agent) -> SessionContext:
+def ctx_for(kind: AgentKind, tmp_path: Path, **agent) -> SessionContext:
     inp = RunnerInput(task_id="t1", attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": kind, **agent})
-    return SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant="GRANT", gateway_url=gateway,
-                          path="/usr/local/bin:/usr/bin:/bin")
+    return SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", path="/usr/local/bin:/usr/bin:/bin")
 
 
 @pytest.mark.parametrize("kind", VENDORS)
-def test_the_fixture_was_captured_from_the_dialect_as_it_launches_today(kind, tmp_path):
+def test_the_fixture_was_captured_from_the_adapter_the_dialect_launches(kind, tmp_path):
     record = fixture(kind)
-    assert record["argv"] == DIALECTS[kind].argv(ctx_for(kind, tmp_path))
+    assert [a for a in record["argv"] if a != "--hide-claude-auth"] == DIALECTS[kind].argv(ctx_for(kind, tmp_path))
     assert result(record, "initialize")["protocolVersion"] == 1
 
 
@@ -169,97 +167,70 @@ def test_a_file_or_fetch_rule_is_keyed_by_the_one_path_or_url_it_touches(call, k
         AgentToolCall(tool_call_id="t", title="Edit", status="pending", **call)) == key
 
 
-def test_claude_runs_the_pinned_cli_through_the_gateway_without_the_claude_ai_login(tmp_path):
+NOT_OURS = {"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+            "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_BEARER_TOKEN", "GW_TOKEN", "AIDLC_GRANT"}
+
+
+@pytest.mark.parametrize("kind", VENDORS)
+def test_every_vendor_runs_on_its_owners_plan_through_its_proxy_with_no_key_of_ours(kind, tmp_path):
+    ctx = replace(ctx_for(kind, tmp_path), egress_proxy_url="http://egress-proxy:3130")
+    env = DIALECTS[kind].env(ctx)
+    assert ctx.subscription is not None
+    assert env["HTTPS_PROXY"] == "http://egress-proxy:3130"
+    assert not NOT_OURS & env.keys(), "a base URL or token of ours would outrank the owner's own sign-in"
+
+
+def test_claude_runs_the_sdk_on_the_owners_login(tmp_path):
     ctx = ctx_for(AgentKind.CLAUDE_CODE, tmp_path)
     d = DIALECTS[AgentKind.CLAUDE_CODE]
     env = d.env(ctx)
-    assert d.argv(ctx) == ["claude-agent-acp", "--hide-claude-auth"]
-    offered = {m["id"] for m in result(fixture(AgentKind.CLAUDE_CODE), "initialize")["authMethods"]}
-    assert "claude-ai-login" not in offered, "the captured gateway launch hides the claude.ai login"
-    assert env["ANTHROPIC_BASE_URL"] == "http://gw:8080" and env["ANTHROPIC_AUTH_TOKEN"] == "GRANT"
+    assert d.argv(ctx) == ["claude-agent-acp"], "no --hide-claude-auth: the claude.ai login is the session's credential"
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "home" / ".claude")
     assert env["CLAUDE_AGENT_ACP_PROTOCOL"] == "v1" and env["IS_SANDBOX"] == "1"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     assert env["CLAUDE_CODE_EXECUTABLE"].endswith("claude")
-
-
-def test_subscription_claude_runs_the_sdk_on_the_owners_login_and_nothing_of_ours(tmp_path):
-    ctx = ctx_for(AgentKind.CLAUDE_CODE, tmp_path, auth="subscription")
-    ctx = replace(ctx, egress_proxy_url="http://egress-proxy:3129")
-    d = DIALECTS[AgentKind.CLAUDE_CODE]
-    env = d.env(ctx)
-    assert d.argv(ctx) == ["claude-agent-acp"], "the claude.ai login is the session's credential"
-    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "home" / ".claude")
-    assert env["HTTPS_PROXY"] == "http://egress-proxy:3129"
-    assert not {"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"} & env.keys(), "they outrank /login"
-    assert "GRANT" not in env.values()
     assert "ANTHROPIC_MODEL" not in env, "an unset model leaves the plan's own default"
-    assert d.env(ctx_for(AgentKind.CLAUDE_CODE, tmp_path, auth="subscription", model="opus"))["ANTHROPIC_MODEL"] == "opus"
+    assert d.env(ctx_for(AgentKind.CLAUDE_CODE, tmp_path, model="opus"))["ANTHROPIC_MODEL"] == "opus"
 
 
-async def test_codex_gets_the_gateway_as_its_provider_in_its_own_config(tmp_path):
+async def test_codex_signs_in_from_its_auth_file(tmp_path):
     ctx = ctx_for(AgentKind.CODEX, tmp_path)
     d = DIALECTS[AgentKind.CODEX]
     assert await d.prepare(ctx) == {}
-    config = (tmp_path / "home" / ".codex" / "config.toml").read_text()
-    assert 'model_provider = "aidlc"' in config and 'base_url = "http://gw:8080/v1"' in config
-    assert 'env_key = "GW_TOKEN"' in config and 'wire_api = "responses"' in config
+    assert (tmp_path / "home" / ".codex" / "config.toml").read_text() == 'cli_auth_credentials_store = "file"\n'
     env = d.env(ctx)
-    assert env["GW_TOKEN"] == "GRANT" and env["CODEX_HOME"] == str(tmp_path / "home" / ".codex")
+    assert env["CODEX_HOME"] == str(tmp_path / "home" / ".codex")
     assert env["CODEX_PATH"].endswith("codex") and env["NO_BROWSER"] == "1"
 
 
-async def test_codex_on_a_plan_signs_in_from_its_auth_file_and_has_no_gateway(tmp_path):
-    ctx = ctx_for(AgentKind.CODEX, tmp_path, auth="subscription")
-    d = DIALECTS[AgentKind.CODEX]
-    await d.prepare(ctx)
-    assert (tmp_path / "home" / ".codex" / "config.toml").read_text() == 'cli_auth_credentials_store = "file"\n'
-    assert "GW_TOKEN" not in d.env(ctx)
-
-
-def test_copilot_runs_the_shim_with_byok_to_the_gateway(tmp_path):
-    ctx = ctx_for(AgentKind.COPILOT, tmp_path, gateway="http://gw:8080/v1")
+def test_copilot_runs_the_shim_on_the_owners_token(tmp_path):
+    ctx = ctx_for(AgentKind.COPILOT, tmp_path)
     d = DIALECTS[AgentKind.COPILOT]
-    env = d.env(ctx)
     assert d.argv(ctx) == ["node", "/opt/aidlc/copilot-acp/index.js"]
-    assert env["COPILOT_PROVIDER_BASE_URL"] == "http://gw:8080" and env["COPILOT_PROVIDER_TYPE"] == "anthropic"
-    assert env["COPILOT_PROVIDER_BEARER_TOKEN"] == "GRANT" and env["COPILOT_OFFLINE"] == "true"
-    assert env["COPILOT_CLI_PATH"].endswith("copilot")
+    assert d.env(ctx)["COPILOT_CLI_PATH"].endswith("copilot")
 
 
-async def test_kiro_fetches_the_company_key_with_the_grant(tmp_path, monkeypatch):
-    seen = {}
-
-    async def fetch(gateway: str, grant: str, wait_s: float) -> str:
-        seen.update(gateway=gateway, grant=grant)
-        return "ksk_company"
-
-    monkeypatch.setattr("aidlc.runner.dialects.fetch_kiro_key", fetch)
+async def test_kiro_needs_the_owners_key_checked_out(tmp_path):
     ctx = ctx_for(AgentKind.KIRO, tmp_path)
-    assert await DIALECTS[AgentKind.KIRO].prepare(ctx) == {"KIRO_API_KEY": "ksk_company"}
-    assert seen == {"gateway": "http://gw:8080", "grant": "GRANT"}
-    assert (tmp_path / "home" / ".kiro").is_dir()
-
-
-async def test_kiro_on_a_plan_needs_the_owners_key_and_never_asks_the_gateway(tmp_path):
-    ctx = ctx_for(AgentKind.KIRO, tmp_path, auth="subscription")
     with pytest.raises(AgentInfra, match="nothing checked out"):
         await DIALECTS[AgentKind.KIRO].prepare(ctx)
     assert await DIALECTS[AgentKind.KIRO].prepare(replace(ctx, seat_env={"KIRO_API_KEY": "ksk_owner"})) == {}
+    assert (tmp_path / "home" / ".kiro").is_dir()
 
 
 @pytest.mark.parametrize("kind, text, status, want", [
-    (AgentKind.CLAUDE_CODE, "API Error: 500", 500, "infra"),
+    (AgentKind.CLAUDE_CODE, "API Error: 500", 500, "agent_failed"),  # the vendor answered
     (AgentKind.CLAUDE_CODE, "Connection error.", None, "infra"),
     (AgentKind.CLAUDE_CODE, "the model refused", None, "agent_failed"),
     (AgentKind.CODEX, "We're currently experiencing high demand", None, "infra"),
     (AgentKind.CODEX, "stream disconnected before completion", None, "infra"),
     (AgentKind.CODEX, "the patch did not apply", None, "agent_failed"),
     (AgentKind.COPILOT, "Could not connect to model provider", None, "infra"),
-    (AgentKind.COPILOT, "provider error", 401, "infra"),
+    (AgentKind.COPILOT, "provider error", 401, "blocked"),  # the owner signs in again
     (AgentKind.COPILOT, "tool failed", None, "agent_failed"),
     (AgentKind.KIRO, "Internal error: Encountered an error in the response stream", None, "agent_failed"),
 ])
-def test_a_failed_prompt_classifies_as_infra_only_when_the_gateway_or_its_upstream_failed(kind, text, status, want, tmp_path):
+def test_a_failed_prompt_classifies_as_infra_only_when_the_vendor_was_unreachable(kind, text, status, want, tmp_path):
     assert DIALECTS[kind].classify(text, status, "", ctx_for(kind, tmp_path))[0] == want
 
 
@@ -334,12 +305,9 @@ async def test_an_agent_that_leaves_a_call_unanswered_times_out(tmp_path, monkey
 
 
 async def test_a_mode_sets_its_extra_config_options_with_it(tmp_path):
-    grant = sign(AttemptGrant(task_id="t1", attempt_no=1, sandbox_id="s", tenant="a", agent=AgentKind.STUB,
-                              max_budget_usd=1, exp=int(time.time()) + 600), PRIV)
     inp = RunnerInput(task_id="t1", attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": "stub"})
     (tmp_path / "ws").mkdir()
-    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=grant,
-                         gateway_url="http://127.0.0.1:9", path=os.environ["PATH"], gateway_wait_s=0)
+    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", path=os.environ["PATH"])
     dialect = replace(DIALECTS[AgentKind.STUB], mode_extras={"plan": {"model": "claude-opus-5-5"}})
     driver = AcpDriver(dialect, ctx, lambda u: None, lambda r: None, learn=lambda m: None)
     await driver._spawn()

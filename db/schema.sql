@@ -13,7 +13,6 @@
 --                     task (UPDATE phase, phase_reason, terminal_at)
 --   aidlc_attach      terminal, terminal_lease, terminal_audit, attach_ticket (UPDATE used_at); reads driver_lease
 --   aidlc_broker      seat_credential, seat_lease, credential_audit (INSERT), deposit_ticket (UPDATE used_at)
---   aidlc_keda        SELECT on keda_active_attempts only
 -- No role but aidlc_broker can read a sealed credential.
 
 CREATE TABLE tenant (
@@ -21,7 +20,6 @@ CREATE TABLE tenant (
   token_sha256      text NOT NULL UNIQUE,      -- PoC bearer auth; prod uses OIDC
   max_concurrent    int  NOT NULL DEFAULT 4,   -- live sandboxes per tenant (admit())
   max_timeout_s     int  NOT NULL DEFAULT 14400,  -- cap on limits.session_timeout_s
-  allow_vendor_keys bool NOT NULL DEFAULT false,  -- Kiro: the tenant accepts a vendor key inside the sandbox
   terminal_control  bool NOT NULL DEFAULT true    -- the tenant's people may take control of a terminal
 );
 
@@ -341,10 +339,6 @@ CREATE TABLE deposit_ticket (              -- api INSERT, broker UPDATE used_at.
   used_at       timestamptz
 );
 
--- The one contract KEDA depends on: live gateway-mode sessions keep the gateway up. A seat never uses it.
-CREATE VIEW keda_active_attempts AS
-  SELECT count(*)::int AS n FROM attempt a JOIN task t ON t.id = a.task_id
-  WHERE a.outcome IS NULL AND t.auth = 'gateway';
 
 -- Notifications, payload = task_id:
 --   task_changed    api (run, cancel, close, turn), ingest (turn report, final report, ready) -> reconciler wakes
@@ -362,9 +356,6 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
   CREATE ROLE aidlc_reconciler LOGIN;
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN
-  CREATE ROLE aidlc_keda LOGIN;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN
   CREATE ROLE aidlc_attach LOGIN;
@@ -400,7 +391,6 @@ GRANT SELECT, INSERT, UPDATE (used_at) ON live_ticket TO aidlc_api;
 GRANT INSERT, UPDATE, DELETE ON terminal, terminal_lease TO aidlc_attach;
 GRANT INSERT ON terminal_audit TO aidlc_attach;
 GRANT USAGE ON SEQUENCE terminal_audit_id_seq TO aidlc_attach;
-GRANT SELECT ON keda_active_attempts TO aidlc_keda;
 GRANT SELECT, INSERT, UPDATE ON tenant_subscription TO aidlc_api;
 GRANT SELECT, INSERT ON seat_consent TO aidlc_api;
 GRANT INSERT ON deposit_ticket TO aidlc_api;

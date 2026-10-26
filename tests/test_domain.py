@@ -712,8 +712,7 @@ def test_an_answer_lands_once_and_never_on_a_gone_agent():
 
 
 def test_configure_respects_the_agents_caps_and_an_unchanged_setting_writes_only_the_lease():
-    copilot = TaskSpec(key="orders", repo=RepoRef(name="demo"), instruction="do it", interactive=True,
-                       agent=AgentSpec(kind=AgentKind.COPILOT))
+    copilot = subscription_spec(AgentKind.COPILOT)
     assert plan_command(cctx(copilot), ALICE, Configure(mode="plan"), T0).code == "unsupported"
     assert plan_command(cctx(copilot), ALICE, Configure(mode="edits", model="m2"), T0) == (
         TAKE, SetSettings(LiveSettings(mode="edits", model="m2"), 1))
@@ -740,4 +739,4 @@ def test_live_policy_and_the_specs_live_rules():
         TaskSpec(key="k", repo=RepoRef(name="demo"), instruction="x", live=LivePolicy(mode="ask"))
     with pytest.raises(ValueError, match="no plan mode"):
         TaskSpec(key="k", repo=RepoRef(name="demo"), instruction="x", interactive=True, live=LivePolicy(mode="plan"),
-                 agent=AgentSpec(kind=AgentKind.COPILOT))
+                 owner="alice", agent=AgentSpec(kind=AgentKind.COPILOT))

@@ -19,8 +19,8 @@ from test_api import (  # noqa: F401
     api,
     base,
     bound,
+    connected,
     deps,
-    gateway,
     get_task,
     grant,
     ingest,
@@ -42,10 +42,8 @@ from aidlc.contracts import (
     LINK_PATH,
     LINK_SUPERSEDED,
     Delta,
-    GatewayHealth,
     LinkState,
     TurnReport,
-    Wire,
 )
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
@@ -78,8 +76,8 @@ async def linked(link_url: str, task_id: str, attempt_no: int = 1, **hello):
 
 
 @asynccontextmanager
-async def live_world(api_pool, gateway, database):
-    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
+async def live_world(api_pool, database):
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC)
     async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as url:
         yield deps, url
 
@@ -254,10 +252,10 @@ async def test_an_unparseable_frame_closes_the_link(link_url, api, rec):
         assert await runner.closed() == 4400
 
 
-async def test_a_follow_up_is_pushed_without_asking(api_pool, gateway, database, api, rec, ingest):
+async def test_a_follow_up_is_pushed_without_asking(api_pool, database, api, rec, ingest):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (_, url), linked(url, task["id"]) as runner:
         assert (await runner.directives()).turn.turn_no == 1
         await runner.send(LinkState(current=1, ready=True))
         assert (await runner.directives()).turn is None
@@ -276,10 +274,10 @@ async def next_turn(runner: LinkRunner):
     return pushed.turn
 
 
-async def test_an_interrupt_is_pushed_and_the_interrupting_turn_runs_next(api_pool, gateway, database, api, rec):
+async def test_an_interrupt_is_pushed_and_the_interrupting_turn_runs_next(api_pool, database, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (deps, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (deps, url), linked(url, task["id"]) as runner:
         await runner.directives()
         assert (await runner.state(current=1)).turn is None
         await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "stop", "interrupt": True},
@@ -290,10 +288,10 @@ async def test_an_interrupt_is_pushed_and_the_interrupting_turn_runs_next(api_po
         assert (turn.kind, turn.turn_no, turn.instruction) == ("run", 2, "stop")
 
 
-async def test_a_close_is_pushed_once_nothing_runs(api_pool, gateway, database, api, rec):
+async def test_a_close_is_pushed_once_nothing_runs(api_pool, database, api, rec):
     task = await new_task(api)
     ref = await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (deps, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (deps, url), linked(url, task["id"]) as runner:
         await runner.directives()
         await deps.store.put_turn_report(task["id"], 1, 1, TurnReport.model_validate(turn_report(1)))
         assert (await runner.state(current=None)).turn is None
@@ -301,10 +299,10 @@ async def test_a_close_is_pushed_once_nothing_runs(api_pool, gateway, database, 
         assert (await next_turn(runner)).model_dump() == {"kind": "close", "reason": "user"}
 
 
-async def test_a_newer_link_supersedes_the_older_one(api_pool, gateway, database, api, rec):
+async def test_a_newer_link_supersedes_the_older_one(api_pool, database, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as old:
+    async with live_world(api_pool, database) as (_, url), linked(url, task["id"]) as old:
         await old.directives()
         async with linked(url, task["id"]) as new:
             assert (await new.directives()).turn.turn_no == 1
@@ -322,10 +320,10 @@ async def test_the_link_closes_once_its_attempt_is_no_longer_live(link_url, api,
         assert await runner.closed() == LINK_GONE
 
 
-async def test_a_delta_rides_a_notify_and_is_never_stored(api_pool, gateway, database, api, rec, admin):
+async def test_a_delta_rides_a_notify_and_is_never_stored(api_pool, database, api, rec, admin):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (deps, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (deps, url), linked(url, task["id"]) as runner:
         await runner.directives()
         with deps.hub.subscribe([task["id"]]) as queue:
             await runner.send(Delta(turn_no=1, stream="m:1", kind="text", offset=0, text="I'll add a refunds"))
@@ -429,14 +427,15 @@ async def test_on_a_subscription_task_only_the_owner_drives(api, admin):
     assert (await command(api, task["id"], {"kind": "send", "text": "x"}, OWNER)).status_code == 202
 
 
-async def test_codex_has_no_edits_mode_so_the_api_refuses_to_configure_it(api, gateway, admin):
-    gateway.health = GatewayHealth(ok=True, upstreams={Wire.OPENAI_RESPONSES: True})
-    created = await api.post("/v1/runs", json=run_body("orders", agent="codex"), headers={**ACME, "Idempotency-Key": "codex"})
+async def test_codex_has_no_edits_mode_so_the_api_refuses_to_configure_it(api, admin):
+    await connected(api, admin, agent="codex")
+    created = await api.post("/v1/runs", json=run_body("orders", agent="codex"),
+                             headers={**ACME, **OWNER, "Idempotency-Key": "codex"})
     task = created.json()["tasks"][0]
-    refused = await command(api, task["id"], {"kind": "configure", "mode": "edits"})
+    refused = await command(api, task["id"], {"kind": "configure", "mode": "edits"}, OWNER)
     assert refused.json()["error"] == "unsupported" and "no edits mode" in refused.json()["detail"]
     assert await admin.fetchval("SELECT settings_rev FROM task WHERE id = $1", task["id"]) == 0
-    assert (await command(api, task["id"], {"kind": "configure", "mode": "plan"})).status_code == 202
+    assert (await command(api, task["id"], {"kind": "configure", "mode": "plan"}, OWNER)).status_code == 202
 
 
 async def test_a_batch_task_takes_no_command_and_a_bad_body_is_422(api):
@@ -448,10 +447,10 @@ async def test_a_batch_task_takes_no_command_and_a_bad_body_is_422(api):
     assert (await command(api, "nope", {"kind": "interrupt"})).status_code == 404
 
 
-async def test_an_answer_reaches_the_runner_and_a_second_answer_is_refused(api_pool, gateway, database, api, rec, admin):
+async def test_an_answer_reaches_the_runner_and_a_second_answer_is_refused(api_pool, database, api, rec, admin):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (_, url), linked(url, task["id"]) as runner:
         await running_with_a_request(runner)
         assert (await get_task(api, task["id"]))["needs"] == "answer"
         answered = await command(api, task["id"], {"kind": "answer", "request_id": "r-1", "decision": "allow_always"},
@@ -473,12 +472,12 @@ async def test_an_answer_reaches_the_runner_and_a_second_answer_is_refused(api_p
     assert unknown.status_code == 404 and unknown.json()["error"] == "unknown_request"
 
 
-async def test_a_steer_joins_the_running_turn_and_a_bare_interrupt_stops_it(api_pool, gateway, database, api, rec):
+async def test_a_steer_joins_the_running_turn_and_a_bare_interrupt_stops_it(api_pool, database, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
     idle = await command(api, task["id"], {"kind": "send", "text": "faster", "dispatch": "steer"})
     assert idle.json()["error"] == "not_running"
-    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (_, url), linked(url, task["id"]) as runner:
         await runner.directives()
         await runner.state(current=1)
         steer = await command(api, task["id"], {"kind": "send", "text": "use decimals", "dispatch": "steer"}, command_id="s-1")
@@ -495,10 +494,10 @@ async def test_a_steer_joins_the_running_turn_and_a_bare_interrupt_stops_it(api_
         assert (await command(api, task["id"], {"kind": "interrupt", "turn_no": 2})).json()["error"] == "not_running"
 
 
-async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, gateway, database, api, rec, admin):
+async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, database, api, rec, admin):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with live_world(api_pool, gateway, database) as (_, url), linked(url, task["id"]) as runner:
+    async with live_world(api_pool, database) as (_, url), linked(url, task["id"]) as runner:
         assert (await runner.directives()).settings.rev == 0
         assert (await command(api, task["id"], {"kind": "configure", "mode": "plan"})).status_code == 202
         while (pushed := await runner.directives()).settings.rev == 0:
@@ -510,8 +509,8 @@ async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, g
 
 
 @asynccontextmanager
-async def both_served(api_pool, gateway, database):
-    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
+async def both_served(api_pool, database):
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC)
     async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as ingest_url, \
             serving(build_public_app(deps)) as public_url:
         yield deps, ingest_url, public_url
@@ -570,9 +569,9 @@ def live_url(public_url: str, task_id: str) -> str:
     return f"{public_url}/v1/tasks/{task_id}/live"
 
 
-async def test_a_ticket_is_minted_for_a_reader_and_works_once(api_pool, gateway, database, api):
+async def test_a_ticket_is_minted_for_a_reader_and_works_once(api_pool, database, api):
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+    async with both_served(api_pool, database) as (_, _ingest, public):
         minted = await api.post(f"/v1/tasks/{task['id']}/live", json={"client_id": "tab-1"}, headers={**ACME, **ANA})
         assert minted.status_code == 201
         body = minted.json()
@@ -591,9 +590,9 @@ async def test_a_ticket_is_minted_for_a_reader_and_works_once(api_pool, gateway,
         assert await garbage.closed() == 4401
 
 
-async def test_the_socket_needs_the_subprotocol_a_credential_and_the_tenants_task(api_pool, gateway, database, api):
+async def test_the_socket_needs_the_subprotocol_a_credential_and_the_tenants_task(api_pool, database, api):
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+    async with both_served(api_pool, database) as (_, _ingest, public):
         url = live_url(public, task["id"])
         for offered in (("other.v1",), ()):
             wrong = await Client.open(url, headers=ACME, subprotocols=offered)
@@ -609,10 +608,10 @@ async def test_the_socket_needs_the_subprotocol_a_credential_and_the_tenants_tas
         await bearer.close()
 
 
-async def test_subscribe_gives_a_snapshot_replays_after_the_cursor_then_synced(api_pool, gateway, database, api, rec):
+async def test_subscribe_gives_a_snapshot_replays_after_the_cursor_then_synced(api_pool, database, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with both_served(api_pool, gateway, database) as (deps, ingest_url, public), \
+    async with both_served(api_pool, database) as (deps, ingest_url, public), \
             linked(ingest_url, task["id"]) as runner:
         await runner.directives()
         await runner.events(event(0, "turn.started"), event(1, "agent.text", stream="m:1", offset=0, text="hel"),
@@ -640,11 +639,11 @@ async def test_subscribe_gives_a_snapshot_replays_after_the_cursor_then_synced(a
         await resumed.close()
 
 
-async def test_a_client_too_far_behind_gets_the_snapshot_and_lagged(api_pool, gateway, database, api, rec, monkeypatch):
+async def test_a_client_too_far_behind_gets_the_snapshot_and_lagged(api_pool, database, api, rec, monkeypatch):
     monkeypatch.setattr(live, "REPLAY_MAX", 2)
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with both_served(api_pool, gateway, database) as (_, ingest_url, public), linked(ingest_url, task["id"]) as runner:
+    async with both_served(api_pool, database) as (_, ingest_url, public), linked(ingest_url, task["id"]) as runner:
         await runner.directives()
         await runner.events(*(event(i, "agent.message", text=str(i)) for i in range(3)))
         client = await Client.open(live_url(public, task["id"]), headers=ACME)
@@ -656,10 +655,10 @@ async def test_a_client_too_far_behind_gets_the_snapshot_and_lagged(api_pool, ga
         await client.close()
 
 
-async def test_a_delta_reaches_a_subscribed_client_and_is_not_replayed(api_pool, gateway, database, api, rec):
+async def test_a_delta_reaches_a_subscribed_client_and_is_not_replayed(api_pool, database, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with both_served(api_pool, gateway, database) as (_, ingest_url, public), linked(ingest_url, task["id"]) as runner:
+    async with both_served(api_pool, database) as (_, ingest_url, public), linked(ingest_url, task["id"]) as runner:
         await runner.directives()
         client = await Client.open(live_url(public, task["id"]), headers=ACME)
         await client.subscribe()
@@ -674,9 +673,9 @@ async def test_a_delta_reaches_a_subscribed_client_and_is_not_replayed(api_pool,
         await again.close()
 
 
-async def test_commands_over_the_socket_are_receipted_once_and_need_a_subscription(api_pool, gateway, database, api, admin):
+async def test_commands_over_the_socket_are_receipted_once_and_need_a_subscription(api_pool, database, api, admin):
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+    async with both_served(api_pool, database) as (_, _ingest, public):
         client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
         await client.send({"type": "command", "id": "c-0", "cmd": {"kind": "send", "text": "early"}})
         assert (await client.frame())["code"] == "not_subscribed"
@@ -693,9 +692,9 @@ async def test_commands_over_the_socket_are_receipted_once_and_need_a_subscripti
         await client.close()
 
 
-async def test_a_command_id_equal_to_a_turn_key_is_still_a_new_turn(api_pool, gateway, database, api, admin):
+async def test_a_command_id_equal_to_a_turn_key_is_still_a_new_turn(api_pool, database, api, admin):
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+    async with both_served(api_pool, database) as (_, _ingest, public):
         client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
         await client.subscribe()
         receipt = await client.command({"kind": "send", "text": "two"}, "turn-1")
@@ -713,10 +712,10 @@ async def test_a_command_id_resent_by_another_person_is_refused_not_answered_wit
     assert await admin.fetchval("SELECT count(*) FROM live_command") == 1
 
 
-async def test_a_server_failure_on_a_command_is_an_error_frame_and_the_socket_stays_open(api_pool, gateway, database, api,
+async def test_a_server_failure_on_a_command_is_an_error_frame_and_the_socket_stays_open(api_pool, database, api,
                                                                                          monkeypatch):
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (deps, _ingest, public):
+    async with both_served(api_pool, database) as (deps, _ingest, public):
         client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
         await client.subscribe()
 
@@ -732,10 +731,10 @@ async def test_a_server_failure_on_a_command_is_an_error_frame_and_the_socket_st
         await client.close()
 
 
-async def test_only_the_drivers_socket_renews_the_lease(api_pool, gateway, database, api, monkeypatch):
+async def test_only_the_drivers_socket_renews_the_lease(api_pool, database, api, monkeypatch):
     monkeypatch.setattr(live, "LEASE_RENEW_S", 0.05)
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (deps, _ingest, public):
+    async with both_served(api_pool, database) as (deps, _ingest, public):
         renewed: list[str] = []
         renew = deps.store.renew_driver
 
@@ -756,9 +755,9 @@ async def test_only_the_drivers_socket_renews_the_lease(api_pool, gateway, datab
         await ben.close()
 
 
-async def test_take_control_sends_a_control_frame_to_the_old_driver(api_pool, gateway, database, api):
+async def test_take_control_sends_a_control_frame_to_the_old_driver(api_pool, database, api):
     task = await new_task(api)
-    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+    async with both_served(api_pool, database) as (_, _ingest, public):
         ana = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
         ben = await Client.open(live_url(public, task["id"]), headers={**ACME, **BEN})
         await ana.subscribe()
@@ -774,9 +773,9 @@ async def test_take_control_sends_a_control_frame_to_the_old_driver(api_pool, ga
         await ben.close()
 
 
-async def test_a_teammate_may_watch_a_subscription_task_but_not_drive_it(api_pool, gateway, database, api, admin):
+async def test_a_teammate_may_watch_a_subscription_task_but_not_drive_it(api_pool, database, api, admin):
     task = await sub_task(api, admin)
-    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+    async with both_served(api_pool, database) as (_, _ingest, public):
         mate = await Client.open(live_url(public, task["id"]), headers={**ACME, **MATE})
         snapshot, _, _ = await mate.subscribe()
         assert snapshot["driver"]["you"] == "watcher"

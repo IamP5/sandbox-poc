@@ -17,7 +17,6 @@ from test_api import (  # noqa: F401
     api,
     bound,
     deps,
-    gateway,
     new_task,
     rec,
     turn_report,
@@ -75,10 +74,10 @@ class Proxy:
 
 
 @asynccontextmanager
-async def world(api_pool, gateway, database, api, rec):
+async def world(api_pool, database, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    async with both_served(api_pool, gateway, database) as (deps, ingest_url, public_url), \
+    async with both_served(api_pool, database) as (deps, ingest_url, public_url), \
             linked(ingest_url, task["id"]) as runner, Proxy(int(public_url.rsplit(":", 1)[1])) as proxy:
         yield Runner(runner, deps.store, task["id"]), proxy
 
@@ -192,8 +191,8 @@ def test_login_saves_a_private_config_the_commands_read(tmp_path, monkeypatch, c
     assert client_config.load(actor="ben").actor == "ben", "a flag beats the saved value"
 
 
-async def test_attach_plain_shows_the_prompt_takes_the_answer_and_streams_the_turn(api_pool, gateway, database, api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), cli(proxy.url, "attach", r.task_id, "--plain") as c:
+async def test_attach_plain_shows_the_prompt_takes_the_answer_and_streams_the_turn(api_pool, database, api, rec):
+    async with world(api_pool, database, api, rec) as (r, proxy), cli(proxy.url, "attach", r.task_id, "--plain") as c:
         await ask(r)
         await c.until("press 1-3")
         await c.line("1")
@@ -207,9 +206,9 @@ async def test_attach_plain_shows_the_prompt_takes_the_answer_and_streams_the_tu
         assert await c.exit_code() == 0
 
 
-async def test_a_reconnect_resubscribes_with_the_cursor_and_shows_the_pending_prompt_again(api_pool, gateway, database,
+async def test_a_reconnect_resubscribes_with_the_cursor_and_shows_the_pending_prompt_again(api_pool, database,
                                                                                            api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), cli(proxy.url, "attach", r.task_id, "--plain") as c:
+    async with world(api_pool, database, api, rec) as (r, proxy), cli(proxy.url, "attach", r.task_id, "--plain") as c:
         await ask(r)
         await c.until("press 1-3")
         await r.emit("agent.text", stream="m:1", offset=0, text="Before the drop.")
@@ -226,8 +225,8 @@ async def test_a_reconnect_resubscribes_with_the_cursor_and_shows_the_pending_pr
         assert "connection lost" in out or "closed" in out
 
 
-async def test_watch_never_sends_a_command_or_takes_the_lease(api_pool, gateway, database, api, rec, admin):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), \
+async def test_watch_never_sends_a_command_or_takes_the_lease(api_pool, database, api, rec, admin):
+    async with world(api_pool, database, api, rec) as (r, proxy), \
             cli(proxy.url, "attach", r.task_id, "--plain", "--watch") as c:
         await ask(r)
         await c.until("watching: the driver answers")
@@ -240,8 +239,8 @@ async def test_watch_never_sends_a_command_or_takes_the_lease(api_pool, gateway,
     assert await admin.fetchval("SELECT count(*) FROM driver_lease") == 0
 
 
-async def test_a_bad_token_ends_attach_with_the_reason(api_pool, gateway, database, api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy):
+async def test_a_bad_token_ends_attach_with_the_reason(api_pool, database, api, rec):
+    async with world(api_pool, database, api, rec) as (r, proxy):
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "aidlc.client.cli", "attach", r.task_id, "--plain", "--server", proxy.url,
             "--token", "bad", "--actor", "ana", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,

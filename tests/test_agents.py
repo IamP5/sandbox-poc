@@ -4,7 +4,6 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
 import pytest
 
 from aidlc.contracts import (
@@ -16,13 +15,9 @@ from aidlc.contracts import (
     LiveCaps,
     TurnBrief,
 )
-from aidlc.runner import dialects, stub_cli
+from aidlc.runner import stub_cli
 from aidlc.runner.daemon import prompt_text
-from aidlc.runner.dialects import AgentInfra, fetch_kiro_key
 from aidlc.runner.signals import SIGNALS
-
-GRANT = "grant-body.grant-sig"
-GW = "http://llm-gateway.aidlc-system:8080"
 
 
 def test_registry_matches_agent_kinds():
@@ -37,9 +32,14 @@ def test_live_caps_cover_every_agent_kind():
                  reload=False, deny_reason="none")
 
 
-def test_every_agent_runs_live_on_a_subscription_as_in_gateway_mode():
-    for kind in AgentKind:
-        assert AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION).live_caps == AgentSpec(kind=kind).live_caps, kind
+def test_a_real_agent_runs_only_on_its_owners_plan_and_the_stub_needs_none():
+    assert AgentSpec().auth is AuthMode.NONE
+    assert AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION).subscription is not None
+    for kind in set(AgentKind) - {AgentKind.STUB}:
+        assert AgentSpec(kind=kind).auth is AuthMode.SUBSCRIPTION, kind
+        assert AgentSpec.model_validate_json(json.dumps({"kind": kind.value})).auth is AuthMode.SUBSCRIPTION, kind
+        with pytest.raises(ValueError, match="own plan"):
+            AgentSpec(kind=kind, auth=AuthMode.NONE)
 
 
 def test_prompt_prefixes_history_briefs():
@@ -47,27 +47,6 @@ def test_prompt_prefixes_history_briefs():
     prompt = prompt_text("Now add tests", history)
     assert prompt.index("Turn 1. Instruction: Add orders\nOutcome: added orders.py") < prompt.index("Now add tests")
     assert prompt_text("Now add tests", ()).startswith("Now add tests")
-
-
-def mock_gateway(status: int, body: dict | None = None):
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v1/vendor-credentials/kiro"
-        assert request.headers["authorization"] == f"Bearer {GRANT}"
-        return httpx.Response(status, json=body or {})
-    return httpx.MockTransport(handler)
-
-
-@pytest.mark.parametrize(("status", "body", "key"), [
-    (200, {"api_key": "ksk_x"}, "ksk_x"), (403, {}, None), (404, {}, None), (200, {}, None)])
-async def test_kiro_key_fetch(status, body, key, monkeypatch):
-    transport = mock_gateway(status, body)
-    real = httpx.AsyncClient
-    monkeypatch.setattr(dialects.httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
-    if key is None:
-        with pytest.raises(AgentInfra, match="kiro key unavailable"):
-            await fetch_kiro_key(GW, GRANT, 0.5)
-    else:
-        assert await fetch_kiro_key(GW, GRANT, 0.5) == key
 
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)

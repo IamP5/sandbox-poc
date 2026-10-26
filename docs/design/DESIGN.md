@@ -57,8 +57,8 @@ flowchart LR
   att -- "PTY via server proxy" --> os
   os -- "execd :44772" --> box["warm sandbox (gVisor)<br/>runner daemon + agent CLI"]
   box -- "link WS, input, reports (grant + link key)" --> api
-  box -- "LLM calls (grant)" --> gw["llm-gateway (KEDA 0..N)"]
   box -. "vendor pools only, one port each" .-> px["egress-proxy"]
+  px -. "the owner's plan, CONNECT on 443" .-> vendor["the agent's vendor"]
   box -. "stored seats only (TLS)" .-> br["credential-broker :8083<br/>(KEK)"]
   br --> pg
   rec -- "push aidlc/&lt;task&gt;" --> git["git-server"]
@@ -80,7 +80,7 @@ Batch is a policy, not a second lifecycle: `interactive: false` closes the sessi
 
 ### How a turn runs
 
-The reconciler claims a warm sandbox and binds its id. Then it makes one execd call: a background `python -m aidlc.runner daemon` with the grant and a per-attempt link key in that command's env. From then on the runner dials out. It holds one WebSocket to ingest, the link, whose frames are its heartbeat. Every ingest call carries both credentials. The agent holds the grant too, as its gateway key, so ingest refuses any call without the link key, which only the runner holds. Ingest pushes the attempt's whole desired state from `directives_for` down the link whenever a row behind it changes: a turn to run, an interrupt or a close, plus the live session's settings, answers and steers. A follow-up goes like this:
+The reconciler claims a warm sandbox and binds its id. Then it makes one execd call: a background `python -m aidlc.runner daemon` with the grant and a per-attempt link key in that command's env. From then on the runner dials out. It holds one WebSocket to ingest, the link, whose frames are its heartbeat. Every ingest call carries both credentials. The agent child holds neither. The grant also authenticates the runner to credential-broker, so ingest refuses any call without the link key, which goes nowhere but ingest. Ingest pushes the attempt's whole desired state from `directives_for` down the link whenever a row behind it changes: a turn to run, an interrupt or a close, plus the live session's settings, answers and steers. A follow-up goes like this:
 
 1. The API inserts a turn row.
 2. The NOTIFY reaches the link in the same process, and ingest pushes the new set.
@@ -113,19 +113,20 @@ A unique index allows at most one attempt without an outcome per task. Ingest an
 
 ### Agents and credentials
 
-`contracts.AGENTS` is the one registry. Each agent has a wire API, a credential mode, an egress profile (which picks the pool), and an install check. Its `Dialect` in `runner/dialects.py` is how the runner drives it. The API, the gateway's route scoping, the reconciler's pool choice and the image build all read it.
+`contracts.AGENTS` is the one registry, beside `SUBSCRIPTIONS` (how each agent runs on a plan) and `LIVE_CAPS`. Its `Dialect` in `runner/dialects.py` is how the runner drives it. The API, the reconciler's pool choice and the image build all read them.
 
-| Agent | Talks to | Credential in the sandbox |
+Every real agent runs only on its owner's own plan (`agent.auth: "subscription"`, the default for every kind but the stub). We hold no model key and proxy no model traffic, the way a person runs Claude Code on their own machine. `AgentSpec.route` picks a pool per vendor from `contracts.EGRESS`, whose only way out is that vendor's allowlisting CONNECT port on `egress-proxy`, which never sees the traffic.
+
+| Agent | Pool | Credential in the sandbox |
 |---|---|---|
-| `stub` | gateway, Anthropic Messages | per-attempt grant |
-| `claude_code` | gateway, Anthropic Messages (`ANTHROPIC_BASE_URL`) | grant |
-| `copilot` | gateway, BYOK `anthropic`, `COPILOT_OFFLINE=true` | grant |
-| `codex` | gateway, OpenAI Responses (custom provider) | grant |
-| `kiro` | Kiro's own service, through `egress-proxy` | the vendor key, fetched from the gateway with the grant |
+| `stub`, keyless (`auth: "none"`) | `aidlc-runner`, no internet | none: it calls no model |
+| `stub` on a plan | `aidlc-runner-stub`, or `-anthropic` with `stub_in_session` | a fake sign-in, enrolled or typed at the terminal |
+| `claude_code` | `aidlc-runner-anthropic` | the owner's `/login`, typed at the terminal each session, never read or stored |
+| `codex` | `aidlc-runner-openai` | the owner's `auth.json`, from credential-broker |
+| `copilot` | `aidlc-runner-github` | the owner's token, from credential-broker |
+| `kiro` | `aidlc-runner-vendor` | the owner's key, from credential-broker |
 
-The gateway holds every provider key and lets a grant spend only through its own agent's wire API. Kiro is the explicit exception. It is off unless the tenant opts in (`allow_vendor_keys`) and the gateway holds a key. It runs in its own pool, whose only way out is a CONNECT-only proxy that allows Kiro's hosts on 443 and never sees the traffic. The residual risk is stated, not hidden: the agent, or a person at that sandbox's terminal, can read the key.
-
-An agent can also run on its owner's own plan (`agent.auth: "subscription"`). Then `AgentSpec.route` picks a pool per vendor from `contracts.EGRESS`: `aidlc-runner-anthropic`, `-openai`, `-github`, the shared `-vendor` for Kiro, and `-stub` for kind. Those pools have no route to `llm-gateway`, except the shared Kiro pool, and the gateway refuses subscription grants anyway. Stored credentials (Codex, Copilot, Kiro) come from `credential-broker`, the only process that can decrypt them. The anthropic pool has no route to it. Such a task obeys owner-only rules from `domain.authorize`: only the owner drives it or opens its terminal, and `dispatch-attach` checks again when it redeems a ticket. [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) has the design and what the build changed.
+Stored credentials (Codex, Copilot, Kiro) come from `credential-broker`, the only process that can decrypt them. The anthropic pool has no route to it. A plan task obeys owner-only rules from `domain.authorize`: only the owner drives it or opens its terminal, and `dispatch-attach` checks again when it redeems a ticket. The keyless stub runs on no one's plan, so anyone in the tenant may act on it. [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) has the design and what the build changed.
 
 ### Isolation layers
 
@@ -133,8 +134,8 @@ An agent can also run on its owner's own plan (`agent.auth: "subscription"`). Th
 |---|---|---|
 | Runtime | gVisor from the Pool template. A ValidatingAdmissionPolicy rejects any pod in `aidlc-os-sandboxes` without it | Kata or Firecracker on KVM pools: change the Pool's `runtimeClassName` and the policy |
 | Pod | PSS `restricted`, uid 10001, drop ALL, RuntimeDefault seccomp, no SA token | same |
-| Network | Default deny. Egress to DNS, git and ingest, plus whatever the pool's `EGRESS` rule allows: `llm-gateway`, its own `egress-proxy` port, `credential-broker`. `python -m aidlc.egress_render` generates every pool's policy. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
-| Credentials | Company mode: the grant and the link key, in the runner's start-command env, never in a CR or file. The link key goes out on the attempt's first start only, and the runner is undumpable, so the agent's uid cannot read it (proven by `check-isolation.sh`). Provider keys only in the gateway. Subscription mode: the grant as above, plus the owner's own vendor credential in a file under `HOME` or in the CLI child's env | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
+| Network | Default deny. Egress to DNS, git and ingest, plus whatever the pool's `EGRESS` rule allows: its own `egress-proxy` port, `credential-broker`. `python -m aidlc.egress_render` generates every pool's policy. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
+| Credentials | The grant and the link key, in the runner's start-command env, never in a CR or file. The link key goes out on the attempt's first start only, and the runner is undumpable, so the agent's uid cannot read it (proven by `check-isolation.sh`). The owner's own vendor credential sits in a file under `HOME` or in the CLI child's env. No model key of ours exists | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
 
 ## Live sessions
 
@@ -217,7 +218,7 @@ A deny's reason reaches the agent in one of three ways, per `LIVE_CAPS[kind].den
 
 ### Vendors
 
-ACP is the one protocol at the runner-to-agent hop. Each vendor's quirks live in its `Dialect` and its static `LIVE_CAPS` row. `tests/test_dialects.py` pins both to `tests/fixtures/acp/<kind>.json`, captured by `scripts/capture_acp.sh` from the pinned adapter in the agent image against the canned gateway. Each capture ran a permission-gated shell turn with a steer, then a model switch and a second turn. The e2e `agents` scenario then ran Claude Code, Copilot and Codex on kind in mode `ask`, with alice allowing the shell tool.
+ACP is the one protocol at the runner-to-agent hop. Each vendor's quirks live in its `Dialect` and its static `LIVE_CAPS` row. `tests/test_dialects.py` pins both to `tests/fixtures/acp/<kind>.json`. Those were captured from the pinned adapter in the agent image against a canned model endpoint that has since been removed with `llm-gateway`, so a recapture now needs a real plan per vendor. Each capture ran a permission-gated shell turn with a steer, then a model switch and a second turn. Before the removal, an e2e scenario also ran Claude Code, Copilot and Codex on kind in mode `ask`, with alice allowing the shell tool. Kind now runs real agents only on a person's plan, which the suite cannot sign in to.
 
 | Agent | In the pod | Observed against the pinned build | Assumed, not observed |
 |---|---|---|---|
@@ -251,7 +252,7 @@ The only way into a pod is the OpenSandbox server proxy, which does not authenti
 
 ### Measured latencies
 
-Measured on kind on a Mac with `uv run --with websockets python scripts/e2e.py live_stream live_permission live_interrupt` (`.local/e2e-live-latency.txt`). The client runs on the host and reaches dispatch-api through the NodePort. The agent is the stub, and the gateway answers canned. Each time is taken on the client's monotonic clock, from sending a frame to the arrival of the frame named.
+Measured on kind on a Mac with `uv run --with websockets python scripts/e2e.py live_stream live_permission live_interrupt` (`.local/e2e-live-latency.txt`). The client runs on the host and reaches dispatch-api through the NodePort. The agent is the stub. At the time it made one call to a canned model endpoint per turn, which no longer exists. Each time is taken on the client's monotonic clock, from sending a frame to the arrival of the frame named.
 
 | What | Median (min to max, n) | What it includes |
 |---|---|---|
@@ -272,17 +273,17 @@ For comparison, a follow-up through the old long poll measured 0.34 s from POST 
 - We accept deltas riding Postgres NOTIFY, with its 8000-byte payload cap and Postgres on the hot path, in exchange for no sticky routing and no new broker.
 - We accept a per-person driver lease, so two tabs of one person can both send, in exchange for moving between devices without a takeover.
 - We accept that a lost sandbox expires its open prompts, and that the re-run turn asks again unless an allow rule covers it, in exchange for sandboxes that still hold nothing worth saving.
-- We accept running Claude on a person's own subscription through `claude-agent-acp`, which is the Agent SDK, in exchange for live features on that plan. Anthropic's Agent SDK overview says it does not allow third-party products to offer claude.ai login "unless previously approved". The team decided on 2026-10-26 not to ask, treating these sessions as a person's own Claude Code use (`decisions.tsv`). The Claude disclosure (version `2026-10-26.1`) tells each owner, including that Anthropic may bill these sessions as extra usage.
+- We accept running Claude on a person's own subscription through `claude-agent-acp`, which is the Agent SDK, in exchange for live features on that plan. Anthropic's Agent SDK overview says it does not allow third-party products to offer claude.ai login "unless previously approved". The team decided on 2026-10-26 not to ask, treating these sessions as a person's own Claude Code use (`decisions.tsv`). The Claude disclosure (since version `2026-10-26.1`) tells each owner, including that Anthropic may bill these sessions as extra usage.
 
 ### Open questions and risks
 
 1. **Codex's own sandbox under gVisor.** In `ask` and `plan`, Codex runs in `read-only`, where it runs read-only commands in its own bubblewrap sandbox without asking. The capture logged that no `bubblewrap` was on `PATH`, so Codex used its bundled one. Whether that sandbox works inside a gVisor pod, and what Codex does when it does not, was not tested on kind.
 2. **Codex after a model switch.** The turn captured after the switch to `gpt-5.5` was a one-sentence text reply. No tool call on the switched model has been observed.
-3. **Claude model aliases.** `claude-agent-acp` offers aliases (`default`, `opus`, `fable`, `sonnet`, `haiku`), not model ids. The pinned SDK decides what each alias means, and the gateway must route whatever id that is. A pinned-version bump can move an alias.
-4. **The Copilot shim's limits.** No questions, no diffs, no `session/load` (a respawn starts cold with briefs), and no plan mode. Does the SDK's runtime honour every `COPILOT_PROVIDER_*` setting the CLI does, beyond the BYOK case tested?
+3. **Claude model aliases.** `claude-agent-acp` offers aliases (`default`, `opus`, `fable`, `sonnet`, `haiku`), not model ids. The pinned SDK decides what each alias means, and the owner's plan decides which it may use. A pinned-version bump can move an alias.
+4. **The Copilot shim's limits.** No questions, no diffs, no `session/load` (a respawn starts cold with briefs), and no plan mode. The shim was captured on BYOK to the old canned endpoint; a turn on a real Copilot plan through it has not been observed.
 5. **Kiro is unverified.** No turn has run against a real Kiro account, so its modes, prompts and errors are untested. It stays `experimental`, with conservative caps (`auto`, `ask`, no steer, no model switch).
 6. **A real Claude subscription on the live path.** Kind proves the gate, the expiry blocker and the respawn with the stub. A real sign-in, a real stream, and the exact text of a real limit or expiry through `claude-agent-acp` have each been seen once at most. The `Authentication required` mapping comes from the adapter's 0.95.0 source.
-7. **The Agent SDK and claude.ai login.** Anthropic's Agent SDK overview bars third-party products from offering claude.ai login unless Anthropic approved it. Gateway mode hides the method (`--hide-claude-auth`). A subscription session now uses it, by the team's decision and without that approval. The risk falls on each owner's Claude account, and legal should still review it.
+7. **The Agent SDK and claude.ai login.** Anthropic's Agent SDK overview bars third-party products from offering claude.ai login unless Anthropic approved it. Every Claude session now uses it, by the team's decision and without that approval. With `llm-gateway` gone there is no company-key fallback: if Anthropic objects, Claude goes until it is approved or runs through the plain `claude` CLI again. The risk falls on each owner's Claude account, and legal should still review it.
 8. **Question answers are stored unredacted.** A person types them, and they go to the agent and into `permission_answer.unredacted_values` as typed. Should we store only their shape?
 9. **Delta fan-out at scale.** At what session count does NOTIFY for deltas need its own fan-out? Multi-replica dispatch-api was not tested on kind.
 10. **Local clients need a person's own credential.** `aidlc login` saves a tenant token and a name, which only kind trusts as `X-Actor`. Production needs the OIDC device flow, the same open question as [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) question 1.
@@ -305,14 +306,14 @@ The first three rows come from the full e2e run on the live path (`.local/e2e-fu
 - We accept that a duplicate sandbox can exist for about one tick after a lost create response, in exchange for a dedup with no timing assumption.
 - We accept up to 60 s to notice a runner that crashed without reporting, in exchange for no per-tick execd calls.
 - We accept that a retried attempt starts its agent cold, with briefs of earlier turns instead of the native session, in exchange for sandboxes that hold nothing worth saving.
-- We accept that a person at the terminal can read the grant (and Kiro's key) from the agent's `/proc/<pid>/environ`, in exchange for never writing either to disk or to the cluster. Both are per-session, and the grant is budgeted and expiring. The link key is not readable that way, because the runner that holds it is undumpable and a repeated start never carries it. A process of the agent's uid that already runs at the runner's first start could still read it while Python starts. In the pods probed on kind, the only other processes were OpenSandbox's own: task-executor, execd and their shells.
+- We accept that the owner at the terminal can read their own Copilot token or Kiro key from the agent's `/proc/<pid>/environ`, in exchange for never writing either to disk in the pod. The agent child never holds the grant. The grant and the link key are not readable that way, because the runner that holds it is undumpable and a repeated start never carries it. A process of the agent's uid that already runs at the runner's first start could still read it while Python starts. In the pods probed on kind, the only other processes were OpenSandbox's own: task-executor, execd and their shells.
 - We accept a third Deployment (`dispatch-attach`) in exchange for the OpenSandbox key staying out of the process sandboxes can reach.
-- We accept the gateway's canned mode on kind, so the real CLIs run end to end without provider keys. `up.sh` turns it on only when no provider key is set, the manifests never do, and it never reports a vendor key. The e2e "real CLI" checks therefore prove argv, env, gateway routing and stream parsing, not a model's work.
+- We accept that every real agent needs a person's own plan, in exchange for holding no model key and running no model proxy. There is no company-key mode: an unattended batch task needs a stored credential (Codex, Copilot, Kiro where their terms allow), so Claude runs only interactive sessions. Kind's e2e suite runs the stub only, so argv, env and stream parsing of the real CLIs rest on the unit tests and the old captures.
 
 ## Open questions and risks
 
 - OpenSandbox's lifecycle API is 0.1.0 and its server runs single-active. With it down, nothing starts or attaches, but nothing is wrongly failed either (`BackendUnavailable` stops the tick). Is that availability enough for the next stage?
 - Warm pools cost memory around the clock. Who sizes `bufferMin` and `poolMax` against the sum of tenant quotas? A pool miss is not an error: the claim waits for a pod (measured 1.7-3.8 s).
-- Codex and Kiro have no native turn or budget cap. Should the gateway meter spend against `grant.max_budget_usd` before they ship? Kiro's spend never passes the gateway.
+- No agent's spend passes us, so nothing caps it but the owner's plan. Is a plan's own limit enough, or does a tenant need a per-task cap the agents enforce themselves?
 - Kiro's ACP turn was never captured from a real run, because it needs a real key. Its dialect is unverified.
 - Should a person be allowed to type in the terminal while a turn runs? Today they may.

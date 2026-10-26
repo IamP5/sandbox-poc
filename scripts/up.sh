@@ -15,13 +15,18 @@ if ! kind get clusters | grep -qx "$CLUSTER"; then
 fi
 kubectl config use-context "kind-$CLUSTER" >/dev/null
 
-helm repo add kedacore https://kedacore.github.io/charts >/dev/null 2>&1 || true
-helm upgrade --install keda kedacore/keda --version 2.21.0 -n keda --create-namespace --wait >/dev/null
 kubectl get runtimeclass gvisor >/dev/null 2>&1 || ./deploy/kind/install-gvisor.sh
 
 # Leftovers of the Job backend: admission is admit() now, and sandboxes live in aidlc-os-sandboxes.
 helm uninstall kueue -n kueue-system >/dev/null 2>&1 || true
 kubectl delete namespace aidlc-sandboxes kueue-system --ignore-not-found --wait=false >/dev/null
+# Leftovers of llm-gateway: every agent runs on its owner's plan now, so nothing holds a model key or scales on it.
+kubectl -n aidlc-system delete scaledobject.keda.sh/llm-gateway triggerauthentication.keda.sh/postgres-keda \
+  --ignore-not-found >/dev/null 2>&1 || true
+kubectl -n aidlc-system delete deploy/llm-gateway svc/llm-gateway secret/provider-keys configmap/gateway-capabilities \
+  --ignore-not-found >/dev/null
+helm uninstall keda -n keda >/dev/null 2>&1 || true
+kubectl delete namespace keda --ignore-not-found --wait=false >/dev/null
 
 docker build -q -t aidlc/dispatch:dev -f deploy/images/dispatch.Dockerfile . >/dev/null
 docker build -q -t aidlc/git-server:dev -f deploy/images/git-server.Dockerfile deploy/images >/dev/null
@@ -34,7 +39,7 @@ kubectl apply -f deploy/k8s/00-namespaces.yaml -f deploy/opensandbox/10-sandboxe
 
 # Secrets are generated once and kept in .local/ so re-runs do not rotate them under running pods.
 [[ -f $STATE/grant-signing.pem ]] || uv run python -m aidlc.grant "$STATE"
-for name in superuser api reconciler keda attach broker git-push; do
+for name in superuser api reconciler attach broker git-push; do
   [[ -f $STATE/$name.pw ]] || openssl rand -hex 16 | tr -d "\n" > "$STATE/$name.pw"
 done
 [[ -f $STATE/opensandbox-api-key ]] || openssl rand -hex 24 | tr -d "\n" > "$STATE/opensandbox-api-key"
@@ -70,7 +75,7 @@ apply_secret aidlc-system grant-verify --from-file=grant-verify.pem="$STATE/gran
 apply_secret aidlc-system git-push --from-file=token="$STATE/git-push.pw"
 apply_secret aidlc-system postgres-auth \
   --from-file=superuser="$STATE/superuser.pw" --from-file=api="$STATE/api.pw" \
-  --from-file=reconciler="$STATE/reconciler.pw" --from-file=keda="$STATE/keda.pw" --from-file=attach="$STATE/attach.pw" \
+  --from-file=reconciler="$STATE/reconciler.pw" --from-file=attach="$STATE/attach.pw" \
   --from-file=broker="$STATE/broker.pw" \
   --from-literal=demo-token-sha256="$demo_sha"
 apply_secret aidlc-system broker-kek --from-file=kek="$STATE/broker-kek.bin"
@@ -79,13 +84,6 @@ apply_secret aidlc-system broker-tls --from-file=tls.crt="$STATE/broker-tls.pem"
 # The runners in broker-reachable pools trust the broker through this CA; it is public, so a ConfigMap.
 kubectl -n aidlc-os-sandboxes create configmap broker-ca --from-file=ca.crt="$STATE/broker-ca.pem" \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-provider_args=()
-[[ -n ${ANTHROPIC_API_KEY:-} ]] && provider_args+=(--from-literal=anthropic="$ANTHROPIC_API_KEY")
-[[ -n ${OPENAI_API_KEY:-} ]] && provider_args+=(--from-literal=openai="$OPENAI_API_KEY")
-[[ -n ${KIRO_API_KEY:-} ]] && provider_args+=(--from-literal=kiro="$KIRO_API_KEY")
-if ((${#provider_args[@]})); then
-  apply_secret aidlc-system provider-keys "${provider_args[@]}"
-fi
 kubectl -n aidlc-system create configmap postgres-schema --from-file=schema.sql=db/schema.sql \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
@@ -96,25 +94,12 @@ fi
 helm upgrade --install opensandbox "$STATE/opensandbox-src/manifests/charts/opensandbox" --dependency-update \
   -n opensandbox-system -f deploy/opensandbox/values.yaml --wait --timeout 6m >/dev/null
 
-# The ConfigMap must exist before dispatch-api starts; the block below fills it.
-kubectl -n aidlc-system create configmap gateway-capabilities --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl apply -f deploy/k8s/ -f deploy/opensandbox/20-pools.yaml -f deploy/opensandbox/30-egress.yaml >/dev/null
-# With no provider key at all (this kind PoC), canned answers stand in so the real CLIs run end to end.
-# Any key turns this off; the manifests never set it, so a copied deployment never fakes a model.
-canned=$([[ -z ${ANTHROPIC_API_KEY:-}${OPENAI_API_KEY:-} ]] && echo true || echo false)
-kubectl -n aidlc-system set env deploy/llm-gateway GATEWAY_CANNED_AVAILABLE="$canned" >/dev/null
-# What the gateway can serve, for the API's agent gate. Booleans only; the keys stay in provider-keys.
-has() { [[ -n $1 || $canned == true ]] && echo true || echo false; }
-printf '{"ok": true, "upstreams": {"anthropic_messages": %s, "openai_responses": %s}, "vendor_keys": {"kiro": %s}}' \
-  "$(has "${ANTHROPIC_API_KEY:-}")" "$(has "${OPENAI_API_KEY:-}")" "$([[ -n ${KIRO_API_KEY:-} ]] && echo true || echo false)" \
-  > "$STATE/gateway-capabilities.json"
-kubectl -n aidlc-system create configmap gateway-capabilities --from-file=capabilities.json="$STATE/gateway-capabilities.json" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n aidlc-os-sandboxes delete pool spike spike-gvisor --ignore-not-found >/dev/null
 
 # A pod reads its Secrets only at start, so tie each consumer's pod template to the secret contents.
 secrets_hash=$(cat "$STATE"/*.pw "$STATE"/*.pem "$STATE/opensandbox-api-key" "$STATE/broker-kek.bin" | shasum -a 256 | cut -c1-16)
-for d in git-server dispatch-api dispatch-reconciler dispatch-attach llm-gateway credential-broker; do
+for d in git-server dispatch-api dispatch-reconciler dispatch-attach credential-broker; do
   kubectl -n aidlc-system patch deploy "$d" --type merge >/dev/null \
     -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"aidlc.io/secrets-hash\":\"$secrets_hash\"}}}}}"
 done

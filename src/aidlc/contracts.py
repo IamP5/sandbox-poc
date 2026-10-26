@@ -5,7 +5,7 @@ that command's env. From then on it holds one outbound WebSocket to ingest (the 
 down, events and deltas go up, and it PUTs one TurnReport per turn and one FinalReport before it exits. Nothing calls into the sandbox per turn, and nothing is mounted
 into it: pool sandboxes take no per-request volumes.
 
-Runner env: AIDLC_GRANT, AIDLC_LINK_KEY, INGEST_URL, GATEWAY_URL, GIT_URL (read-only clone).
+Runner env: AIDLC_GRANT, AIDLC_LINK_KEY, INGEST_URL, GIT_URL (read-only clone).
 The sandbox never pushes. The control plane publishes each checkpoint as a commit on aidlc/<task_id>.
 """
 from __future__ import annotations
@@ -24,8 +24,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 GRANT_ENV = "AIDLC_GRANT"
 GRANT_HEADER = "Authorization"  # value: "Bearer <grant>"
 # Per attempt, beside the grant, on every ingest call: the link upgrade, GET /input and the report PUTs. Only the
-# runner holds it. The agent child holds the grant as its API key and never sees this, so it cannot open or
-# supersede the link, read the input, or PUT a forged report.
+# runner holds it. The agent child sees neither, so it cannot open or supersede the link, read the input, or PUT a
+# forged report.
 LINK_KEY_ENV = "AIDLC_LINK_KEY"
 LINK_KEY_HEADER = "X-AIDLC-Link-Key"
 
@@ -43,44 +43,30 @@ class ExitCode(IntEnum):
 
 
 class AgentKind(StrEnum):
-    STUB = "stub"  # fake CLI that prints Claude stream-json; deterministic, keyless
+    STUB = "stub"  # fake ACP agent; deterministic, and keyless unless it rehearses a plan
     CLAUDE_CODE = "claude_code"
     COPILOT = "copilot"
     CODEX = "codex"
     KIRO = "kiro"
 
 
-class Wire(StrEnum):
-    """What the agent speaks to llm-gateway. The gateway routes by path, so this also picks the upstream key."""
-
-    ANTHROPIC_MESSAGES = "anthropic_messages"  # POST /v1/messages
-    OPENAI_RESPONSES = "openai_responses"  # POST /v1/responses
-    NONE = "none"  # the agent never calls the gateway for LLM traffic (Kiro)
-
-
-WIRE_PATHS: Mapping[Wire, tuple[str, ...]] = MappingProxyType({
-    Wire.ANTHROPIC_MESSAGES: ("/v1/messages", "/v1/messages/count_tokens"),
-    Wire.OPENAI_RESPONSES: ("/v1/responses",),
-    Wire.NONE: (),
-})
-
-
 class AuthMode(StrEnum):
-    GATEWAY = "gateway"  # the per-attempt grant is the agent's API key; llm-gateway holds the company key
+    """Every real agent runs on its owner's own plan. We hold no model key and proxy no model traffic."""
+
+    NONE = "none"  # the stub only: it calls no model and holds no credential
     SUBSCRIPTION = "subscription"  # the task owner's own vendor plan; the vendor CLI talks to the vendor directly
 
 
 class Credential(StrEnum):
-    GATEWAY_GRANT = "gateway_grant"  # the per-attempt grant is the agent's API key; the gateway swaps it
-    VENDOR_KEY = "vendor_key"  # the agent needs the vendor's own key in the sandbox (Kiro); tenant opt-in
+    NONE = "none"  # the keyless stub
     USER_SEAT = "user_seat"  # the owner's own plan; nothing of ours is the agent's API key
 
 
 class EgressProfile(StrEnum):
     """Picks the pool, whose pod label (the value) selects the NetworkPolicy. Pool mode takes no per-request policy."""
 
-    GATEWAY_ONLY = "sandbox"
-    KIRO = "sandbox-vendor"  # company-key and subscription Kiro share it; the label keeps its first name
+    OFFLINE = "sandbox"  # the keyless stub: no internet at all
+    KIRO = "sandbox-vendor"  # the label keeps its first name
     ANTHROPIC = "sandbox-anthropic"
     OPENAI = "sandbox-openai"
     GITHUB = "sandbox-github"
@@ -94,7 +80,6 @@ class EgressRule:
     pool: str
     proxy_port: int | None  # egress-proxy listens here with `hosts` as its allowlist; None = no internet at all
     hosts: tuple[str, ...]  # CONNECT on 443 only; ".x" matches x and its subdomains, anything else matches exactly
-    gateway: bool  # llm-gateway: company LLM traffic, and the company Kiro key fetch
     broker: bool  # credential-broker: never for a pool whose credential we must not collect
 
     def __post_init__(self) -> None:
@@ -103,17 +88,15 @@ class EgressRule:
 
 
 EGRESS: Mapping[EgressProfile, EgressRule] = MappingProxyType({
-    EgressProfile.GATEWAY_ONLY: EgressRule("aidlc-runner", None, (), gateway=True, broker=False),
-    EgressProfile.KIRO: EgressRule("aidlc-runner-vendor", 3128, (".kiro.dev", "q.us-east-1.amazonaws.com"),
-                                   gateway=True, broker=True),
+    EgressProfile.OFFLINE: EgressRule("aidlc-runner", None, (), broker=False),
+    EgressProfile.KIRO: EgressRule("aidlc-runner-vendor", 3128, (".kiro.dev", "q.us-east-1.amazonaws.com"), broker=True),
     # No route to the broker: even a buggy runner cannot check a Claude credential in.
     EgressProfile.ANTHROPIC: EgressRule("aidlc-runner-anthropic", 3129, (".anthropic.com", ".claude.com", ".claude.ai"),
-                                        gateway=False, broker=False),
+                                        broker=False),
     EgressProfile.OPENAI: EgressRule("aidlc-runner-openai", 3130, ("chatgpt.com", ".chatgpt.com", "auth.openai.com"),
-                                     gateway=False, broker=True),
-    EgressProfile.GITHUB: EgressRule("aidlc-runner-github", 3131, ("api.github.com", ".githubcopilot.com"),
-                                     gateway=False, broker=True),
-    EgressProfile.STUB: EgressRule("aidlc-runner-stub", None, (), gateway=False, broker=True),
+                                     broker=True),
+    EgressProfile.GITHUB: EgressRule("aidlc-runner-github", 3131, ("api.github.com", ".githubcopilot.com"), broker=True),
+    EgressProfile.STUB: EgressRule("aidlc-runner-stub", None, (), broker=True),
 })
 
 
@@ -135,18 +118,13 @@ class Route:
 
 @dataclass(frozen=True)
 class AgentProfile:
-    """Everything about one agent that is not code. A new agent is one entry here plus one dialect in
-    aidlc.runner.dialects. Tests pin set(AGENTS) == set(AgentKind) == set(DIALECTS), so the lists cannot drift.
-    `credential` and `egress` are its gateway-mode route; subscription mode routes through SUBSCRIPTIONS.
+    """Everything about one agent that is not code. A new agent is one entry here, one in SUBSCRIPTIONS, and one
+    dialect in aidlc.runner.dialects. Tests pin set(AGENTS) == set(AgentKind) == set(DIALECTS), so the lists cannot
+    drift.
     """
 
     kind: AgentKind
-    wire: Wire
-    credential: Credential
-    egress: EgressProfile
-    default_model: str
     install_check: tuple[str, ...]  # argv the image build runs; exit 0 means installed
-    native_caps: bool = False  # the CLI enforces max_turns and max_budget_usd itself
     experimental: bool = False  # event schema never captured from a real run
 
 
@@ -154,17 +132,11 @@ _A = AgentProfile
 AGENTS: Mapping[AgentKind, AgentProfile] = MappingProxyType({
     p.kind: p
     for p in (
-        _A(AgentKind.STUB, Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
-           EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("python", "-m", "aidlc.runner.stub_acp", "--version"),
-           native_caps=True),
-        _A(AgentKind.CLAUDE_CODE, Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
-           EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("claude", "--version"), native_caps=True),
-        _A(AgentKind.COPILOT, Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
-           EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("copilot", "--version")),
-        _A(AgentKind.CODEX, Wire.OPENAI_RESPONSES, Credential.GATEWAY_GRANT,
-           EgressProfile.GATEWAY_ONLY, "gpt-5.5-codex", ("codex", "--version")),
-        _A(AgentKind.KIRO, Wire.NONE, Credential.VENDOR_KEY,
-           EgressProfile.KIRO, "auto", ("kiro-cli", "--version"), experimental=True),
+        _A(AgentKind.STUB, ("python", "-m", "aidlc.runner.stub_acp", "--version")),
+        _A(AgentKind.CLAUDE_CODE, ("claude", "--version")),
+        _A(AgentKind.COPILOT, ("copilot", "--version")),
+        _A(AgentKind.CODEX, ("codex", "--version")),
+        _A(AgentKind.KIRO, ("kiro-cli", "--version"), experimental=True),
     )
 })
 
@@ -285,7 +257,7 @@ SUBSCRIPTIONS: Mapping[AgentKind, SubscriptionProfile] = MappingProxyType({
     AgentKind.CLAUDE_CODE: _S(
         Connect.IN_SESSION, Storage.NONE, rotates=False, max_live_per_owner=2, egress=EgressProfile.ANTHROPIC,
         artifacts=(Artifact(ArtifactKind.FILE, ".claude/.credentials.json", readable=False),),
-        terms_url="https://code.claude.com/docs/en/legal-and-compliance", disclosure_version="2026-10-26.1",
+        terms_url="https://code.claude.com/docs/en/legal-and-compliance", disclosure_version="2026-10-26.2",
         tenant_attestation="anthropic_commercial_terms"),
     AgentKind.CODEX: _S(
         Connect.ENROLL, Storage.SEALED, rotates=True, max_live_per_owner=1, egress=EgressProfile.OPENAI,
@@ -401,40 +373,28 @@ class LivePolicy(BaseModel):
     permission_timeout_s: int | None = Field(None, ge=30, le=8 * 3600)  # None = what the turn has left when asked
 
 
-class GatewayHealth(BaseModel):
-    """GET llm-gateway /healthz: which upstream keys and vendor keys it holds."""
-
-    ok: bool
-    upstreams: dict[Wire, bool] = {}
-    vendor_keys: dict[AgentKind, bool] = {}
-
-
-def agent_available(kind: AgentKind, health: GatewayHealth, tenant_allows_vendor_keys: bool) -> bool:
-    """The API's 422 gate. The stub needs nothing: the gateway answers it with canned responses."""
-    profile = AGENTS[kind]
-    if kind is AgentKind.STUB:
-        return True
-    if profile.credential is Credential.VENDOR_KEY:
-        return tenant_allows_vendor_keys and health.vendor_keys.get(kind, False)
-    return health.upstreams.get(profile.wire, False)
-
-
 class AgentSpec(BaseModel):
     model_config = ConfigDict(frozen=True)
     kind: AgentKind = AgentKind.STUB
-    auth: AuthMode = AuthMode.GATEWAY
-    model: str | None = None  # None = the profile's default_model
-    max_turns: int = Field(40, ge=1, le=500)  # per turn; enforced by the CLI only where native_caps
-    max_budget_usd: float = Field(5.0, gt=0, le=200)  # per task; carried in the grant. A plan's spend never passes us
+    auth: AuthMode = AuthMode.NONE  # left out: none for the stub, subscription for every real agent
+    model: str | None = None  # None = the plan's own default
+    max_turns: int = Field(40, ge=1, le=500)  # per turn
     max_ai_credits: int | None = Field(None, ge=30)  # Copilot on a subscription only: the CLI's own soft cap
     stub_sleep_s: int = Field(2, ge=0, le=3600)
     stub_in_session: bool = False  # stub on a subscription: sign in at the terminal like Claude instead of enrolling
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_auth(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "auth" not in data and data.get("kind", AgentKind.STUB) != AgentKind.STUB:
+            return {**data, "auth": AuthMode.SUBSCRIPTION}
+        return data
+
     @model_validator(mode="after")
     def _subscription_rules(self) -> AgentSpec:
         sub = self.auth is AuthMode.SUBSCRIPTION
-        if sub and self.kind not in SUBSCRIPTIONS:
-            raise ValueError(f"{self.kind.value} has no subscription mode")
+        if not sub and self.kind is not AgentKind.STUB:
+            raise ValueError(f"{self.kind.value} runs on its owner's own plan: auth must be subscription")
         if self.max_ai_credits is not None and not (sub and self.kind is AgentKind.COPILOT):
             raise ValueError("max_ai_credits applies to copilot on a subscription only")
         if self.stub_in_session and not (sub and self.kind is AgentKind.STUB):
@@ -442,13 +402,9 @@ class AgentSpec(BaseModel):
         return self
 
     @property
-    def resolved_model(self) -> str:
-        return self.model or AGENTS[self.kind].default_model
-
-    @property
     def subscription(self) -> SubscriptionProfile | None:
-        """None in gateway mode."""
-        if self.auth is AuthMode.GATEWAY:
+        """None for the keyless stub."""
+        if self.auth is AuthMode.NONE:
             return None
         return STUB_IN_SESSION if self.stub_in_session else SUBSCRIPTIONS[self.kind]
 
@@ -456,8 +412,7 @@ class AgentSpec(BaseModel):
     def route(self) -> Route:
         if (sub := self.subscription) is not None:
             return Route(Credential.USER_SEAT, sub.egress)
-        profile = AGENTS[self.kind]
-        return Route(profile.credential, profile.egress)
+        return Route(Credential.NONE, EgressProfile.OFFLINE)
 
     @property
     def live_caps(self) -> LiveCaps:

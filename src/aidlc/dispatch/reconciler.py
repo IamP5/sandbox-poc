@@ -17,7 +17,7 @@ import secrets
 import time
 from datetime import UTC, datetime
 
-from aidlc.contracts import GRANT_ENV, LINK_KEY_ENV, Credential, EgressRule
+from aidlc.contracts import GRANT_ENV, LINK_KEY_ENV, EgressRule
 from aidlc.dispatch.backend import BackendUnavailable, PoolBusy, SandboxBackend
 from aidlc.dispatch.domain import (
     Action,
@@ -52,8 +52,8 @@ SANDBOX_TTL_SLACK_S = 300  # the provider's own expiry, a backstop behind decide
 
 
 class RunnerEnv:
-    def __init__(self, ingest_url: str, gateway_url: str, git_url: str) -> None:
-        self.ingest_url, self.gateway_url, self.git_url = ingest_url, gateway_url, git_url
+    def __init__(self, ingest_url: str, git_url: str) -> None:
+        self.ingest_url, self.git_url = ingest_url, git_url
 
     def for_first_start(self, grant: str, link_key: str, rule: EgressRule) -> dict[str, str]:
         return {**self.for_restart(grant, rule), LINK_KEY_ENV: link_key}
@@ -62,7 +62,6 @@ class RunnerEnv:
         return {
             GRANT_ENV: grant,
             "INGEST_URL": self.ingest_url,
-            "GATEWAY_URL": self.gateway_url,
             "GIT_URL": self.git_url,
             "HOME": SANDBOX_HOME,
             "WORKSPACE": "/workspace/repo",
@@ -191,9 +190,7 @@ class Reconciler:
         grant = AttemptGrant(
             task_id=ref.task_id, attempt_no=ref.attempt_no, sandbox_id=sandbox_id, tenant=task.tenant,
             owner=spec.owner, agent=spec.agent.kind, auth=spec.agent.auth, purpose=spec.purpose,
-            storage=sub.storage if (sub := spec.agent.subscription) else None,
-            vendor_key=route.credential is Credential.VENDOR_KEY, max_budget_usd=spec.agent.max_budget_usd,
-            exp=int(time.time()) + grant_ttl_s(spec),
+            storage=sub.storage if (sub := spec.agent.subscription) else None, exp=int(time.time()) + grant_ttl_s(spec),
         )
         key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
         signed = sign(grant, self.signing_key)
@@ -254,7 +251,7 @@ async def main() -> None:
         OpenSandboxBackend(OpenSandboxConfig.from_env()),
         Publisher(env["GIT_URL"], env["GIT_PUSH_TOKEN"]),
         signing_key,
-        RunnerEnv(env["INGEST_URL"], env["GATEWAY_URL"], env["GIT_URL"]),
+        RunnerEnv(env["INGEST_URL"], env["GIT_URL"]),
     )
     wake = asyncio.Event()
     listener = asyncio.create_task(listen_forever(dsn, ["task_changed"], lambda _ch, _p: wake.set(), wake.set))

@@ -8,7 +8,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 
-from test_api import admin, api, bound, deps, gateway, new_task, rec  # noqa: F401
+from test_api import admin, api, bound, deps, new_task, rec  # noqa: F401
 from test_client_attach import DIFF, TOKEN, Runner, world
 from test_live_api import PERMISSION
 
@@ -119,8 +119,8 @@ async def turn_1_done(r: Runner) -> None:
     await r.finish(1)
 
 
-async def test_initialize_then_session_load_replays_the_log_before_answering(api_pool, gateway, database, api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url) as editor:
+async def test_initialize_then_session_load_replays_the_log_before_answering(api_pool, database, api, rec):
+    async with world(api_pool, database, api, rec) as (r, proxy), Editor.bridge(proxy.url) as editor:
         await turn_1_done(r)
         init = await initialized(editor)
         assert init["protocolVersion"] == 1 and init["agentCapabilities"]["loadSession"] is True
@@ -134,9 +134,9 @@ async def test_initialize_then_session_load_replays_the_log_before_answering(api
         assert modes["currentModeId"] == "ask" and [m["id"] for m in modes["availableModes"]] == ["auto", "ask", "edits", "plan"]
 
 
-async def test_a_new_session_starts_from_now_and_a_prompt_resolves_when_its_turn_finishes(api_pool, gateway, database,
+async def test_a_new_session_starts_from_now_and_a_prompt_resolves_when_its_turn_finishes(api_pool, database,
                                                                                          api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
+    async with world(api_pool, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
         await turn_1_done(r)
         await initialized(editor)
         new = await editor.call("session/new", {"cwd": "/tmp", "mcpServers": []})
@@ -155,8 +155,8 @@ async def test_a_new_session_starts_from_now_and_a_prompt_resolves_when_its_turn
         assert editor.said("user_message_chunk") == "", "the editor's own prompt is not echoed back"
 
 
-async def test_cancel_interrupts_the_prompts_turn_and_it_stops_cancelled(api_pool, gateway, database, api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
+async def test_cancel_interrupts_the_prompts_turn_and_it_stops_cancelled(api_pool, database, api, rec):
+    async with world(api_pool, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
         await turn_1_done(r)
         await initialized(editor)
         await editor.call("session/new", {"cwd": "/tmp", "mcpServers": []})
@@ -169,9 +169,9 @@ async def test_cancel_interrupts_the_prompts_turn_and_it_stops_cancelled(api_poo
         assert (await prompt)["result"] == {"stopReason": "cancelled"}
 
 
-async def test_a_permission_round_trips_and_survives_a_reconnect_without_a_second_replay(api_pool, gateway, database,
+async def test_a_permission_round_trips_and_survives_a_reconnect_without_a_second_replay(api_pool, database,
                                                                                          api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url) as editor:
+    async with world(api_pool, database, api, rec) as (r, proxy), Editor.bridge(proxy.url) as editor:
         await initialized(editor)
         await editor.call("session/load", {"sessionId": r.task_id, "cwd": "/tmp", "mcpServers": []})
         await r.start(1)
@@ -192,8 +192,8 @@ async def test_a_permission_round_trips_and_survives_a_reconnect_without_a_secon
         assert (answer.request_id, answer.option_id, answer.decision, answer.actor) == ("r-1", "okA", "allow_always", "ana")
 
 
-async def test_session_new_needs_a_task(api_pool, gateway, database, api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url) as editor:
+async def test_session_new_needs_a_task(api_pool, database, api, rec):
+    async with world(api_pool, database, api, rec) as (r, proxy), Editor.bridge(proxy.url) as editor:
         await initialized(editor)
         refused = await editor.call("session/new", {"cwd": "/tmp", "mcpServers": []})
         assert "name the task" in refused["error"]["message"]
@@ -201,8 +201,8 @@ async def test_session_new_needs_a_task(api_pool, gateway, database, api, rec):
         assert named["result"]["sessionId"] == r.task_id
 
 
-async def test_set_mode_configures_and_steering_joins_the_running_turn(api_pool, gateway, database, api, rec):
-    async with world(api_pool, gateway, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
+async def test_set_mode_configures_and_steering_joins_the_running_turn(api_pool, database, api, rec):
+    async with world(api_pool, database, api, rec) as (r, proxy), Editor.bridge(proxy.url, r.task_id) as editor:
         await initialized(editor)
         await editor.call("session/new", {"cwd": "/tmp", "mcpServers": []})
         assert "result" in await editor.call("session/set_mode", {"sessionId": r.task_id, "modeId": "plan"})

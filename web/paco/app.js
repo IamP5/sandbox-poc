@@ -14,7 +14,8 @@ const SPEC_TASKS = [
 const RUN_WITH = {
 	"claude-plan": { label: "Claude Code · my Claude plan", agent: { kind: "claude_code", auth: "subscription" },
 		login: "claude auth login --claudeai", linkHosts: ["claude.com", "claude.ai", "console.anthropic.com"] },
-	"claude-company": { label: "Claude Code · company key", agent: { kind: "claude_code" }, login: null },
+	"stub-keyless": { label: "Stub agent · no sign-in", agent: { kind: "stub" }, login: null,
+		markers: " [stub:stream] [stub:slow] [stub:ask]" },
 	"stub-plan": { label: "Stub agent · fake plan", agent: { kind: "stub", auth: "subscription", stub_in_session: true },
 		login: "aidlc-stub-login --oauth", linkHosts: ["localhost"], markers: " [stub:stream] [stub:slow] [stub:ask]" },
 };

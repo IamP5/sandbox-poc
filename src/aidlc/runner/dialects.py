@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import json
 import re
 import shutil
 import sys
@@ -11,8 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
-
-import httpx
 
 from aidlc.contracts import (
     LIVE_CAPS,
@@ -30,23 +26,7 @@ from .signals import SIGNALS
 
 
 class AgentInfra(Exception):
-    """The agent cannot start for a reason outside it (missing key, unreachable gateway)."""
-
-
-async def wait_for_gateway(gateway: str, wait_s: float) -> None:
-    loop = asyncio.get_running_loop()
-    give_up, delay = loop.time() + wait_s, 0.25
-    async with httpx.AsyncClient(timeout=10) as http:
-        while True:
-            try:
-                await http.get(f"{gateway}/healthz")
-                return
-            except httpx.HTTPError:
-                pass
-            if loop.time() + delay > give_up:
-                raise AgentInfra(f"gateway unreachable for {wait_s:.0f}s")
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 5.0)
+    """The agent cannot start for a reason outside it (nothing checked out for a seat that needs it)."""
 
 
 def proxy_env(url: str | None) -> dict[str, str]:
@@ -65,12 +45,9 @@ class SessionContext:
     inp: RunnerInput
     workspace: Path
     home: Path
-    grant: str
-    gateway_url: str
     egress_proxy_url: str | None = None
     path: str = "/usr/local/bin:/usr/bin:/bin"
     lang: str = "C.UTF-8"
-    gateway_wait_s: float = 120
     seat_env: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -80,10 +57,6 @@ class SessionContext:
     @property
     def subscription(self) -> SubscriptionProfile | None:
         return self.inp.agent.subscription
-
-    @property
-    def gateway(self) -> str:
-        return self.gateway_url.rstrip("/")
 
 
 Classify = Callable[[str, int | None, str, SessionContext], tuple[TurnStatus, str, Blocker | None]]
@@ -98,10 +71,6 @@ CODEX_INFRA = re.compile(r"\b(401|403|5\d\d)\b|unauthorized|forbidden|high deman
                          r"connection refused|stream disconnected", re.IGNORECASE)
 
 
-def gateway_status_is_infra(status: object) -> bool:
-    return isinstance(status, int) and (status in (401, 403) or status >= 500)
-
-
 def classify_by(unreachable: re.Pattern[str] | None) -> Classify:
     def classify(text: str, status: int | None, stderr_tail: str, ctx: SessionContext
                  ) -> tuple[TurnStatus, str, Blocker | None]:
@@ -109,10 +78,8 @@ def classify_by(unreachable: re.Pattern[str] | None) -> Classify:
             blocker = SIGNALS[ctx.kind].classify(status, f"{text} {stderr_tail}".strip(), datetime.now(UTC))
             if blocker is not None:
                 return "blocked", blocker.kind, blocker
-        elif gateway_status_is_infra(status):
-            return "infra", f"LLM API error {status}", None
         if status is None and unreachable is not None and unreachable.search(f"{text} {stderr_tail}"):
-            return "infra", f"gateway unreachable: {text[:300]}", None
+            return "infra", f"vendor unreachable: {text[:300]}", None
         return "agent_failed", (text or stderr_tail.strip()[-500:] or "the agent reported an error")[:500], None
 
     return classify
@@ -173,8 +140,7 @@ class Dialect:
 
 def _stub_argv(ctx: SessionContext) -> list[str]:
     argv = [sys.executable, "-m", "aidlc.runner.stub_acp", "--slug", stub_slug(ctx.inp.task_id),
-            "--sleep", str(ctx.inp.agent.stub_sleep_s), "--gateway-wait", str(ctx.gateway_wait_s),
-            "--state-dir", str(ctx.home / ".stub-acp")]
+            "--sleep", str(ctx.inp.agent.stub_sleep_s), "--state-dir", str(ctx.home / ".stub-acp")]
     if (sub := ctx.subscription) is None:
         return argv
     return [*argv, "--subscription", sub.storage.value, "--credential", str(ctx.home / sub.artifacts[0].name)]
@@ -184,101 +150,44 @@ def _cli(name: str, ctx: SessionContext) -> str:
     return shutil.which(name, path=ctx.path) or name
 
 
-def _stub_env(ctx: SessionContext) -> dict[str, str]:
-    if ctx.subscription is not None:
-        return {}
-    return {"ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant}
-
-
-def _claude_argv(ctx: SessionContext) -> list[str]:
-    return ["claude-agent-acp"] if ctx.subscription is not None else ["claude-agent-acp", "--hide-claude-auth"]
-
-
 def _claude_env(ctx: SessionContext) -> dict[str, str]:
-    common = {"IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-              "CLAUDE_AGENT_ACP_PROTOCOL": "v1", "CLAUDE_CODE_EXECUTABLE": _cli("claude", ctx)}
-    if ctx.subscription is not None:
-        # The owner's /login lives here, and nothing of ours (base URL, token) may outrank it. An unset model leaves
-        # the plan's own default, which the plan always includes.
-        model = {"ANTHROPIC_MODEL": ctx.inp.agent.model} if ctx.inp.agent.model else {}
-        return {**common, "CLAUDE_CONFIG_DIR": str(ctx.home / ".claude"), **model, **proxy_env(ctx.egress_proxy_url)}
-    return {**common, "ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant,
-            "ANTHROPIC_MODEL": ctx.inp.agent.resolved_model}
+    # The owner's /login lives here, and nothing of ours (base URL, token) may outrank it. An unset model leaves the
+    # plan's own default, which the plan always includes.
+    model = {"ANTHROPIC_MODEL": ctx.inp.agent.model} if ctx.inp.agent.model else {}
+    return {"IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_AGENT_ACP_PROTOCOL": "v1",
+            "CLAUDE_CODE_EXECUTABLE": _cli("claude", ctx), "CLAUDE_CONFIG_DIR": str(ctx.home / ".claude"), **model,
+            **proxy_env(ctx.egress_proxy_url)}
 
 
 def _codex_env(ctx: SessionContext) -> dict[str, str]:
-    home = {"CODEX_HOME": str(ctx.home / ".codex"), "CODEX_PATH": _cli("codex", ctx), "NO_BROWSER": "1"}
-    if ctx.subscription is not None:
-        return {**home, **proxy_env(ctx.egress_proxy_url)}
-    return {**home, "GW_TOKEN": ctx.grant}
-
-
-def _codex_config(ctx: SessionContext) -> str:
-    """$CODEX_HOME/config.toml: codex-acp passes no flags to the app-server, and the app-server decides whether a
-    login is needed from its own config, not from the session's."""
-    if ctx.subscription is not None:  # the built-in ChatGPT provider, signed in from $CODEX_HOME/auth.json
-        return 'cli_auth_credentials_store = "file"\n'
-    return (f"model = {json.dumps(ctx.inp.agent.resolved_model)}\n"
-            'model_provider = "aidlc"\n\n'
-            "[model_providers.aidlc]\n"
-            'name = "aidlc llm-gateway"\n'
-            f"base_url = {json.dumps(ctx.gateway + '/v1')}\n"
-            'env_key = "GW_TOKEN"\n'
-            'wire_api = "responses"\n')
+    return {"CODEX_HOME": str(ctx.home / ".codex"), "CODEX_PATH": _cli("codex", ctx), "NO_BROWSER": "1",
+            **proxy_env(ctx.egress_proxy_url)}
 
 
 async def _codex_prepare(ctx: SessionContext) -> dict[str, str]:
+    """$CODEX_HOME/config.toml: codex-acp passes no flags to the app-server, and the app-server decides whether a
+    login is needed from its own config, not from the session's. This one picks the built-in ChatGPT provider,
+    signed in from $CODEX_HOME/auth.json."""
     home = ctx.home / ".codex"
     home.mkdir(parents=True, exist_ok=True)
-    (home / "config.toml").write_text(_codex_config(ctx))
+    (home / "config.toml").write_text('cli_auth_credentials_store = "file"\n')
     return {}
 
 
 def _copilot_env(ctx: SessionContext) -> dict[str, str]:
-    home = {"COPILOT_AUTO_UPDATE": "false", "COPILOT_HOME": str(ctx.home / ".copilot"),
-            "COPILOT_CLI_PATH": _cli("copilot", ctx)}
-    if ctx.subscription is not None:
-        return {**home, **proxy_env(ctx.egress_proxy_url)}
-    # The anthropic provider appends /v1/messages itself.
-    return {**home, "COPILOT_OFFLINE": "true", "COPILOT_PROVIDER_BASE_URL": ctx.gateway.removesuffix("/v1"),
-            "COPILOT_PROVIDER_TYPE": "anthropic", "COPILOT_PROVIDER_BEARER_TOKEN": ctx.grant,
-            "COPILOT_MODEL": ctx.inp.agent.resolved_model}
+    return {"COPILOT_AUTO_UPDATE": "false", "COPILOT_HOME": str(ctx.home / ".copilot"),
+            "COPILOT_CLI_PATH": _cli("copilot", ctx), **proxy_env(ctx.egress_proxy_url)}
 
 
 def _kiro_env(ctx: SessionContext) -> dict[str, str]:
     return {"KIRO_HOME": str(ctx.home / ".kiro"), **proxy_env(ctx.egress_proxy_url)}
 
 
-async def fetch_kiro_key(gateway: str, grant: str, wait_s: float) -> str:
-    url = f"{gateway}/v1/vendor-credentials/kiro"
-    headers = {"Authorization": f"Bearer {grant}"}
-    loop = asyncio.get_running_loop()
-    give_up, delay = loop.time() + min(wait_s, 60), 0.5
-    async with httpx.AsyncClient(timeout=15) as http:
-        while True:
-            try:
-                resp = await http.get(url, headers=headers)
-                if resp.status_code < 500:
-                    break
-            except httpx.HTTPError:
-                pass
-            if loop.time() + delay > give_up:
-                raise AgentInfra("kiro key unavailable: gateway unreachable")
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 5.0)
-    key = resp.json().get("api_key") if resp.status_code == 200 else None
-    if not isinstance(key, str) or not key:
-        raise AgentInfra(f"kiro key unavailable (HTTP {resp.status_code})")
-    return key
-
-
 async def _kiro_prepare(ctx: SessionContext) -> dict[str, str]:
     (ctx.home / ".kiro").mkdir(parents=True, exist_ok=True)
-    if ctx.subscription is not None:
-        if not ctx.seat_env.get("KIRO_API_KEY"):
-            raise AgentInfra("kiro key unavailable: nothing checked out")
-        return {}
-    return {"KIRO_API_KEY": await fetch_kiro_key(ctx.gateway, ctx.grant, ctx.gateway_wait_s)}
+    if not ctx.seat_env.get("KIRO_API_KEY"):
+        raise AgentInfra("kiro key unavailable: nothing checked out")
+    return {}
 
 
 _D = Dialect
@@ -287,12 +196,11 @@ _CODEX_PLAN: dict[Mode, dict[str, str]] = {m: {"collaboration_mode": "plan" if m
 DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
     d.kind: d
     for d in (
-        _D(AgentKind.STUB, _stub_argv, _stub_env,
+        _D(AgentKind.STUB, _stub_argv, lambda ctx: {},
            native_mode={"auto": "auto", "ask": "ask", "edits": "edits", "plan": "plan"}, verified=True),
-        # claude-agent-acp 0.95.0: modes are the SDK's PermissionMode ids; models are its aliases (opus, sonnet).
-        # In gateway mode --hide-claude-auth drops the claude.ai login method and refuses any session a subscription
-        # would pay. On a subscription the flag goes, so the SDK runs on the owner's own /login.
-        _D(AgentKind.CLAUDE_CODE, _claude_argv, _claude_env,
+        # claude-agent-acp 0.95.0: modes are the SDK's PermissionMode ids; models are its aliases (opus, sonnet). It
+        # runs without --hide-claude-auth, so the SDK runs on the owner's own /login.
+        _D(AgentKind.CLAUDE_CODE, lambda ctx: ["claude-agent-acp"], _claude_env,
            native_mode={"auto": "bypassPermissions", "ask": "default", "edits": "acceptEdits", "plan": "plan"},
            verified=True),
         # codex-acp 2.2.2 over the image's codex: the mode is an approval and sandbox preset, and plan is the separate

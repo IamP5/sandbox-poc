@@ -12,12 +12,11 @@ python -m aidlc.runner daemon
 
 | Env var | Value |
 |---|---|
-| `AIDLC_GRANT` | Signed `AttemptGrant`. The runner never writes it to disk. The agent child gets it too, as its gateway key |
+| `AIDLC_GRANT` | Signed `AttemptGrant`. The runner never writes it to disk, and no agent child gets it. It authenticates the runner to ingest and credential-broker |
 | `AIDLC_LINK_KEY` | The attempt's link key (`contracts.LINK_KEY_ENV`), 32 random bytes. Only the runner holds it, and no agent child gets it. Ingest stores its SHA-256 only. Only the attempt's first StartRunner carries it. A repeated start (a lost start response, or a reconciler crash between storing the key's hash and starting the runner) carries the grant alone, because the first runner's agent may already be running and could read the repeat's environ before that runner makes itself undumpable. A runner without a link key exits `5` at once, before the lock, ingest or `state.json`. If the first start never ran, the attempt is lost and retried |
 | `INGEST_URL` | `http://dispatch-api.aidlc-system:8081` |
-| `GATEWAY_URL` | `http://llm-gateway.aidlc-system:8080` |
 | `GIT_URL` | `http://git-server.aidlc-system:8080` (read-only clone) |
-| `EGRESS_PROXY_URL` | Set for pools that reach a vendor: Kiro (`:3128`) and each subscription pool (its `EGRESS` proxy port). Passed to the CLI child as `HTTPS_PROXY`, never used by the runner itself |
+| `EGRESS_PROXY_URL` | Set for every pool that reaches a vendor: its `EGRESS` proxy port, such as `:3129` for anthropic. Passed to the CLI child as `HTTPS_PROXY`, never used by the runner itself |
 | `BROKER_URL` | Set only where the profile stores the credential (`EGRESS[...].broker`): `https://credential-broker.aidlc-system:8083`. Absent in the anthropic pool |
 | `BROKER_CA_FILE` | The broker's TLS CA bundle. Unset = system roots |
 | `HOME` | `/workspace/home` |
@@ -37,7 +36,7 @@ The task and attempt come from the grant body, so the runner needs no other inpu
 
 ## Ingest endpoints
 
-Base `INGEST_URL/internal/v1/attempts/{task_id}/{attempt_no}`. Every call, the link upgrade included, carries two headers: `Authorization: Bearer <grant>` and `X-AIDLC-Link-Key: <link key>` (`contracts.LINK_KEY_HEADER`). The grant's `task_id` and `attempt_no` must match the path. Ingest compares the link key's hash with the one the reconciler stored at StartRunner, in constant time. The agent holds the grant as its gateway key, so without the link key it could read the input or PUT a forged report whose patch becomes a commit.
+Base `INGEST_URL/internal/v1/attempts/{task_id}/{attempt_no}`. Every call, the link upgrade included, carries two headers: `Authorization: Bearer <grant>` and `X-AIDLC-Link-Key: <link key>` (`contracts.LINK_KEY_HEADER`). The grant's `task_id` and `attempt_no` must match the path. Ingest compares the link key's hash with the one the reconciler stored at StartRunner, in constant time. The grant also goes to credential-broker, so ingest wants the link key too, which goes nowhere else. Without it, a leaked grant could read the input or PUT a forged report whose patch becomes a commit.
 
 | Call | Body or answer | Notes |
 |---|---|---|
@@ -107,7 +106,7 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. A
      7. When `history` is non-empty, or the agent lost its session, prefix the prompt with the earlier turns' briefs.
    - `interrupt`: stop the running turn and report it `interrupted` with the partial patch. The session goes on.
    - `close`: no turn runs when this arrives. Snapshot the work tree, which may hold terminal edits made after the last turn. PUT a FinalReport with digest `closed` and exit `0`.
-5. A TurnReport with status `infra` (the agent could not reach the gateway or could not start) makes the daemon PUT a FinalReport with digest `infra` and exit `4`. The next attempt runs that turn again.
+5. A TurnReport with status `infra` (the agent could not reach its vendor or could not start) makes the daemon PUT a FinalReport with digest `infra` and exit `4`. The next attempt runs that turn again.
 6. On SIGTERM, stop the agent, write `state.json` with `143` and exit. There is no FinalReport, because the sandbox is being deleted.
 
 ## The live path: one ACP agent per attempt
@@ -124,15 +123,17 @@ A resent set is therefore a no-op, and a reconnect needs no catch-up protocol. A
 
 ### Dialects
 
-`runner/dialects.py` holds one `Dialect` per `AgentKind`. It is the one place that knows a vendor's quirks: argv, env, the mode and model mappings, the steering method, auth methods to hide, a `prepare` step before each spawn, and `classify` for a failed prompt. `tests/test_dialects.py` pins each dialect and its `LIVE_CAPS` row to `tests/fixtures/acp/<kind>.json`, which `scripts/capture_acp.sh` captured by running the pinned adapter in the agent image against the canned gateway.
+`runner/dialects.py` holds one `Dialect` per `AgentKind`. It is the one place that knows a vendor's quirks: argv, env, the mode and model mappings, the steering method, a `prepare` step before each spawn, and `classify` for a failed prompt. `tests/test_dialects.py` pins each dialect and its `LIVE_CAPS` row to `tests/fixtures/acp/<kind>.json`. They were captured from the pinned adapter in the agent image against a canned model endpoint that went with `llm-gateway`, so a recapture needs a real plan per vendor.
+
+Every real agent runs on its owner's own plan, so no dialect hands an agent a base URL, a token or the grant: those would outrank the owner's own sign-in. Each gets its pool's `egress-proxy` port as `HTTPS_PROXY`.
 
 | Agent | argv | Mode mapping (auto, ask, edits, plan) | Notes |
 |---|---|---|---|
-| `stub` | `python -m aidlc.runner.stub_acp` | `auto`, `ask`, `edits`, `plan` | Ours. Deterministic and keyless |
-| `claude_code` | `claude-agent-acp --hide-claude-auth` in gateway mode, `claude-agent-acp` on a subscription | `bypassPermissions`, `default`, `acceptEdits`, `plan` | Runs the image's pinned `claude` (`CLAUDE_CODE_EXECUTABLE`), with `CLAUDE_AGENT_ACP_PROTOCOL=v1`. Gateway mode hides the `claude-ai-login` method. On a subscription the env carries no gateway URL or grant, only `CLAUDE_CONFIG_DIR` (the owner's `/login`), the vendor proxy and a model the task names. The adapter's own sign-out respawn works only under `--hide-claude-auth`, so after a `credential_expired` turn the runner restarts the agent before the next turn |
-| `codex` | `codex-acp` | `agent-full-access`, `read-only`, none, `read-only` | The mode is a config option. `plan` also sets `collaboration_mode=plan`. Codex has no `edits`, because its only edit preset, `workspace-write`, also runs every shell command unasked. The API refuses `configure edits` for Codex (`unsupported`). `prepare` writes `$CODEX_HOME/config.toml` with the gateway provider, because codex-acp passes no flags to `codex app-server`. Runs the image's `codex` (`CODEX_PATH`) |
-| `copilot` | `node /opt/aidlc/copilot-acp/index.js` | `auto`, `ask`, `ask`, none | Our ACP agent over `@github/copilot-sdk` 1.0.26, because `copilot --acp` approves tool calls itself (#4537). BYOK to the gateway from the same `COPILOT_PROVIDER_*` env as the CLI |
-| `kiro` | `kiro-cli acp` | `kiro_default`, `kiro_default`, none, none | Experimental. Its modes are agents, not permission modes, so the broker applies ours. `prepare` fetches the vendor key with the grant. No steering and no model option |
+| `stub` | `python -m aidlc.runner.stub_acp` | `auto`, `ask`, `edits`, `plan` | Ours. Deterministic. Keyless by default, or on a fake plan |
+| `claude_code` | `claude-agent-acp` | `bypassPermissions`, `default`, `acceptEdits`, `plan` | Runs the image's pinned `claude` (`CLAUDE_CODE_EXECUTABLE`), with `CLAUDE_AGENT_ACP_PROTOCOL=v1`. The env carries only `CLAUDE_CONFIG_DIR` (the owner's `/login`), the vendor proxy and a model the task names. The adapter's own sign-out respawn works only under `--hide-claude-auth`, which would hide the owner's login, so after a `credential_expired` turn the runner restarts the agent before the next turn |
+| `codex` | `codex-acp` | `agent-full-access`, `read-only`, none, `read-only` | The mode is a config option. `plan` also sets `collaboration_mode=plan`. Codex has no `edits`, because its only edit preset, `workspace-write`, also runs every shell command unasked. The API refuses `configure edits` for Codex (`unsupported`). `prepare` writes `$CODEX_HOME/config.toml` to sign in from `$CODEX_HOME/auth.json`, because codex-acp passes no flags to `codex app-server`. Runs the image's `codex` (`CODEX_PATH`) |
+| `copilot` | `node /opt/aidlc/copilot-acp/index.js` | `auto`, `ask`, `ask`, none | Our ACP agent over `@github/copilot-sdk` 1.0.26, because `copilot --acp` approves tool calls itself (#4537). Signs in with the owner's `COPILOT_GITHUB_TOKEN` |
+| `kiro` | `kiro-cli acp` | `kiro_default`, `kiro_default`, none, none | Experimental. Its modes are agents, not permission modes, so the broker applies ours. `prepare` refuses to start without the owner's key checked out. No steering and no model option |
 
 ## Permission broker
 
@@ -171,9 +172,9 @@ Markers in the current instruction set its behaviour. Briefs of earlier turns ne
 
 | Marker | Behaviour |
 |---|---|
-| none | A short reply, then the write. In gateway mode, one gateway call per turn. On a subscription it never calls the gateway: it reads its own credential file and answers 401 when that is missing |
+| none | A short reply, then the write. Keyless, it calls no model. On a plan it reads its own credential file and answers 401 when that is missing |
 | `[stub:fail]` | A `session/prompt` error: agent failure |
-| `[stub:infra]` | A `session/prompt` error: cannot reach the gateway, as Claude says it |
+| `[stub:infra]` | A `session/prompt` error: cannot reach the vendor, as Claude says it |
 | `[stub:limit]` | Claude's 429 "You've hit your session limit", resetting 5 s later |
 | `[stub:401]` | Claude's 401 "OAuth token has expired" |
 | `[stub:rotate]` | On a sealed subscription, rewrites its credential file as a refresh would |
@@ -191,4 +192,4 @@ Markers in the current instruction set its behaviour. Briefs of earlier turns ne
 
 A steer during any turn is echoed in the stream (`steered: <text>`) and appended to the module the turn writes, so it lands in that turn's commit.
 
-`aidlc.runner.stub_cli` is the stub's vendor: the gateway call, the deterministic files, the refusals and the credential rotation that `stub_acp` uses. It also holds the stub's login for the owner's terminal, `aidlc-stub-login` (or `python -m aidlc.runner.stub_cli login`). It reads one token from stdin and writes it 0600: `echo sk-ant-oat-FAKE-1 | aidlc-stub-login` signs in the in-session profile (`$HOME/.stub/credentials.json`), and `echo stub-rt-FAKE-1 | aidlc-stub-login --enroll` writes the enrolled profile's `$HOME/.stub/auth.json`.
+`aidlc.runner.stub_cli` is the stub's vendor: the deterministic files, the refusals and the credential rotation that `stub_acp` uses. It also holds the stub's login for the owner's terminal, `aidlc-stub-login` (or `python -m aidlc.runner.stub_cli login`). It reads one token from stdin and writes it 0600: `echo sk-ant-oat-FAKE-1 | aidlc-stub-login` signs in the in-session profile (`$HOME/.stub/credentials.json`), and `echo stub-rt-FAKE-1 | aidlc-stub-login --enroll` writes the enrolled profile's `$HOME/.stub/auth.json`.

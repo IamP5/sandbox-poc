@@ -51,7 +51,6 @@ from e2e_live import (
     LIVE_TASKS,
     cancel_all,
     print_timings,
-    s_agents,
     s_live_acp_bridge,
     s_live_batch,
     s_live_cp_restart,
@@ -295,17 +294,12 @@ def s_lost() -> None:
     httpx.post(f"{API}/v1/tasks/{tid}/cancel", headers=HEADERS, timeout=10)
 
 
-def s_kiro_gate() -> None:
-    r = post_run([task("needs-kiro", agent="kiro")])
-    check(r.status_code == 422 and "kiro" in r.text, "kiro gate: no tenant opt-in and no key -> 422", (r.status_code, r.text[:200]))
-
-
-def s_gateway_idle() -> None:
-    deadline = time.time() + 240
-    replicas = lambda: int(kubectl("-n", "aidlc-system", "get", "deploy", "llm-gateway", "-o", "jsonpath={.spec.replicas}") or 0)  # noqa: E731
-    while time.time() < deadline and replicas() != 0:
-        time.sleep(5)
-    check(replicas() == 0, "keda: llm-gateway scaled back to 0 when no session is live")
+def s_plan_only() -> None:
+    body = task("company-key", agent="claude_code")
+    body["agent"]["auth"] = "none"
+    r = post_run([body])
+    check(r.status_code == 422 and "own plan" in r.text, "plan only: claude_code with no plan -> 422, we hold no model key",
+          (r.status_code, r.text[:200]))
 
 
 # --------------------------------------------------------------------------- subscriptions (the stub profiles)
@@ -509,7 +503,7 @@ def leaks(tid: str) -> None:
     """The fake sign-ins appear in no event, report, patch, log or database dump. The owner's id is the positive control."""
     dump = kubectl("-n", "aidlc-system", "exec", "deploy/postgres", "--", "pg_dump", "-U", "postgres", "aidlc")
     logs = ""
-    for app in ("dispatch-api", "dispatch-reconciler", "dispatch-attach", "credential-broker", "llm-gateway", "egress-proxy"):
+    for app in ("dispatch-api", "dispatch-reconciler", "dispatch-attach", "credential-broker", "egress-proxy"):
         with contextlib.suppress(subprocess.CalledProcessError):
             logs += kubectl("-n", "aidlc-system", "logs", "-l", f"app={app}", "--tail=-1", "--prefix")
     patch = httpx.get(f"{API}/v1/tasks/{tid}/patch", headers=HEADERS, timeout=10).text
@@ -549,7 +543,7 @@ def s_sub_revoke() -> None:
     [bound] = psql(f"SELECT attempt_no || '|' || sandbox_id FROM attempt WHERE task_id = '{eid}' AND outcome IS NULL")
     attempt_no, sandbox_id = bound.split("|")
     grant = sign(AttemptGrant(task_id=eid, attempt_no=int(attempt_no), sandbox_id=sandbox_id, tenant="demo", owner=OWNER,
-                              agent="stub", auth="subscription", purpose="work", storage="sealed", max_budget_usd=5,
+                              agent="stub", auth="subscription", purpose="work", storage="sealed",
                               exp=int(time.time()) + 300), (ROOT / ".local" / "grant-signing.pem").read_bytes())
     with broker_url() as base:
         out = httpx.post(f"{base}/v1/seat/checkout", headers={"Authorization": f"Bearer {grant}"},
@@ -591,12 +585,12 @@ def s_broker_tls() -> None:
 SCENARIOS = {
     "fanout": s_fanout, "latency": s_latency, "idempotency": s_idempotency, "interactive": s_interactive,
     "interrupt": s_interrupt, "cancel": s_cancel, "timeout": s_timeout, "failures": s_failures, "crash": s_crash,
-    "lost": s_lost, "agents": s_agents, "kiro_gate": s_kiro_gate, "broker_tls": s_broker_tls, "sub_enroll": s_sub_enroll,
+    "lost": s_lost, "plan_only": s_plan_only, "broker_tls": s_broker_tls, "sub_enroll": s_sub_enroll,
     "sub_work": s_sub_work, "sub_in_session": s_sub_in_session, "sub_revoke": s_sub_revoke, "live_stream": s_live_stream,
     "live_permission": s_live_permission, "live_interrupt": s_live_interrupt, "live_stuck": s_live_stuck,
     "live_steer": s_live_steer, "live_settings": s_live_settings, "live_driver": s_live_driver,
     "live_cp_restart": s_live_cp_restart, "live_lost": s_live_lost, "live_batch": s_live_batch,
-    "live_timeout": s_live_timeout, "live_leaks": s_live_leaks, "gateway_idle": s_gateway_idle,
+    "live_timeout": s_live_timeout, "live_leaks": s_live_leaks,
     "live_local_client": s_live_local_client, "live_acp_bridge": s_live_acp_bridge,
 }
 

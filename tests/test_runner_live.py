@@ -26,6 +26,7 @@ from websockets.http11 import Response
 from aidlc.contracts import (
     DELTA_MAX_CHARS,
     EVENTS_PER_BATCH_MAX,
+    GRANT_ENV,
     LINK_GONE,
     LINK_KEY_ENV,
     LINK_KEY_HEADER,
@@ -70,7 +71,7 @@ from aidlc.runner.streams import StreamRedactor, TextDelta
 PRIV, _PUB = new_keypair()
 TASK_ID = "01JBX3LIVE"
 GRANT = sign(AttemptGrant(task_id=TASK_ID, attempt_no=1, sandbox_id="sb-1", tenant="acme", agent=AgentKind.STUB,
-                          max_budget_usd=5, exp=int(time.time()) + 3600), PRIV)
+                          exp=int(time.time()) + 3600), PRIV)
 BASE = f"/internal/v1/attempts/{TASK_ID}/1"
 VERIFY = f"{sys.executable} -m pytest -q -p no:cacheprovider tests"
 STUB_SECRET = "sk-ant-oat01-STUBSECRETSTUBSECRET2"
@@ -85,38 +86,6 @@ OPTIONS = (RequestOption(option_id="allow", kind="allow_once", label="Allow"),
 
 def sh(*args: str, cwd: Path | None = None) -> str:
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout
-
-
-class FakeGateway:
-
-    def __init__(self) -> None:
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("content-length", "0")
-                self.end_headers()
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["content-length"]))
-                body = json.dumps({"content": [{"type": "text", "text": "canned"}]}).encode()
-                self.send_response(200)
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-
-@pytest.fixture(scope="module")
-def gateway():
-    gw = FakeGateway()
-    yield gw
-    gw.server.shutdown()
 
 
 @pytest.fixture
@@ -148,11 +117,10 @@ class Host:
         return "".join(u.text for u in self.updates if isinstance(u, TextChunk))
 
 
-async def start_driver(tmp_path: Path, gateway: FakeGateway, host: Host, mode: str = "ask") -> AcpDriver:
+async def start_driver(tmp_path: Path, host: Host, mode: str = "ask") -> AcpDriver:
     inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": "stub"})
     (tmp_path / "ws").mkdir(exist_ok=True)
-    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=GRANT,
-                         gateway_url=gateway.url, path=os.environ["PATH"], gateway_wait_s=5)
+    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", path=os.environ["PATH"])
     driver = AcpDriver(DIALECTS[AgentKind.STUB], ctx, host.updates.append, host.on_request, learn=lambda m: None)
     applied = await driver.start(LiveSettings(mode=mode))
     assert applied.applied, applied.reason
@@ -163,9 +131,9 @@ def written(tmp_path: Path) -> list[str]:
     return sorted(str(p.relative_to(tmp_path / "ws")) for p in (tmp_path / "ws").rglob("*.py"))
 
 
-async def test_driver_streams_a_long_reply_in_order(tmp_path, gateway):
+async def test_driver_streams_a_long_reply_in_order(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         result = await driver.prompt("Explain it. [stub:stream]", 1)
     finally:
@@ -180,9 +148,9 @@ async def test_driver_streams_a_long_reply_in_order(tmp_path, gateway):
 
 
 @pytest.mark.parametrize("option, files", [("allow", 2), ("reject", 0)])
-async def test_driver_permission_answer_decides_the_write(tmp_path, gateway, option, files):
+async def test_driver_permission_answer_decides_the_write(tmp_path, option, files):
     host = Host(lambda r: Reply("selected", option))
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         assert (await driver.prompt("Add refunds [stub:ask]", 1)).stop == "end_turn"
     finally:
@@ -193,9 +161,9 @@ async def test_driver_permission_answer_decides_the_write(tmp_path, gateway, opt
     assert len(written(tmp_path)) == files
 
 
-async def test_driver_two_requests_each_gate_their_own_file(tmp_path, gateway):
+async def test_driver_two_requests_each_gate_their_own_file(tmp_path):
     host = Host(lambda r: Reply("selected", "allow" if r.title.startswith("Write src/") else "reject"))
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         await driver.prompt("Add refunds [stub:ask2]", 1)
     finally:
@@ -204,12 +172,11 @@ async def test_driver_two_requests_each_gate_their_own_file(tmp_path, gateway):
     assert written(tmp_path) == ["src/aidlc_01jbx3live_t1.py"]
 
 
-async def test_driver_steers_a_deny_reason_into_an_agent_that_takes_no_reason_with_the_answer(tmp_path, gateway):
+async def test_driver_steers_a_deny_reason_into_an_agent_that_takes_no_reason_with_the_answer(tmp_path):
     host = Host(lambda r: Reply("selected", "reject", reason="use the ledger module"))
     inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": "stub"})
     (tmp_path / "ws").mkdir()
-    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=GRANT,
-                         gateway_url=gateway.url, path=os.environ["PATH"], gateway_wait_s=5)
+    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", path=os.environ["PATH"])
     steering = replace(DIALECTS[AgentKind.STUB], kind=AgentKind.CLAUDE_CODE)
     assert steering.caps.deny_reason == "steer"
     driver = AcpDriver(steering, ctx, host.updates.append, host.on_request, learn=lambda m: None)
@@ -222,9 +189,9 @@ async def test_driver_steers_a_deny_reason_into_an_agent_that_takes_no_reason_wi
     assert "not written: denied" in text and "was denied: use the ledger module" in text
 
 
-async def test_driver_question_answer_reaches_the_agent(tmp_path, gateway):
+async def test_driver_question_answer_reaches_the_agent(tmp_path):
     host = Host(lambda r: Reply("accepted", values={"name": "refunds"}))
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         await driver.prompt("Name it [stub:question]", 1)
     finally:
@@ -234,9 +201,9 @@ async def test_driver_question_answer_reaches_the_agent(tmp_path, gateway):
     assert "answer: refunds" in host.text()
 
 
-async def test_driver_cancel_ends_a_slow_turn_and_the_session_goes_on(tmp_path, gateway):
+async def test_driver_cancel_ends_a_slow_turn_and_the_session_goes_on(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         prompt = asyncio.ensure_future(driver.prompt("Think hard [stub:slow]", 1))
         while "tick 3" not in host.text():
@@ -252,9 +219,9 @@ async def test_driver_cancel_ends_a_slow_turn_and_the_session_goes_on(tmp_path, 
         await driver.close()
 
 
-async def test_driver_restart_loads_the_session_back(tmp_path, gateway):
+async def test_driver_restart_loads_the_session_back(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host, mode="edits")
+    driver = await start_driver(tmp_path, host, mode="edits")
     try:
         await driver.prompt("First", 1)
         session = driver.session_id
@@ -273,9 +240,9 @@ async def test_driver_restart_loads_the_session_back(tmp_path, gateway):
         await driver.close()
 
 
-async def test_driver_steer_joins_the_running_turn(tmp_path, gateway):
+async def test_driver_steer_joins_the_running_turn(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         assert await driver.steer("too early") is False, "no turn runs"
         prompt = asyncio.ensure_future(driver.prompt("Wait for me [stub:steer]", 1))
@@ -288,9 +255,9 @@ async def test_driver_steer_joins_the_running_turn(tmp_path, gateway):
     assert "# steered: call it refunds" in (tmp_path / "ws/src/aidlc_01jbx3live_t1.py").read_text()
 
 
-async def test_driver_answers_fs_calls_method_not_found(tmp_path, gateway):
+async def test_driver_answers_fs_calls_method_not_found(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         await driver.prompt("Read it [stub:fsread]", 1)
     finally:
@@ -298,9 +265,9 @@ async def test_driver_answers_fs_calls_method_not_found(tmp_path, gateway):
     assert "fs/read_text_file answered -32601" in host.text()
 
 
-async def test_driver_plan_mode_describes_and_writes_nothing(tmp_path, gateway):
+async def test_driver_plan_mode_describes_and_writes_nothing(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host, mode="plan")
+    driver = await start_driver(tmp_path, host, mode="plan")
     try:
         assert (await driver.prompt("Add refunds", 1)).stop == "end_turn"
         bad = await driver.configure(LiveSettings(mode="plan", model="gpt-nope"))
@@ -313,9 +280,9 @@ async def test_driver_plan_mode_describes_and_writes_nothing(tmp_path, gateway):
     assert not bad.applied and "gpt-nope" in bad.reason and "claude-opus-5-5" in bad.available_models
 
 
-async def test_driver_failure_is_an_error_result_the_dialect_classifies(tmp_path, gateway):
+async def test_driver_failure_is_an_error_result_the_dialect_classifies(tmp_path):
     host = Host()
-    driver = await start_driver(tmp_path, gateway, host)
+    driver = await start_driver(tmp_path, host)
     try:
         failed = await driver.prompt("[stub:fail]", 1)
         infra = await driver.prompt("[stub:infra]", 2)
@@ -347,18 +314,16 @@ def test_dialects_cover_every_agent_and_map_exactly_their_modes():
 
 
 @pytest.mark.parametrize("kind", list(AgentKind))
-def test_the_grant_reaches_a_live_agent_only_as_its_gateway_key_and_the_link_key_never(kind, tmp_path, monkeypatch):
+def test_neither_the_grant_nor_the_link_key_reaches_a_live_agent(kind, tmp_path, monkeypatch):
     monkeypatch.setenv(LINK_KEY_ENV, LINK_KEY)
+    monkeypatch.setenv(GRANT_ENV, GRANT)
     inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": kind})
-    ctx = SessionContext(inp=inp, workspace=tmp_path, home=tmp_path, grant=GRANT, gateway_url="http://gw")
-    env = DIALECTS[kind].env(ctx)
-    assert "AIDLC_GRANT" not in env and LINK_KEY_ENV not in env and LINK_KEY not in env.values()
-    assert {k for k, v in env.items() if v == GRANT} <= {"ANTHROPIC_AUTH_TOKEN", "GW_TOKEN",
-                                                         "COPILOT_PROVIDER_BEARER_TOKEN"}
+    env = DIALECTS[kind].env(SessionContext(inp=inp, workspace=tmp_path, home=tmp_path))
+    assert not {GRANT_ENV, LINK_KEY_ENV} & env.keys() and not {GRANT, LINK_KEY} & set(env.values())
 
 
 def test_the_runner_reads_the_link_key_from_its_start_env():
-    env = {"INGEST_URL": "http://i", "GATEWAY_URL": "http://g", "GIT_URL": "http://git", LINK_KEY_ENV: LINK_KEY}
+    env = {"INGEST_URL": "http://i", "GIT_URL": "http://git", LINK_KEY_ENV: LINK_KEY}
     assert Config.from_env(env).link_key == LINK_KEY
 
 
@@ -817,7 +782,7 @@ def turns(*instructions: str, mode: str = "auto", timeout_s: int = 60) -> Callab
 
 class LiveHarness:
 
-    def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable, mode: str = "auto",
+    def __init__(self, tmp_path: Path, git_url: str, script: Callable, mode: str = "auto",
                  verify: tuple[str, ...] = (VERIFY,), permission_timeout_s: int | None = None,
                  agent: dict | None = None) -> None:
         self.link = FakeLinkServer(script)
@@ -865,9 +830,9 @@ class LiveHarness:
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.cfg = Config(
-            grant=GRANT, ingest_url=f"http://127.0.0.1:{self.http.server_port}", gateway_url=gateway.url,
+            grant=GRANT, ingest_url=f"http://127.0.0.1:{self.http.server_port}",
             git_url=git_url, egress_proxy_url=None, home=tmp_path / "home", workspace=tmp_path / "repo",
-            runner_dir=tmp_path / "runner", path=os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5,
+            runner_dir=tmp_path / "runner", path=os.environ["PATH"], lang="C.UTF-8",
             ingest_retry_s=3, link_key=LINK_KEY)
 
     async def run(self, monkeypatch, timeout: float = 90) -> int:
@@ -899,8 +864,8 @@ class LiveHarness:
         return out
 
 
-async def test_live_batch_runs_turns_on_one_agent_and_never_asks(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, turns("Add refunds [stub:ask] [stub:stream]", "Add tests"))
+async def test_live_batch_runs_turns_on_one_agent_and_never_asks(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, turns("Add refunds [stub:ask] [stub:stream]", "Add tests"))
     assert await h.run(monkeypatch) == 0
     f = h.link
     t1, t2 = f.turns[1], f.turns[2]
@@ -933,8 +898,8 @@ def answering(decision: str, mode: str = "ask", **kw) -> Callable:
     return script
 
 
-async def test_live_a_person_allows_the_write_once(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, answering("allow_once"), mode="ask")
+async def test_live_a_person_allows_the_write_once(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, answering("allow_once"), mode="ask")
     assert await h.run(monkeypatch) == 0
     f = h.link
     assert f.turns[1].status == "succeeded" and "src/aidlc_01jbx3live_t1.py" in f.turns[1].patch
@@ -945,8 +910,8 @@ async def test_live_a_person_allows_the_write_once(tmp_path, git_url, gateway, m
         ("allowed", "person", "alice", "allow")
 
 
-async def test_live_a_denied_write_is_skipped_and_the_reason_reaches_the_agent(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, answering("deny", reason="use the ledger module"), mode="ask",
+async def test_live_a_denied_write_is_skipped_and_the_reason_reaches_the_agent(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, answering("deny", reason="use the ledger module"), mode="ask",
                     verify=())
     assert await h.run(monkeypatch) == 0
     report = h.link.turns[1]
@@ -954,7 +919,7 @@ async def test_live_a_denied_write_is_skipped_and_the_reason_reaches_the_agent(t
     assert "not written: use the ledger module" in "".join(h.texts(1).values())
 
 
-async def test_live_a_deny_that_ends_the_turn_is_an_interrupt_with_the_partial_patch(tmp_path, git_url, gateway,
+async def test_live_a_deny_that_ends_the_turn_is_an_interrupt_with_the_partial_patch(tmp_path, git_url,
                                                                                        monkeypatch):
     def script(f: FakeLinkServer) -> DirectiveSet:
         if 1 in f.turns:
@@ -963,7 +928,7 @@ async def test_live_a_deny_that_ends_the_turn_is_an_interrupt_with_the_partial_p
         answers = tuple(answer(e.data["request_id"], "allow_once" if i == 0 else "deny") for i, e in enumerate(opened))
         return dset(run(1, "Add refunds [stub:ask2] [stub:cancel]"), mode="ask", answers=answers)
 
-    h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask")
+    h = LiveHarness(tmp_path, git_url, script, mode="ask")
     assert await h.run(monkeypatch) == 0
     report = h.link.turns[1]
     denied = h.link.of("request.opened", 1)[1].data
@@ -973,15 +938,15 @@ async def test_live_a_deny_that_ends_the_turn_is_an_interrupt_with_the_partial_p
     assert report.verification_passed is None
 
 
-async def test_live_a_question_answer_reaches_the_agent(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, answering("answer", values={"name": "refunds"}), mode="ask")
+async def test_live_a_question_answer_reaches_the_agent(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, answering("answer", values={"name": "refunds"}), mode="ask")
     assert await h.run(monkeypatch) == 0
     [opened] = h.link.of("request.opened", 1)
     assert opened.data["kind"] == "question"
     assert "answer: refunds" in "".join(h.texts(1).values())
 
 
-async def test_live_waiting_on_a_person_does_not_count_against_the_turn(tmp_path, git_url, gateway, monkeypatch):
+async def test_live_waiting_on_a_person_does_not_count_against_the_turn(tmp_path, git_url, monkeypatch):
     def script(f: FakeLinkServer) -> DirectiveSet:
         if 1 in f.turns:
             return dset(Close(reason="user"), mode="ask")
@@ -990,21 +955,21 @@ async def test_live_waiting_on_a_person_does_not_count_against_the_turn(tmp_path
                     answers=tuple(answer(e.data["request_id"]) for e in opened))
 
     asked: dict[int, float] = {}
-    h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask", permission_timeout_s=30)
+    h = LiveHarness(tmp_path, git_url, script, mode="ask", permission_timeout_s=30)
     assert await h.run(monkeypatch) == 0
     assert h.link.turns[1].status == "succeeded", h.link.turns[1].reason
     [resolved] = h.link.of("request.resolved", 1)
     assert resolved.data["by"] == "person"
 
 
-async def test_live_interrupt_stops_the_turn_and_the_next_runs_in_one_session(tmp_path, git_url, gateway, monkeypatch):
+async def test_live_interrupt_stops_the_turn_and_the_next_runs_in_one_session(tmp_path, git_url, monkeypatch):
     def script(f: FakeLinkServer) -> DirectiveSet:
         if 1 not in f.turns:
             ticking = any("tick 2" in d.text for d in f.deltas)
             return dset(Interrupt(turn_no=1) if ticking else run(1, "Think [stub:slow]"))
         return turns("unused", "Add tests")(f)
 
-    h = LiveHarness(tmp_path, git_url, gateway, script)
+    h = LiveHarness(tmp_path, git_url, script)
     assert await h.run(monkeypatch) == 0
     t1, t2 = h.link.turns[1], h.link.turns[2]
     assert (t1.status, t1.reason) == ("interrupted", "interrupted by directive")
@@ -1012,7 +977,7 @@ async def test_live_interrupt_stops_the_turn_and_the_next_runs_in_one_session(tm
     assert "agent.restarted" not in h.link.types()
 
 
-async def test_live_an_expired_login_blocks_the_turn_and_a_new_login_gets_a_new_agent(tmp_path, git_url, gateway,
+async def test_live_an_expired_login_blocks_the_turn_and_a_new_login_gets_a_new_agent(tmp_path, git_url,
                                                                                       monkeypatch):
     home = tmp_path / "home"
     stub_login(home, "sk-ant-oat-FAKE-first")
@@ -1024,7 +989,7 @@ async def test_live_an_expired_login_blocks_the_turn_and_a_new_login_gets_a_new_
             stub_login(home, "sk-ant-oat-FAKE-second")
         return turns("unused", "Add tests")(f)
 
-    h = LiveHarness(tmp_path, git_url, gateway, script, agent=IN_SESSION)
+    h = LiveHarness(tmp_path, git_url, script, agent=IN_SESSION)
     assert await h.run(monkeypatch) == 0
     f = h.link
     t1 = f.turns[1]
@@ -1034,7 +999,7 @@ async def test_live_an_expired_login_blocks_the_turn_and_a_new_login_gets_a_new_
     assert f.turns[2].status == "succeeded"
 
 
-async def test_live_an_agent_ignoring_cancel_is_respawned_and_goes_on(tmp_path, git_url, gateway, monkeypatch):
+async def test_live_an_agent_ignoring_cancel_is_respawned_and_goes_on(tmp_path, git_url, monkeypatch):
     monkeypatch.setattr(daemon_mod, "CANCEL_GRACE_S", 1.0)
 
     def script(f: FakeLinkServer) -> DirectiveSet:
@@ -1043,7 +1008,7 @@ async def test_live_an_agent_ignoring_cancel_is_respawned_and_goes_on(tmp_path, 
             return dset(Interrupt(turn_no=1) if stuck else run(1, "Spin [stub:stuck]"))
         return turns("unused", "Add tests")(f)
 
-    h = LiveHarness(tmp_path, git_url, gateway, script)
+    h = LiveHarness(tmp_path, git_url, script)
     assert await h.run(monkeypatch) == 0
     f = h.link
     [restarted] = f.of("agent.restarted", 1)
@@ -1052,7 +1017,7 @@ async def test_live_an_agent_ignoring_cancel_is_respawned_and_goes_on(tmp_path, 
     assert f.turns[2].status == "succeeded" and f.turns[2].agent_session_ref == f.turns[1].agent_session_ref
 
 
-async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, gateway, monkeypatch):
+async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, monkeypatch):
     steer = Steer(steer_id="s-1", turn_no=1, text="name it refunds", actor="bob")
 
     def script(f: FakeLinkServer) -> DirectiveSet:
@@ -1063,7 +1028,7 @@ async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, gatew
         return dset(run(1, "Wait [stub:steer]"), steers=(steer,) if started and not delivered else (),
                     rules=(AllowRule(tool_kind="read", title_prefix=f"r{len(f.events)}"),) if started else ())
 
-    h = LiveHarness(tmp_path, git_url, gateway, script)
+    h = LiveHarness(tmp_path, git_url, script)
     assert await h.run(monkeypatch) == 0
     f = h.link
     steers = [e.data for e in f.of("user.message", 1) if e.data["source"] == "steer"]
@@ -1121,7 +1086,7 @@ class FakeAgent:
 
 
 def live_session(tmp_path: Path, agent: FakeAgent) -> LiveSession:
-    cfg = Config(grant=GRANT, ingest_url="http://unused", gateway_url="http://unused", git_url="file:///unused",
+    cfg = Config(grant=GRANT, ingest_url="http://unused", git_url="file:///unused",
                  egress_proxy_url=None, home=tmp_path / "home", workspace=tmp_path / "repo",
                  runner_dir=tmp_path / "runner", path=os.environ["PATH"], lang="C.UTF-8")
     session = LiveSession(cfg, None, SessionLink(), Redactor())
@@ -1171,16 +1136,16 @@ async def test_an_agent_that_leaves_a_settings_change_unanswered_is_restarted_wi
     assert [(e["rev"], e["applied"]) for e in session.link.of("session.settings")] == [(2, True)]
 
 
-async def test_live_a_secret_split_across_chunks_leaves_the_pod_redacted(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, turns("Leak it [stub:secret]"))
+async def test_live_a_secret_split_across_chunks_leaves_the_pod_redacted(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, turns("Leak it [stub:secret]"))
     assert await h.run(monkeypatch) == 0
     assert "STUBSECRET" not in h.everything() and "sk-ant-oat01" not in h.everything()
     assert "the key is [redacted] and nothing else" in "".join(h.texts(1).values())
 
 
-async def test_live_the_grant_and_a_fetched_key_leave_the_pod_redacted_and_the_link_key_never_reaches_the_agent(
-        tmp_path, git_url, gateway, monkeypatch):
-    fetched = "ksk_company_0123456789"
+async def test_live_a_prepared_key_leaves_the_pod_redacted_and_neither_the_grant_nor_the_link_key_reaches_the_agent(
+        tmp_path, git_url, monkeypatch):
+    fetched = "ksk_owner_0123456789"
 
     async def prepare(ctx: SessionContext) -> dict[str, str]:
         return {"KIRO_API_KEY": fetched}
@@ -1188,19 +1153,19 @@ async def test_live_the_grant_and_a_fetched_key_leave_the_pod_redacted_and_the_l
     monkeypatch.setenv(LINK_KEY_ENV, LINK_KEY)
     monkeypatch.setattr(daemon_mod, "DIALECTS", {**DIALECTS, AgentKind.STUB: replace(DIALECTS[AgentKind.STUB],
                                                                                          prepare=prepare)})
-    h = LiveHarness(tmp_path, git_url, gateway, turns("Show it [stub:env]"))
+    h = LiveHarness(tmp_path, git_url, turns("Show it [stub:env]"))
     assert await h.run(monkeypatch) == 0
     everything = h.everything()
     assert GRANT not in everything and fetched not in everything and LINK_KEY not in everything
     text = "".join(h.texts(1).values())
-    assert "ANTHROPIC_AUTH_TOKEN=[redacted]" in text and "KIRO_API_KEY=[redacted]" in text, text
+    assert "ANTHROPIC_AUTH_TOKEN=None" in text and "KIRO_API_KEY=[redacted]" in text, text
     assert "AIDLC_GRANT=None" in text and "AIDLC_LINK_KEY=None" in text, "the runner's own env never reaches the agent"
     [env_call] = [e for e in h.link.of("agent.tool_call", 1) if e.data["title"] == "env"]
-    assert env_call.data["input"]["shown"]["ANTHROPIC_AUTH_TOKEN"] == "[redacted]"
+    assert env_call.data["input"]["shown"]["KIRO_API_KEY"] == "[redacted]"
 
 
-async def test_live_nul_and_lone_surrogates_never_leave_the_pod(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, turns("Print it [stub:nul]"), verify=())
+async def test_live_nul_and_lone_surrogates_never_leave_the_pod(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, turns("Print it [stub:nul]"), verify=())
     assert await h.run(monkeypatch) == 0
     everything = h.everything()
     assert "\\u0000" not in everything and "\\ud800" not in everything
@@ -1209,8 +1174,8 @@ async def test_live_nul_and_lone_surrogates_never_leave_the_pod(tmp_path, git_ur
     assert "\ufffd" in call.data["input"] and "nul\ufffdbyte" in "".join(h.texts(1).values())
 
 
-async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, git_url, gateway, monkeypatch):
-    h = LiveHarness(tmp_path, git_url, gateway, turns("Add refunds", mode="plan"), mode="plan")
+async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, git_url, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, turns("Add refunds", mode="plan"), mode="plan")
     assert await h.run(monkeypatch) == 0
     report = h.link.turns[1]
     assert (report.status, report.patch, report.verification_passed) == ("succeeded", None, None)
@@ -1218,7 +1183,7 @@ async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, gi
     assert "A person may answer" in (tmp_path / "repo/.aidlc/TASK.md").read_text()
 
 
-async def test_live_a_resent_set_runs_nothing_twice(tmp_path, git_url, gateway, monkeypatch):
+async def test_live_a_resent_set_runs_nothing_twice(tmp_path, git_url, monkeypatch):
     first = dset(run(1, "Add refunds"))
     pushes = {"n": 0}
 
@@ -1230,15 +1195,15 @@ async def test_live_a_resent_set_runs_nothing_twice(tmp_path, git_url, gateway, 
             f.pushed = None
         return first
 
-    h = LiveHarness(tmp_path, git_url, gateway, script)
+    h = LiveHarness(tmp_path, git_url, script)
     assert await h.run(monkeypatch) == 0
     assert len(h.link.of("turn.started")) == 1 and len(h.link.of("session.settings")) == 1
 
 
-async def test_live_link_gone_exits_without_a_final_report(tmp_path, git_url, gateway, monkeypatch):
+async def test_live_link_gone_exits_without_a_final_report(tmp_path, git_url, monkeypatch):
     def script(f: FakeLinkServer):
         return GONE if f.of("turn.started") else dset(run(1, "Think [stub:slow]"))
 
-    h = LiveHarness(tmp_path, git_url, gateway, script)
+    h = LiveHarness(tmp_path, git_url, script)
     assert await h.run(monkeypatch) == 0
     assert h.final is None and 1 not in h.link.turns

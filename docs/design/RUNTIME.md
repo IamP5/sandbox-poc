@@ -17,7 +17,7 @@ One table per process. Change a name here first, then in code and manifests. The
 
 | Image | Built from | Entrypoints |
 |---|---|---|
-| `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, extras `server` | `python -m aidlc.dispatch.api`, `aidlc.dispatch.reconciler`, `aidlc.dispatch.attach`, `aidlc.gateway.app`, `aidlc.egress_proxy`, `aidlc.broker.app` |
+| `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, extras `server` | `python -m aidlc.dispatch.api`, `aidlc.dispatch.reconciler`, `aidlc.dispatch.attach`, `aidlc.egress_proxy`, `aidlc.broker.app` |
 | `aidlc/agent-sandbox:dev` | `deploy/images/agent-sandbox.Dockerfile`, extras `runner` | the Pool image: `python -m aidlc.runner daemon` and `status`, plus `claude`, `copilot`, `codex`, `kiro-cli`, and `aidlc-stub-login` for the stub's sign-in at the terminal. The live path's ACP agents: `claude-agent-acp` 0.95.0 and `codex-acp` 2.2.2 (npm, global, each running the image's pinned CLI instead of the copy its package carries), `/opt/aidlc/copilot-acp/index.js` (ours, over `@github/copilot-sdk` 1.0.26), `kiro-cli acp`, and `python -m aidlc.runner.stub_acp` |
 | `aidlc/git-server:dev` | `deploy/images/git-server.Dockerfile` | serves `/repos/<name>.git` over smart HTTP |
 | `docker.io/opensandbox/*:release-1.1.1` | upstream | server, controller, execd, task-executor |
@@ -29,11 +29,10 @@ One table per process. Change a name here first, then in code and manifests. The
 | `dispatch-api` (aidlc-system) | 8080 public API (NodePort 30080, host 8080), including the `aidlc.session.v1` socket | AIDLC app, browsers with a live ticket, local clients (`aidlc attach`, `aidlc acp`) |
 | `dispatch-api` | 8081 ingest: `GET .../input`, the runner link `WS /internal/v1/attempts/{task_id}/{attempt_no}/link`, the report PUTs | runners: every call carries the grant and the attempt's link key |
 | `dispatch-attach` (aidlc-system) | 8082 terminal WebSocket (NodePort 30082, host 8082) | browsers, with a ticket from dispatch-api |
-| `llm-gateway` (aidlc-system) | 8080 | sandboxes (grant auth); Anthropic Messages and OpenAI Responses |
 | `egress-proxy` (aidlc-system) | 3128 Kiro, 3129 anthropic, 3130 openai, 3131 github; the Service is rendered from `EGRESS` into `deploy/opensandbox/30-egress.yaml` | each vendor pool on its own port only; CONNECT on 443 to that port's allowlisted hosts |
 | `credential-broker` (aidlc-system) | 8083, TLS from the CA `up.sh` generates | runners in the pools whose `EGRESS` rule has `broker` (vendor, openai, github, stub), with the attempt grant. The browser posts a pasted key to `/v1/deposit`, through a port-forward on kind |
 | `git-server` (aidlc-system) | 8080 | sandboxes clone (read only); reconciler pushes (Basic auth `publisher:<GIT_PUSH_TOKEN>`) |
-| `postgres` (aidlc-system) | 5432 | api, reconciler, attach, credential-broker, KEDA |
+| `postgres` (aidlc-system) | 5432 | api, reconciler, attach, credential-broker |
 | `opensandbox-server` (opensandbox-system) | 80, `/v1` | reconciler and attach only (NetworkPolicy `server-clients`) |
 | execd in each sandbox | 44772 | OpenSandbox server proxy only |
 | task-executor in each sandbox | 5758 | OpenSandbox controller only |
@@ -43,15 +42,14 @@ One table per process. Change a name here first, then in code and manifests. The
 | Secret (ns) | Keys | Mounted into |
 |---|---|---|
 | `grant-signing` (aidlc-system) | `grant-signing.pem` | reconciler only |
-| `grant-verify` (aidlc-system) | `grant-verify.pem` | api (ingest), llm-gateway, credential-broker |
-| `postgres-auth` (aidlc-system) | `superuser`, `api`, `reconciler`, `keda`, `attach`, `broker`, `demo-token-sha256` | postgres, api, reconciler, attach, credential-broker, KEDA |
+| `grant-verify` (aidlc-system) | `grant-verify.pem` | api (ingest), credential-broker |
+| `postgres-auth` (aidlc-system) | `superuser`, `api`, `reconciler`, `attach`, `broker`, `demo-token-sha256` | postgres, api, reconciler, attach, credential-broker |
 | `broker-kek` (aidlc-system) | `kek`, 32 random bytes | credential-broker only |
 | `broker-tls` (aidlc-system) | `tls.crt`, `tls.key`, `ca.crt` | credential-broker only |
 | `git-push` (aidlc-system) | `token` | git-server, reconciler |
 | `opensandbox-api-key` (aidlc-system and opensandbox-system) | `api-key` | reconciler, attach, OpenSandbox server |
-| `provider-keys` (aidlc-system), optional | `anthropic`, `openai`, `kiro` | llm-gateway only |
 
-No Secret is mounted into a sandbox. The grant and the link key reach it only in the env of the runner's execd start command, and the link key only in the attempt's first one. The pools that reach the broker mount the ConfigMap `broker-ca` (aidlc-os-sandboxes) at `/etc/aidlc/broker/ca.crt`. It holds only the public CA certificate.
+No model key exists anywhere: every real agent runs on its owner's own plan. No Secret is mounted into a sandbox. The grant and the link key reach it only in the env of the runner's execd start command, and the link key only in the attempt's first one. The pools that reach the broker mount the ConfigMap `broker-ca` (aidlc-os-sandboxes) at `/etc/aidlc/broker/ca.crt`. It holds only the public CA certificate.
 
 ## Environment
 
@@ -60,7 +58,6 @@ No Secret is mounted into a sandbox. The grant and the link key reach it only in
 |---|---|
 | `DATABASE_URL` | `postgresql://aidlc_api:<pw>@postgres:5432/aidlc` |
 | `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
-| `GATEWAY_CAPABILITIES_FILE` | `/etc/gateway/capabilities.json`, from ConfigMap `gateway-capabilities` that `up.sh` writes (booleans only). The API answers 422 for an agent the gateway cannot serve. It is a file, not a probe, because KEDA scales the gateway to zero |
 | `ATTACH_URL` | `ws://localhost:8082/v1/terminal`, returned with each terminal ticket |
 | `BROKER_DEPOSIT_URL` | `https://localhost:8083/v1/deposit`, returned with each deposit ticket. On kind it needs `kubectl -n aidlc-system port-forward svc/credential-broker 8083` |
 
@@ -71,7 +68,7 @@ No Secret is mounted into a sandbox. The grant and the link key reach it only in
 | `GRANT_SIGNING_KEY_FILE` | `/etc/grant/grant-signing.pem` |
 | `OPENSANDBOX_URL` | `http://opensandbox-server.opensandbox-system/v1` |
 | `OPENSANDBOX_API_KEY_FILE` | `/etc/opensandbox/api-key` |
-| `GATEWAY_URL`, `INGEST_URL`, `GIT_URL` | passed to each runner |
+| `INGEST_URL`, `GIT_URL` | passed to each runner |
 | `GIT_PUSH_TOKEN` | from `git-push` |
 | `TICK_SECONDS` | `2` |
 
@@ -93,21 +90,13 @@ The reconciler has no Kubernetes credential. The rest of a runner's env comes fr
 | `BROKER_PORT` | `8083` |
 | `BROKER_CORS_ORIGINS` | comma-separated origins allowed to post a deposit from a browser; unset on kind |
 
-### llm-gateway
-| Var | Example |
-|---|---|
-| `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `KIRO_API_KEY` | from optional `provider-keys`; unset = canned answers (Kiro: unavailable) |
-| `UPSTREAM_URL`, `OPENAI_UPSTREAM_URL` | `https://api.anthropic.com`, `https://api.openai.com` |
-| `GATEWAY_CANNED_AVAILABLE` | `true` on kind: canned answers count as available so the real CLIs run end to end |
-
 ## Public API (port 8080, `Authorization: Bearer <tenant token>`)
 
 `X-Actor: <person>` names the person behind a call, and `X-Actor-Admin: true` marks a tenant admin. Without `X-Actor` the caller is the app itself. A subscription task obeys owner-only rules (`domain.SUBSCRIPTION_RULES`): follow-up, interrupt, resume and every terminal act are the owner's alone, close and cancel are the owner's or an admin's, and reads are open to the tenant. Others get 403 `not_owner`.
 
 | Call | Returns |
 |---|---|
-| `POST /v1/runs` + `Idempotency-Key` | 201 run (200 on replay, 422 on a changed body or an unavailable agent). A task may carry `live: {mode, permission_timeout_s}`: the first mode (default `ask` when interactive, `auto` for batch) and how long a request waits on a person (30 s to 8 h, default what the turn has left) |
+| `POST /v1/runs` + `Idempotency-Key` | 201 run (200 on replay, 422 on a changed body, or on a real agent with `"auth": "none"`: we hold no model key). A task may carry `live: {mode, permission_timeout_s}`: the first mode (default `ask` when interactive, `auto` for batch) and how long a request waits on a person (30 s to 8 h, default what the turn has left) |
 | `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `owner`, `state`, `turns`, `branch`, `terminal`, `caps`, `result`, `blocker`, and `needs: "answer"` while the agent waits on a person. `caps.live` is the agent's `LiveCaps`, or null for an enrollment |
 | `POST /v1/tasks/{id}/live`, `{}` | 201 `{url, ticket, expires_in_s: 60}`: a single-use ticket for a browser's session socket. Needs READ |
 | `WS /v1/tasks/{id}/live`, subprotocol `aidlc.session.v1` | the live session socket, below |
@@ -169,10 +158,6 @@ Two NOTIFY channels are new: `task_live` carries deltas across replicas (one del
 ## Terminal WebSocket (port 8082)
 
 First frame `{"type": "auth", "ticket": "<ticket>"}`. Then execd's PTY protocol unchanged: binary `0x01` stdout, `0x02` stderr, `0x03` replay (8-byte offset, then bytes) out; JSON `stdin`, `resize`, `signal` (or binary `0x00` stdin) in. Close codes: 4401 bad ticket, 4403 view only or not allowed for this person (attach runs `authorize` again at redeem, and refuses control while another person holds the driver lease), 4404 no live sandbox, 4409 controlled by someone else (reason names them), 4410 evicted by a takeover or because the driver lease moved to another person.
-
-## llm-gateway
-
-`POST /v1/messages` (and `/count_tokens`) and `POST /v1/responses`, with the grant as `x-api-key` or `Authorization: Bearer`. A grant may call only its agent's wire API. `GET /v1/vendor-credentials/kiro` returns the Kiro key to a grant with `agent=kiro` and `vendor_key=true`. The gateway refuses every grant with `auth=subscription`, so a seat never spends a company key. `GET /healthz` returns `GatewayHealth`: `{"ok", "upstreams": {wire: bool}, "vendor_keys": {agent: bool}}`.
 
 ## credential-broker (port 8083, TLS)
 

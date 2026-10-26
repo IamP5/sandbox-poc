@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import signal
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -38,13 +38,11 @@ from aidlc.contracts import (
     Blocker,
     Connect,
     FinalReport,
-    GatewayHealth,
     LiveCaps,
     Purpose,
     Storage,
     SubscriptionProfile,
     TurnReport,
-    agent_available,
 )
 from aidlc.disclosures import DISCLOSURES
 from aidlc.dispatch.domain import (
@@ -368,25 +366,9 @@ class Deps:
     store: LiveStore
     hub: Hub
     grant_verify_key: bytes
-    gateway_health: Callable[[], Awaitable[GatewayHealth]]
     attach_url: str = "ws://localhost:8082/v1/terminal"
     actor_verifier: ActorVerifier = trust_actor_header
     broker_deposit_url: str = "https://localhost:8083/v1/deposit"  # credential-broker; the browser posts the key there
-
-
-def gateway_capabilities(path: str | None) -> Callable[[], Awaitable[GatewayHealth]]:
-    """Which agents the gateway can serve, from the file the deployment writes next to the provider keys.
-
-    Not a live probe: KEDA scales the gateway to zero when no session is live, and an idle gateway must
-    not make every new task look unavailable."""
-    async def health() -> GatewayHealth:
-        try:
-            with open(path or "") as fh:
-                return GatewayHealth.model_validate_json(fh.read())
-        except (OSError, ValueError):
-            return GatewayHealth(ok=False)
-
-    return health
 
 
 def _healthz(deps: Deps):
@@ -401,7 +383,7 @@ def _healthz(deps: Deps):
 
 
 def _invalid(exc: Exception) -> JSONResponse:
-    errors = exc.errors(include_url=False) if isinstance(exc, ValidationError) else str(exc)
+    errors = exc.errors(include_url=False, include_context=False) if isinstance(exc, ValidationError) else str(exc)
     return JSONResponse({"error": "invalid_body", "detail": errors}, status_code=422)
 
 
@@ -440,7 +422,11 @@ def refused(refusal: Refusal, kind: AgentKind) -> ApiError:
 def wants_subscription(raw_task: object) -> bool:
     """Peek before validation: a subscription task from the app must say why it failed, not fail validation."""
     agent = raw_task.get("agent") if isinstance(raw_task, dict) else None
-    return isinstance(agent, dict) and agent.get("auth") == AuthMode.SUBSCRIPTION.value
+    if not isinstance(agent, dict):
+        return False
+    if "auth" in agent:
+        return agent["auth"] == AuthMode.SUBSCRIPTION.value
+    return agent.get("kind", AgentKind.STUB.value) != AgentKind.STUB.value  # a real agent's default
 
 
 def build_public_app(deps: Deps) -> FastAPI:
@@ -549,10 +535,6 @@ def build_public_app(deps: Deps) -> FastAPI:
         if over := [t.key for t in body.tasks if t.limits.session_timeout_s > tenant.max_timeout_s]:
             raise HTTPException(422, f"session_timeout_s above the tenant limit {tenant.max_timeout_s}: {over}")
         await start_gate(tenant, actor, body.tasks)
-        kinds = {t.agent.kind for t in body.tasks if t.agent.auth is AuthMode.GATEWAY}  # a seat never uses the gateway
-        health = await deps.gateway_health() if kinds - {AgentKind.STUB} else GatewayHealth(ok=True)
-        if missing := sorted(k.value for k in kinds if not agent_available(k, health, tenant.allow_vendor_keys)):
-            return JSONResponse({"error": "agent_unavailable", "detail": f"not available for this tenant: {missing}"}, status_code=422)
         try:
             run_id, created = await store.create_run(tenant.id, key, digest, body.labels, body.tasks)
         except IdempotencyMismatch:
@@ -1012,7 +994,7 @@ async def main() -> None:
     pool = await create_pool(dsn, min_size=1, max_size=20)
     hub = Hub()
     log.warning("identity: trusting the X-Actor header from the tenant's app; no OIDC verification is built")
-    deps = Deps(LiveStore(pool), hub, verify_key, gateway_capabilities(os.environ.get("GATEWAY_CAPABILITIES_FILE")),
+    deps = Deps(LiveStore(pool), hub, verify_key,
                 attach_url=os.environ.get("ATTACH_URL", "ws://localhost:8082/v1/terminal"),
                 broker_deposit_url=os.environ.get("BROKER_DEPOSIT_URL", "https://localhost:8083/v1/deposit"))
     servers = [

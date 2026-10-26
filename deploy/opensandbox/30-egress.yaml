@@ -40,16 +40,6 @@ spec:
           kubernetes.io/metadata.name: aidlc-system
       podSelector:
         matchLabels:
-          app: llm-gateway
-    ports:
-    - protocol: TCP
-      port: 8080
-  - to:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: aidlc-system
-      podSelector:
-        matchLabels:
           app: dispatch-api
     ports:
     - protocol: TCP
@@ -86,16 +76,6 @@ spec:
       podSelector:
         matchLabels:
           app: git-server
-    ports:
-    - protocol: TCP
-      port: 8080
-  - to:
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: aidlc-system
-      podSelector:
-        matchLabels:
-          app: llm-gateway
     ports:
     - protocol: TCP
       port: 8080

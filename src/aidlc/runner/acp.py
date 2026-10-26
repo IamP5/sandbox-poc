@@ -30,7 +30,7 @@ from aidlc.contracts import (
     ToolStatus,
 )
 
-from .dialects import AgentInfra, Dialect, SessionContext, wait_for_gateway
+from .dialects import AgentInfra, Dialect, SessionContext
 from .permissions import AgentRequest, Reply
 
 log = logging.getLogger("aidlc.runner")
@@ -317,8 +317,6 @@ class AcpDriver:
         return "".join(self._stderr)
 
     async def start(self, settings: LiveSettings) -> Applied:
-        if self.ctx.subscription is None:
-            await wait_for_gateway(self.ctx.gateway, self.ctx.gateway_wait_s)
         await self._spawn()
         try:
             await self._new_session()

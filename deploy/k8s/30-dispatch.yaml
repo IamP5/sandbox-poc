@@ -23,7 +23,6 @@ spec:
             - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: api}}}
             - {name: DATABASE_URL, value: "postgresql://aidlc_api:$(DB_PASSWORD)@postgres:5432/aidlc"}
             - {name: GRANT_VERIFY_KEY_FILE, value: /etc/grant/grant-verify.pem}
-            - {name: GATEWAY_CAPABILITIES_FILE, value: /etc/gateway/capabilities.json}
             - {name: ATTACH_URL, value: "ws://localhost:8082/v1/terminal"}
             # Where the browser posts a pasted key. On kind: kubectl -n aidlc-system port-forward svc/credential-broker 8083
             - {name: BROKER_DEPOSIT_URL, value: "https://localhost:8083/v1/deposit"}
@@ -33,11 +32,9 @@ spec:
           resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
           volumeMounts:
             - {name: grant, mountPath: /etc/grant, readOnly: true}
-            - {name: capabilities, mountPath: /etc/gateway, readOnly: true}
             - {name: tmp, mountPath: /tmp}
       volumes:
         - {name: grant, secret: {secretName: grant-verify}}
-        - {name: capabilities, configMap: {name: gateway-capabilities}}
         - {name: tmp, emptyDir: {}}
 ---
 apiVersion: v1
@@ -74,7 +71,6 @@ spec:
             - {name: GRANT_SIGNING_KEY_FILE, value: /etc/grant/grant-signing.pem}
             - {name: OPENSANDBOX_URL, value: "http://opensandbox-server.opensandbox-system/v1"}
             - {name: OPENSANDBOX_API_KEY_FILE, value: /etc/opensandbox/api-key}
-            - {name: GATEWAY_URL, value: "http://llm-gateway.aidlc-system:8080"}
             - {name: INGEST_URL, value: "http://dispatch-api.aidlc-system:8081"}
             - {name: GIT_URL, value: "http://git-server.aidlc-system:8080"}
             - {name: GIT_PUSH_TOKEN, valueFrom: {secretKeyRef: {name: git-push, key: token}}}

@@ -9,7 +9,6 @@ data:
     psql -v ON_ERROR_STOP=1 -U postgres -d aidlc <<SQL
     ALTER ROLE aidlc_api PASSWORD '$API_PASSWORD';
     ALTER ROLE aidlc_reconciler PASSWORD '$RECONCILER_PASSWORD';
-    ALTER ROLE aidlc_keda PASSWORD '$KEDA_PASSWORD';
     ALTER ROLE aidlc_attach PASSWORD '$ATTACH_PASSWORD';
     ALTER ROLE aidlc_broker PASSWORD '$BROKER_PASSWORD';
     INSERT INTO tenant (id, token_sha256, max_concurrent) VALUES ('demo', '$DEMO_TOKEN_SHA256', 4);
@@ -35,7 +34,6 @@ spec:
             - {name: POSTGRES_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: superuser}}}
             - {name: API_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: api}}}
             - {name: RECONCILER_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: reconciler}}}
-            - {name: KEDA_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: keda}}}
             - {name: ATTACH_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: attach}}}
             - {name: BROKER_PASSWORD, valueFrom: {secretKeyRef: {name: postgres-auth, key: broker}}}
             - {name: DEMO_TOKEN_SHA256, valueFrom: {secretKeyRef: {name: postgres-auth, key: demo-token-sha256}}}

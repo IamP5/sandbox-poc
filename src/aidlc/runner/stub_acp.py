@@ -11,12 +11,13 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .stub_cli import call_gateway, files_for, rotate, vendor_refusal, write_private
+from .stub_cli import files_for, rotate, vendor_refusal, write_private
 
 VERSION = "aidlc-stub-acp 1.0.0"
 MODES = ("auto", "ask", "edits", "plan")
 MODELS = ("claude-sonnet-5-5", "claude-opus-5-5")
 MARKER = re.compile(r"\[stub:(\w+)\]")
+STUB_REPLY = "stub agent working without a model"
 SECRET_PARTS = ("the key is sk-ant-oat01-STUB", "SECRETSTUBSECRET2 and nothing else")
 ENV_SHOWN = ("AIDLC_GRANT", "AIDLC_LINK_KEY", "ANTHROPIC_AUTH_TOKEN", "KIRO_API_KEY")
 STEER_WAIT_S = 30
@@ -199,7 +200,7 @@ class StubAgent:
         s.stuck = "stuck" in markers
         s.transcript.append({"role": "user", "text": text})
         try:
-            said = await self.turn(s, turn, markers, text)
+            said = await self.turn(s, turn, markers)
         except Cancelled:
             return {"stopReason": "cancelled"}
         finally:
@@ -227,7 +228,7 @@ class StubAgent:
                             "content": {"type": "text", "text": part}})
             await self.nap(s, pause_s)
 
-    async def turn(self, s: Session, turn: int, markers: set[str], prompt: str) -> str:
+    async def turn(self, s: Session, turn: int, markers: set[str]) -> str:
         args = self.args
         if "infra" in markers:
             raise Fail(-32603, "API Error: Connection error.")
@@ -245,15 +246,9 @@ class StubAgent:
                                                     slug=args.slug, turn=turn, stub_mode=mode), s.sid)
         if refusal is not None:
             raise Fail(-32603, refusal["result"], {"api_error_status": refusal["api_error_status"]})
-        if args.subscription:
-            reply = "stub agent working on the owner's plan"
-            if args.subscription == "sealed" and "rotate" in markers:
-                rotate(Path(args.credential))
-        else:
-            reply, status = await asyncio.to_thread(call_gateway, prompt, s.model, args.gateway_wait)
-            if reply is None:
-                raise Fail(-32603, f"API Error: {status}" if status else "API Error: Connection error.",
-                           {"api_error_status": status})
+        reply = "stub agent working on the owner's plan" if args.subscription else STUB_REPLY
+        if args.subscription == "sealed" and "rotate" in markers:
+            rotate(Path(args.credential))
         said = [reply]
         if "fsread" in markers:
             try:
@@ -354,7 +349,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--slug", default="aidlc_stub")
     parser.add_argument("--sleep", type=float, default=0)
-    parser.add_argument("--gateway-wait", type=float, default=120)
     parser.add_argument("--state-dir")
     parser.add_argument("--subscription", choices=("sealed", "none"))
     parser.add_argument("--credential")

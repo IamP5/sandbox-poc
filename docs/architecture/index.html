@@ -188,11 +188,11 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 						<tr><td class="num">2</td><td>TL or Dev</td><td>Picks the agent (Claude Code, Codex, Copilot or Kiro) and the mode. Interactive keeps a person in the loop and starts in <code>ask</code>. Batch runs <code>auto</code> and closes after turn 1. A developer can also run the agent on their own vendor plan.</td></tr>
 						<tr><td class="num">3</td><td>PACO</td><td>Builds the run. Each entry carries the repo, the task as its <code>instruction</code> (which becomes turn 1), the spec as <code>context</code> files, the <code>verify_commands</code>, the agent and <code>interactive</code>.</td></tr>
 						<tr><td class="num">4</td><td>PACO</td><td>Sends <code>POST /v1/runs</code> with an <code>Idempotency-Key</code> and <code>X-Actor</code> naming the person. Sending the same key again returns the same run, so a retry never starts a task twice.</td></tr>
-						<tr><td class="num">5</td><td>dispatch-api</td><td>Checks the request, refuses an agent the gateway cannot serve (422), and stores the run, each task and its turn 1 in Postgres. The person becomes the task's owner. The task is <code>queued</code>.</td></tr>
+						<tr><td class="num">5</td><td>dispatch-api</td><td>Checks the request, refuses a real agent that would run on no one's plan (422), and stores the run, each task and its turn 1 in Postgres. The person becomes the task's owner. The task is <code>queued</code>.</td></tr>
 						<tr><td class="num">6</td><td>PACO</td><td>Opens one live session per task, a WebSocket on <code>aidlc.session.v1</code> or the SSE feed. It gets a snapshot first, so it can reconnect at any time without losing anything.</td></tr>
 						<tr><td class="num">7</td><td>reconciler, every 2 s</td><td><code>admit()</code> lets the task start if the tenant is under <code>max_concurrent</code>. The reconciler claims a warm gVisor sandbox from the pool for that agent (about 0.35 s), binds it once and mints a grant that names it.</td></tr>
 						<tr><td class="num">8</td><td>reconciler, then runner</td><td>One execd call starts <code>python -m aidlc.runner daemon</code> with the grant and the link key in its env. The runner dials ingest, clones the repo, writes the spec to <code>.aidlc/context/</code> and the task to <code>.aidlc/TASK.md</code>, and starts the agent over ACP. The task is <code>starting</code>, then <code>working</code>.</td></tr>
-						<tr><td class="num">9</td><td>ingest, then agent</td><td>Ingest pushes the turn down the runner's link. The runner sends it to the agent as <code>session/prompt</code>. The agent reads, edits and runs commands in the sandbox, and its model calls go through llm-gateway with the grant.</td></tr>
+						<tr><td class="num">9</td><td>ingest, then agent</td><td>Ingest pushes the turn down the runner's link. The runner sends it to the agent as <code>session/prompt</code>. The agent reads, edits and runs commands in the sandbox, and calls its vendor on the person's own plan through the pool's egress-proxy port. No model key of ours is involved.</td></tr>
 						<tr><td class="num">10</td><td>runner</td><td>Streams what the agent does. Text arrives as 50 ms deltas and is stored in 250 ms chunks, and tool calls carry their input, output and diffs. PACO shows them as they happen.</td></tr>
 						<tr><td class="num">11</td><td>agent, then TL or Dev</td><td>In <code>ask</code> mode the agent waits before a command. PACO shows the prompt. The driver answers allow once, allow always or deny, and the answer reaches the agent in the next push. The turn's clock stops while it waits.</td></tr>
 						<tr><td class="num">12</td><td>runner</td><td>When the agent finishes, the runner makes the cumulative patch and runs the verify commands. A failing command fails the turn. Then it reports the turn with the patch.</td></tr>
@@ -229,7 +229,6 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 						<tr><td><code>dispatch-api</code></td><td>Public API, SSE and the live session socket on :8080. Ingest and the runner link on :8081.</td><td>Sandboxes reach :8081 only. It holds no OpenSandbox key.</td></tr>
 						<tr><td><code>dispatch-reconciler</code></td><td>Runs <code>domain.decide</code> every 2 s and applies its actions. Claims, starts and deletes sandboxes. Signs grants. Publishes commits.</td><td>The only process that signs grants or pushes to git-server.</td></tr>
 						<tr><td><code>dispatch-attach</code></td><td>Browser terminal relay to the sandbox PTY.</td><td>It holds the OpenSandbox key, so the process sandboxes can reach does not.</td></tr>
-						<tr><td><code>llm-gateway</code></td><td>Holds every provider key. A grant spends only through its own agent's wire API.</td><td>KEDA scales it from zero. Sandboxes never see a provider key, Kiro excepted.</td></tr>
 						<tr><td><code>credential-broker</code></td><td>Seals and hands out stored subscription credentials over TLS.</td><td>The only process with the KEK. The Claude pool has no route to it.</td></tr>
 						<tr><td><code>egress-proxy</code></td><td>CONNECT-only allowlist, one port per vendor pool.</td><td>It never sees the traffic inside TLS.</td></tr>
 						<tr><td><code>git-server</code></td><td>Read-only clone source for runners. Push target for the reconciler.</td><td>Only the reconciler holds the push token.</td></tr>
@@ -357,13 +356,12 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 				<table>
 					<thead><tr><th>Secret</th><th>Held by</th><th>Notes</th></tr></thead>
 					<tbody>
-						<tr><td>Grant signing key</td><td>reconciler</td><td>Ingest, the gateway and the broker hold only the verify key.</td></tr>
-						<tr><td>Attempt grant</td><td>runner env, and the agent child as its gateway key</td><td>Budgeted and expiring. Never written to disk or to a CR. A person at the terminal can read it from the agent's environ.</td></tr>
+						<tr><td>Grant signing key</td><td>reconciler</td><td>Ingest and the broker hold only the verify key.</td></tr>
+						<tr><td>Attempt grant</td><td>runner env only</td><td>Scoped to one attempt and expiring. Never written to disk or to a CR. No agent child gets it.</td></tr>
 						<tr><td>Link key</td><td>runner only</td><td>Ingest stores its SHA-256 and refuses any call without it. Only the attempt's first start carries it.</td></tr>
-						<tr><td>Provider API keys</td><td>llm-gateway</td><td>Kiro has no custom base URL, so its key is fetched into the sandbox with the grant. Off unless the tenant opts in.</td></tr>
 						<tr><td>OpenSandbox API key</td><td>reconciler, attach</td><td>Unscoped. It can create, exec into and delete every sandbox.</td></tr>
 						<tr><td>Broker KEK</td><td>credential-broker</td><td>The only process that can decrypt a stored seat.</td></tr>
-						<tr><td>Owner's vendor sign-in</td><td>the vendor CLI in the owner's sandbox</td><td>Subscription mode only. Owner-only rules keep anyone else from driving that task or its terminal.</td></tr>
+						<tr><td>Owner's vendor sign-in</td><td>the vendor CLI in the owner's sandbox</td><td>Every real agent runs on one; we hold no model key. Owner-only rules keep anyone else from driving that task or its terminal.</td></tr>
 					</tbody>
 				</table>
 			</div>
@@ -371,7 +369,7 @@ footer.colophon p { margin: 0; max-width: 80ch; }
 
 		<section id="numbers">
 			<h2>Measured on kind</h2>
-			<p>Single replica on a loaded laptop, with the stub agent and canned gateway answers. These numbers show the overhead the platform adds. They say nothing about a real model's time to first token.</p>
+			<p>Single replica on a loaded laptop, with the stub agent, which then still called a canned model endpoint (removed since). These numbers show the overhead the platform adds. They say nothing about a real model's time to first token.</p>
 			<div class="table-wrap">
 				<table>
 					<thead><tr><th>What</th><th>Median</th><th>Range, samples</th></tr></thead>
@@ -488,11 +486,10 @@ flowchart TB
   end
   subgraph svc["aidlc-system · services sandboxes call"]
     git["git-server"]
-    gw["llm-gateway<br/>KEDA 0..N"]
     px["egress-proxy"]
     br["credential-broker :8083"]
   end
-  vendors(["model vendors"])
+  vendors(["model vendors,<br/>on the owner's plan"])
   app -- "REST · SSE · WS" --> api
   cli -- "WS aidlc.session.v1" --> api
   tty -- "WS, ticket first" --> att
@@ -505,11 +502,9 @@ flowchart TB
   box -- "link WS · reports" --> api
   box -- "clone" --> git
   rec -- "push commits" --> git
-  box -- "LLM calls with grant" --> gw
   box -. "vendor pools" .-> px
   box -. "stored seats, TLS" .-> br
   br --> pg
-  gw --> vendors
   px -.-> vendors
 </script>
 
@@ -696,13 +691,12 @@ sequenceDiagram
 <script type="text/x-mermaid" id="d-egress">
 flowchart LR
   subgraph pools["aidlc-os-sandboxes · one pool per egress profile"]
-    p0["aidlc-runner<br/>company agents"]
+    p0["aidlc-runner<br/>keyless stub, no internet"]
     pk["aidlc-runner-vendor<br/>Kiro"]
     pa["aidlc-runner-anthropic<br/>Claude, own plan"]
     po["aidlc-runner-openai<br/>Codex, own plan"]
     pgh["aidlc-runner-github<br/>Copilot, own plan"]
   end
-  gw["llm-gateway"]
   br["credential-broker"]
   subgraph px["egress-proxy · CONNECT only"]
     x1[":3128<br/>.kiro.dev"]
@@ -710,8 +704,6 @@ flowchart LR
     x3[":3130<br/>chatgpt.com<br/>auth.openai.com"]
     x4[":3131<br/>api.github.com<br/>.githubcopilot.com"]
   end
-  p0 --> gw
-  pk --> gw
   pk --> br
   pk --> x1
   pa --> x2

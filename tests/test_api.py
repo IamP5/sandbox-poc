@@ -14,7 +14,7 @@ import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import LINK_KEY_HEADER, LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
+from aidlc.contracts import LINK_KEY_HEADER, LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, LiveCaps, OutcomeDigest
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
 from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
@@ -42,22 +42,9 @@ def run_body(*keys: str, agent: str | dict = "stub", interactive: bool = True, *
     }
 
 
-class Gateway:
-    def __init__(self) -> None:
-        self.health = GatewayHealth(ok=True)
-
-    async def __call__(self) -> GatewayHealth:
-        return self.health
-
-
 @pytest.fixture
-def gateway() -> Gateway:
-    return Gateway()
-
-
-@pytest.fixture
-def deps(api_pool, gateway) -> Deps:
-    return Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
+def deps(api_pool) -> Deps:
+    return Deps(LiveStore(api_pool), Hub(), PUBLIC)
 
 
 @pytest.fixture
@@ -86,7 +73,7 @@ async def admin(clean):
 
 def grant(task_id: str, attempt_no: int = 1, *, sandbox_id: str = "sb-1", exp_in: int = 600, key: bytes = PRIVATE) -> dict[str, str]:
     g = AttemptGrant(task_id=task_id, attempt_no=attempt_no, sandbox_id=sandbox_id, tenant="acme", agent=AgentKind.STUB,
-                     max_budget_usd=5, exp=int(time.time()) + exp_in)
+                     exp=int(time.time()) + exp_in)
     return {"Authorization": f"Bearer {sign(g, key)}"}
 
 
@@ -210,50 +197,28 @@ async def test_malformed_json_is_422(api):
     assert response.status_code == 422
 
 
-async def test_a_rejected_create_leaves_nothing_behind_for_the_key(api, gateway):
-    gateway.health = GatewayHealth(ok=True)
-    bad = await create(api, key="k", payload=run_body("a", agent="claude_code"))
+async def test_a_rejected_create_leaves_nothing_behind_for_the_key(api):
+    bad = await create(api, key="k", payload=run_body("a", agent={"kind": "claude_code", "auth": "none"}))
     assert bad.status_code == 422
-    gateway.health = GatewayHealth(ok=True, upstreams={Wire.ANTHROPIC_MESSAGES: True})
-    assert (await create(api, key="k", payload=run_body("a", agent="claude_code"))).status_code == 201
+    assert (await create(api, key="k", payload=run_body("a"))).status_code == 201
 
 
-# --------------------------------------------------------------------------- agent gate
-
-KIRO_KEY = GatewayHealth(ok=True, vendor_keys={AgentKind.KIRO: True})
-ANTHROPIC = GatewayHealth(ok=True, upstreams={Wire.ANTHROPIC_MESSAGES: True})
-OPENAI = GatewayHealth(ok=True, upstreams={Wire.OPENAI_RESPONSES: True})
-NOTHING = GatewayHealth(ok=False)
+# --------------------------------------------------------------------------- plans only
 
 
-@pytest.mark.parametrize(("agent", "health", "tenant", "status"), [
-    ("stub", NOTHING, "acme", 201),
-    ("stub", NOTHING, "globex", 201),
-    ("claude_code", ANTHROPIC, "acme", 201),
-    ("claude_code", NOTHING, "acme", 422),
-    ("claude_code", OPENAI, "acme", 422),
-    ("copilot", ANTHROPIC, "globex", 201),
-    ("copilot", OPENAI, "acme", 422),
-    ("codex", OPENAI, "acme", 201),
-    ("codex", ANTHROPIC, "acme", 422),
-    ("codex", NOTHING, "acme", 422),
-    ("kiro", KIRO_KEY, "acme", 201),
-    ("kiro", KIRO_KEY, "globex", 422),
-    ("kiro", GatewayHealth(ok=True), "acme", 422),
-    ("kiro", ANTHROPIC, "acme", 422),
-])
-async def test_agent_availability_gate(api, gateway, agent, health, tenant, status):
-    gateway.health = health
-    response = await create(api, key="k", payload=run_body("a", agent=agent), headers={"acme": ACME, "globex": GLOBEX}[tenant])
-    assert response.status_code == status
-    if status == 422:
-        assert response.json()["error"] == "agent_unavailable" and agent in response.json()["detail"]
+@pytest.mark.parametrize("agent", ["claude_code", "copilot", "codex", "kiro"])
+async def test_a_real_agent_runs_only_on_a_persons_plan(api, admin, agent):
+    keyless = await create(api, key="none", payload=run_body("a", agent={"kind": agent, "auth": "none"}), headers=GLOBEX)
+    assert keyless.status_code == 422 and "own plan" in keyless.text, "we hold no model key to run it on"
+    from_app = await create(api, key="app", payload=run_body("a", agent=agent))
+    assert from_app.status_code == 422 and from_app.json()["error"] == "subscription_needs_user", "no auth means a plan"
+    assert await admin.fetchval("SELECT count(*) FROM task") == 0
 
 
-async def test_one_unavailable_agent_rejects_the_whole_run(api, gateway):
-    gateway.health = ANTHROPIC
-    payload = {"tasks": [run_body("a")["tasks"][0], run_body("b", agent="codex")["tasks"][0]]}
+async def test_one_keyless_real_agent_rejects_the_whole_run(api, admin):
+    payload = {"tasks": [run_body("a")["tasks"][0], run_body("b", agent={"kind": "codex", "auth": "none"})["tasks"][0]]}
     assert (await create(api, payload=payload)).status_code == 422
+    assert await admin.fetchval("SELECT count(*) FROM task") == 0
 
 
 async def test_session_timeout_above_the_tenant_limit_is_422(api, admin):
@@ -834,8 +799,8 @@ async def test_events_posted_to_ingest_appear_with_turn_no_in_order(deps, api, r
     assert message["turn_no"] == 1 and message["data"] == {"text": "hi"} and message["type"] == "agent.message"
 
 
-async def test_live_events_stream_after_the_snapshot(api_pool, gateway, database, api, rec):
-    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
+async def test_live_events_stream_after_the_snapshot(api_pool, database, api, rec):
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC)
     task = await new_task(api)
     await bound(rec, task["id"])
     async with listening(deps.hub, database["api"]), httpx.AsyncClient(
@@ -950,8 +915,8 @@ async def test_the_owner_is_the_verified_actor_never_the_body(api, admin):
     for field in ({"owner": "u-17"}, {"purpose": "enroll"}):
         response = await create(api, f"k-{field}", run_body("x", agent=SUB_AGENT, **field), {**ACME, **OWNER})
         assert response.status_code == 422, field
-    gateway = await new_task(api, key="gw")
-    assert gateway["owner"] == "app" and gateway["blocker"] is None
+    keyless = await new_task(api, key="keyless")
+    assert keyless["owner"] == "app" and keyless["blocker"] is None
 
 
 async def test_the_same_key_and_body_from_another_person_is_another_run(api, admin):
@@ -1010,7 +975,7 @@ async def test_the_owner_drives_their_subscription_task(api, admin, rec):
     assert (await api.post(url + "/close", headers=mine)).status_code == 202
 
 
-async def test_gateway_tasks_keep_todays_rules(api, rec):
+async def test_anyone_in_the_tenant_acts_on_a_keyless_stub_task(api, rec):
     task = await new_task(api, headers={**ACME, **OWNER})
     await bound(rec, task["id"])
     url = f"/v1/tasks/{task['id']}"
@@ -1032,7 +997,7 @@ async def test_claude_cannot_be_enabled_without_an_attestation(api, admin):
     assert off.json()["attested_by"] == "u-99"
     assert (await enable(api, "claude_code")).status_code == 200  # the recorded attestation still stands
     assert (await enable(api, "codex", attest_anthropic_commercial_terms=True)).status_code == 422
-    assert (await enable(api, "gateway")).status_code == 404
+    assert (await enable(api, "company_key")).status_code == 404
 
 
 async def test_the_start_gate_explains_each_refusal(api, admin):

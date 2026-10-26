@@ -82,7 +82,7 @@ class Attempt:
         self.ref = AttemptRef(task_id, 1)
         self.grant = AttemptGrant(task_id=task_id, attempt_no=1, sandbox_id=sandbox_id, tenant="acme", owner=owner,
                                   agent=agent, auth=AuthMode.SUBSCRIPTION, purpose=purpose, storage=Storage.SEALED,
-                                  max_budget_usd=5, exp=int(time.time()) + 3600)
+                                  exp=int(time.time()) + 3600)
 
     def headers(self, **override) -> dict[str, str]:
         return {"Authorization": f"Bearer {sign(self.grant.model_copy(update=override), PRIVATE)}"}
@@ -470,7 +470,7 @@ class NoDatabase:
     ({"agent": AgentKind.CLAUDE_CODE, "storage": Storage.SEALED}, 403, "not_stored"),
     ({"agent": AgentKind.STUB, "storage": Storage.NONE}, 403, "not_stored"),  # the stub's in-session mode
     ({"storage": None}, 403, "not_stored"),
-    ({"auth": AuthMode.GATEWAY}, 403, "not_subscription"),
+    ({"auth": AuthMode.NONE}, 403, "not_subscription"),
     ({"exp": 1}, 401, "invalid_grant"),
 ])
 async def test_grants_for_unstored_credentials_are_refused_before_the_database(override, status, code, keys):

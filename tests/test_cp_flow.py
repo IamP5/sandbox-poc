@@ -27,11 +27,11 @@ from aidlc.contracts import (
     LINK_KEY_HEADER,
     LINK_PATH,
     AgentKind,
+    AuthMode,
     Blocker,
     Checkpoint,
     ExitCode,
     FinalReport,
-    GatewayHealth,
     OutcomeDigest,
     TurnReport,
 )
@@ -256,13 +256,10 @@ class World:
 async def world(api_pool, reconciler_pool, repo, tmp_path, clean):
     git_url, bare = repo
 
-    async def health() -> GatewayHealth:
-        return GatewayHealth(ok=True, upstreams={"anthropic_messages": True}, vendor_keys={})
-
-    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, health)
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC)
     backend = FakeOpenSandbox()
     reconciler = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(git_url, "unused"), PRIVATE,
-                            RunnerEnv("http://ingest", "http://gw", git_url))
+                            RunnerEnv("http://ingest", git_url))
     api = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_public_app(deps)), base_url="http://api")
     ingest_app = build_ingest_app(deps)
     ingest = httpx.AsyncClient(transport=httpx.ASGITransport(app=ingest_app), base_url="http://ingest")
@@ -414,9 +411,9 @@ async def test_runner_env_holds_only_the_grant_the_link_key_and_service_urls(wor
     await world.post("orders")
     await world.settle()
     [env] = world.backend.envs.values()
-    assert set(env) == {"AIDLC_GRANT", "AIDLC_LINK_KEY", "INGEST_URL", "GATEWAY_URL", "GIT_URL", "HOME", "WORKSPACE"}
+    assert set(env) == {"AIDLC_GRANT", "AIDLC_LINK_KEY", "INGEST_URL", "GIT_URL", "HOME", "WORKSPACE"}
     grant = verify(env["AIDLC_GRANT"], PUBLIC)
-    assert grant.agent is AgentKind.STUB and not grant.vendor_key and grant.storage is None
+    assert grant.agent is AgentKind.STUB and grant.auth is AuthMode.NONE and grant.storage is None
     assert len(base64.urlsafe_b64decode(env["AIDLC_LINK_KEY"] + "=")) == 32
     stored = await world.db.fetchval("SELECT link_key_sha256 FROM attempt")
     assert stored == hashlib.sha256(env["AIDLC_LINK_KEY"].encode()).hexdigest(), "only the key's hash is stored"
@@ -437,7 +434,7 @@ async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world,
     import asyncio
 
     second = Reconciler(ReconcilerStore(reconciler_pool), world.backend, Publisher(world.git_url, "unused"), PRIVATE,
-                        RunnerEnv("http://ingest", "http://gw", world.git_url))
+                        RunnerEnv("http://ingest", world.git_url))
     [tid] = await world.post("orders")
     await world.reconciler.tick()  # inserts attempt 1
     real_ensure = world.backend.ensure

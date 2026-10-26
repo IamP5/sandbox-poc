@@ -1,7 +1,6 @@
 """What each vendor CLI says when the owner's plan, not our infrastructure, stopped a turn.
 
-Subscription mode only: in gateway mode a 401 means the gateway refused our grant, which is infra. The strings come
-from fakes and binary strings in docs/research/subscriptions/; each needs one real-account pass (SUBSCRIPTIONS.md
+The strings come from fakes and binary strings in docs/research/subscriptions/; each needs one real-account pass (SUBSCRIPTIONS.md
 open question 4).
 """
 from __future__ import annotations

@@ -23,7 +23,7 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
 
    The script does the following, and you can run it again after any code change:
    - Creates the `agent-sandbox` cluster.
-   - Installs KEDA 2.21.0, gVisor, and OpenSandbox 1.1.1 from its pinned Helm chart.
+   - Installs gVisor, and OpenSandbox 1.1.1 from its pinned Helm chart.
    - Builds and loads the images. The agent image carries all four CLIs.
    - Generates Secrets into `.local/`, including credential-broker's KEK and a TLS CA only this cluster trusts.
    - Deploys the stack with one sandbox pool per egress profile. Pools, their NetworkPolicies and the proxy ports are rendered from `EGRESS` in `src/aidlc/contracts.py`. After changing `EGRESS` or `deploy/opensandbox/pool-template.yaml`, run `uv run python -m aidlc.egress_render`; `up.sh` refuses to deploy files that drifted.
@@ -37,11 +37,11 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
 
    Every line reads `PASS`. The script checks these guardrails:
    - Pod Security and an admission policy reject privileged pods and pods without gVisor.
-   - A sandbox reaches only DNS, git-server, the LLM gateway and ingest. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
+   - A sandbox reaches only DNS, git-server and ingest, plus its own pool's proxy port and credential-broker where its pool allows. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
    - A sandbox cannot open the live client socket: not on the public API, not on its NodePort, and ingest has no such route.
    - Only the reconciler can reach the OpenSandbox server.
    - The Kiro pool gets out only through the allowlisting egress proxy.
-   - Each subscription pool reaches only its own proxy port, and only that vendor's hosts through it. The anthropic pool cannot reach credential-broker, and no subscription pool but the shared Kiro pool can reach `llm-gateway`.
+   - Each subscription pool reaches only its own proxy port, and only that vendor's hosts through it. The anthropic pool cannot reach credential-broker.
 
 3. Run the end-to-end suite:
 
@@ -54,8 +54,8 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - Idempotent dispatch.
    - A full interactive session: live events, a follow-up, a terminal with a viewer, takeover and audit, then close.
    - Interrupt, cancel, timeout, agent and infra failures, a reconciler crash, and a sandbox lost mid-turn.
-   - The real Claude Code, Copilot and Codex CLIs in the sandbox, the Kiro opt-in gate, and KEDA scaling the gateway back to zero.
-   - Live sessions with the stub over the `aidlc.session.v1` socket. Each scenario's tasks are cancelled when it ends, pass or fail, so none leaks into `gateway_idle`:
+   - `plan_only`: a real agent with no plan behind it is refused, since we hold no model key.
+   - Live sessions with the stub over the `aidlc.session.v1` socket. Each scenario's tasks are cancelled when it ends, pass or fail, so none leaks into the next:
      - `live_stream`: deltas arrive before the turn ends and add up to the durable text.
      - `live_permission`: a prompt survives a reconnect, is answered once, and a deny writes nothing.
      - `live_interrupt` and `live_stuck`: interrupt within 2 s, and the kill-and-respawn of an agent that ignores it.
@@ -205,7 +205,7 @@ Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H 
 
 ## Run spec tasks from a web page (PACO demo)
 
-`web/paco/` is a PACO-style page. You pick tasks from a spec, run them on your Claude plan or the company key, connect Claude per task, and drive each live session: streamed text, tool calls, permission prompts, and messages, steers and interrupts.
+`web/paco/` is a PACO-style page. You pick tasks from a spec, run them on your Claude plan, connect Claude per task, and drive each live session: streamed text, tool calls, permission prompts, and messages, steers and interrupts.
 
 ```bash
 uv run python scripts/paco_demo.py
@@ -221,16 +221,8 @@ On a plan, the tenant must have Claude switched on, and you must have consented 
 
 `agent.kind` accepts `stub`, `claude_code`, `copilot`, `codex` and `kiro`.
 
-- The **stub** is a fake ACP agent (`stub_acp`). It needs no key. Markers in the instruction pick its behaviour, such as `[stub:fail]`, `[stub:ask]`, `[stub:stream]` or `[stub:slow]`. [RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md) lists them all.
-- **Claude Code, Copilot and Codex** reach the model only through `llm-gateway`, using a per-attempt grant as their key. The gateway holds the provider keys. Copilot uses BYOK in offline mode, so no GitHub token is involved.
-  - Without keys, on kind, the gateway answers with canned responses (`GATEWAY_CANNED_AVAILABLE=true`). The real CLIs still run end to end that way.
-  - To use real models, export the keys before `up.sh`:
-
-    ```bash
-    ANTHROPIC_API_KEY=sk-ant-... OPENAI_API_KEY=sk-... ./scripts/up.sh
-    ```
-
-- **Kiro** has no custom endpoint, so it needs its own key inside the sandbox. It is off unless the tenant opts in (`tenant.allow_vendor_keys`) and `KIRO_API_KEY` is set for `up.sh`. Kiro sandboxes run in their own pool, which gets out only through `egress-proxy`. No real Kiro run was made during the build, so its dialect is unverified.
+- The **stub** is a fake ACP agent (`stub_acp`). By default (`"auth": "none"`) it calls no model and needs no sign-in. Markers in the instruction pick its behaviour, such as `[stub:fail]`, `[stub:ask]`, `[stub:stream]` or `[stub:slow]`. [RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md) lists them all. With `"auth": "subscription"` it rehearses a plan: enrolled and stored like Codex, or, with `"stub_in_session": true`, signed in at the terminal like Claude.
+- **Claude Code, Copilot, Codex and Kiro** run only on the task owner's own plan (`"auth": "subscription"`, the default for them). We hold no model key and proxy no model traffic: each agent talks to its vendor through its own pool's allowlisting `egress-proxy` port. The tenant switches each vendor on, and each person consents and connects their plan. [SUBSCRIPTIONS.md](docs/design/SUBSCRIPTIONS.md) has the flows. No real Kiro run was made during the build, so its dialect is unverified.
 
 ## Repository layout
 
@@ -242,7 +234,6 @@ On a plan, the tenant must have Claude switched on, and you must have consented 
 | `src/aidlc/dispatch/` | `store.py`, `live_store.py` (the live session's SQL and ingest's side of the link), `api.py` (public API, ingest and the `Hub`), `live.py` (the runner link and the session socket), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
 | `src/aidlc/runner/` | The sandbox daemon, the link, the ACP driver and vendor dialects, the permission broker, and the stub agent and its login |
 | `src/aidlc/live_protocol.py`, `src/aidlc/client/` | The `aidlc.session.v1` protocol, and the `aidlc` client: `login`, `attach`, `acp` |
-| `src/aidlc/gateway/` | The LLM gateway: Anthropic Messages, OpenAI Responses, and vendor credentials |
 | `src/aidlc/egress_proxy.py` | The allowlisting CONNECT proxy, one listener per vendor pool |
 | `src/aidlc/egress_render.py` | Renders pools, their NetworkPolicies and the proxy Service from `EGRESS` |
 | `src/aidlc/seats.py` | Seat rules as pure functions: the start gate, checkout, check-in, expiry, deposit |

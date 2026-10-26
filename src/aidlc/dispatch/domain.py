@@ -593,8 +593,9 @@ def _allowed(owner: str, actor: Actor, act: Act) -> bool:
 
 def authorize(spec: TaskSpec, actor: Actor, act: Act) -> Denied | None:
     """The one owner check on a task: the API calls it, and attach again when it redeems a ticket.
-    The caller has already scoped the actor to the task's tenant. Gateway-mode tasks keep today's rules."""
-    if spec.agent.auth is AuthMode.GATEWAY or _allowed(spec.owner, actor, act):
+    The caller has already scoped the actor to the task's tenant. The keyless stub runs on no one's plan, so anyone
+    in the tenant may act on it."""
+    if spec.agent.auth is AuthMode.NONE or _allowed(spec.owner, actor, act):
         return None
     return Denied("not_owner", f"this session runs on {spec.owner}'s {spec.agent.kind.value} plan")
 

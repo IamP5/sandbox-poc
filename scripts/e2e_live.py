@@ -772,56 +772,6 @@ def s_live_acp_bridge() -> None:
     asyncio.run(_live_acp_bridge())
 
 
-def s_agents() -> None:
-    agents = ("claude_code", "copilot", "codex")
-    r = post_run([task(f"real-{a.replace('_', '-')}", "Reply with one short sentence.", agent=a) for a in agents])
-    check(r.status_code == 201, "agents: claude_code, copilot and codex accepted", r.text[:300])
-    if r.status_code != 201:
-        return
-    ids = {t["key"]: t["id"] for t in r.json()["tasks"]}
-    views = wait_tasks(list(ids.values()), 300)
-    for key, tid in ids.items():
-        v = views[tid]
-        check(v["state"] == "succeeded" and v["turns"][0]["state"] == "succeeded", f"agents: {key} finished a batch turn in the sandbox",
-              (v["state"], v["reason"], v["turns"]))
-        counts = dict(row.split("|") for row in psql(
-            f"SELECT type, count(*) FROM event WHERE task_id = '{tid}' AND type IN ('agent.text', 'session.settings') GROUP BY type"))
-        check(counts.get("session.settings", "0") != "0", f"agents: {key} ran as a live ACP agent", counts)
-        check(counts.get("agent.text", "0") != "0", f"agents: {key} streamed agent.text", counts)
-
-    async def asks(agent: str) -> None:
-        body = live_task(f"ask-{agent.replace('_', '-')}", "[canned:shell] Write canned.txt.", mode="ask")
-        body["agent"], body["verify_commands"] = {"kind": agent}, []
-        tid = await asyncio.to_thread(post_live, body)
-        c = Live(tid, "alice")
-        await c.open()
-        try:
-            opened = await c.until(lambda f: is_event(f, "request.opened", 1), 300)
-            data = opened["data"]
-            check(data["kind"] == "permission" and data["tool_kind"] == "execute" and "canned" in json.dumps(data),
-                  f"agents: {agent} in mode ask asked before running its shell tool", data)
-            receipt = await c.command({"kind": "answer", "request_id": data["request_id"], "decision": "allow_once"})
-            resolved = await c.until(lambda f: is_event(f, "request.resolved", request_id=data["request_id"]), 30)
-            check(receipt["ok"] and resolved["data"]["outcome"] == "allowed" and resolved["data"]["actor"] == "alice",
-                  f"agents: {agent} took alice's allow_once", (receipt, resolved["data"]))
-            done = await finished(c, 1, 300)
-            check(done["data"]["status"] == "succeeded", f"agents: {agent}'s permission-gated turn succeeded", done["data"])
-            said = "".join(f["data"]["text"] for f in c.seen() if is_event(f, "agent.text", 1))
-            check("Stub reply from aidlc llm-gateway" in said, f"agents: {agent} streamed agent.text after its tool ran",
-                  said[-200:])
-            await wait_idle(tid, 1)
-            show = await asyncio.to_thread(turn_commit, tid, 1)
-            check("+++ b/canned.txt" in show, f"agents: {agent}'s allowed command wrote canned.txt into the turn's commit",
-                  show[:300])
-        finally:
-            await c.close()
-
-    async def all_ask() -> None:
-        await asyncio.gather(*(asks(a) for a in agents))
-
-    asyncio.run(all_ask())
-
-
 def print_timings() -> None:
     for name, xs in TIMINGS.items():
         print(f"INFO  timing: {name}: n={len(xs)} median {statistics.median(xs):.3f}s min {min(xs):.3f}s max {max(xs):.3f}s")

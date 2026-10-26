@@ -50,7 +50,7 @@ from aidlc.runner.state import runner_state, take_lock, write_state
 PRIV, _PUB = new_keypair()
 TASK_ID = "01JBX3ORDERS"
 GRANT = sign(AttemptGrant(task_id=TASK_ID, attempt_no=1, sandbox_id="sb-1", tenant="acme", agent=AgentKind.STUB,
-                          max_budget_usd=5, exp=int(time.time()) + 3600), PRIV)
+                          exp=int(time.time()) + 3600), PRIV)
 LINK_KEY = "link-key-0123456789abcdef"
 BASE = f"/internal/v1/attempts/{TASK_ID}/1"
 WAIT = {"kind": "wait"}
@@ -196,38 +196,6 @@ class FakeIngest:
         return [e.type for s, e in sorted(self.events.items()) if turn_no is None or e.turn_no == turn_no]
 
 
-class FakeGateway(Server):
-    """Stands in for llm-gateway's canned /v1/messages; counts calls that carry the grant."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-        fake = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["content-length"]))
-                ok = self.path == "/v1/messages" and self.headers.get("authorization") == f"Bearer {GRANT}"
-                fake.calls += ok
-                body = json.dumps({"type": "message", "role": "assistant",
-                                   "content": [{"type": "text", "text": "canned"}]}).encode()
-                self.send_response(200 if ok else 401)
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        super().__init__(Handler)
-
-
-@pytest.fixture(scope="module")
-def gateway():
-    gw = FakeGateway()
-    yield gw
-    gw.stop()
-
-
 @pytest.fixture
 def git_url(tmp_path: Path) -> str:
     src = tmp_path / "src-repo"
@@ -256,14 +224,14 @@ def runner_input(repo: str | None = "demo", verify: tuple[str, ...] = (VERIFY,),
 
 
 class Harness:
-    def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable,
+    def __init__(self, tmp_path: Path, git_url: str, script: Callable,
                  broker: "FakeBroker | None" = None, path: str | None = None, **inp) -> None:
         self.ingest = FakeIngest(runner_input(**inp), script, broker.trail if broker else None)
         self.broker = broker
         self.cfg = Config(
-            grant=GRANT, ingest_url=self.ingest.url, gateway_url=gateway.url, git_url=git_url, egress_proxy_url=None,
+            grant=GRANT, ingest_url=self.ingest.url, git_url=git_url, egress_proxy_url=None,
             home=tmp_path / "home", workspace=tmp_path / "repo", runner_dir=tmp_path / "runner",
-            path=path or os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5, ingest_retry_s=3,
+            path=path or os.environ["PATH"], lang="C.UTF-8", ingest_retry_s=3,
             broker_url=broker.url if broker else None, seat_tick_s=0.2, link_key=LINK_KEY,
         )
         self.ingest.workspace = self.cfg.workspace
@@ -298,10 +266,9 @@ def two_turns_then_close(f: FakeIngest, current: int):
     return close()
 
 
-def test_two_turns_resume_and_close_with_terminal_edits(tmp_path, git_url, gateway, monkeypatch):
+def test_two_turns_resume_and_close_with_terminal_edits(tmp_path, git_url, monkeypatch):
     monkeypatch.setenv("AIDLC_GRANT", GRANT)
-    calls = gateway.calls
-    h = Harness(tmp_path, git_url, gateway, two_turns_then_close, stub_sleep_s=1,
+    h = Harness(tmp_path, git_url, two_turns_then_close, stub_sleep_s=1,
                 verify=(VERIFY, 'test -z "$AIDLC_GRANT"'))
     assert h.run() == 0
     ing = h.ingest
@@ -311,7 +278,6 @@ def test_two_turns_resume_and_close_with_terminal_edits(tmp_path, git_url, gatew
     assert "src/aidlc_01jbx3orders_t1.py" in t1.patch and "src/aidlc_01jbx3orders_t1.py" in t2.patch
     assert "tests/test_aidlc_01jbx3orders_t2.py" in t2.patch and t2.files_changed == 4
     assert ".aidlc" not in t2.patch and "__pycache__" not in t2.patch
-    assert gateway.calls - calls == 2
     assert (1, 1) in ing.polls, "the link reported turn 1 while it ran"
     assert ing.final.digest.status == "closed" and ing.final.digest.exit_code == 0
     assert "NOTES.md" in ing.final.patch and ing.final.files_changed == 5
@@ -332,8 +298,8 @@ def interrupt_first_turn(f: FakeIngest, current: int):
     return run(1, "[stub:hang] spin") if 1 not in f.turns else close()
 
 
-def test_interrupt_mid_turn_reports_interrupted_then_closes(tmp_path, git_url, gateway):
-    h = Harness(tmp_path, git_url, gateway, interrupt_first_turn)
+def test_interrupt_mid_turn_reports_interrupted_then_closes(tmp_path, git_url):
+    h = Harness(tmp_path, git_url, interrupt_first_turn)
     started = time.monotonic()
     assert h.run() == 0
     t1 = h.ingest.turns[1]
@@ -342,14 +308,14 @@ def test_interrupt_mid_turn_reports_interrupted_then_closes(tmp_path, git_url, g
     assert time.monotonic() - started < 15
 
 
-def test_soft_deadline_reports_timed_out(tmp_path, git_url, gateway):
+def test_soft_deadline_reports_timed_out(tmp_path, git_url):
     script = lambda f, cur: WAIT if cur else (run(1, "[stub:hang]", timeout_s=1) if 1 not in f.turns else close())
-    h = Harness(tmp_path, git_url, gateway, script)
+    h = Harness(tmp_path, git_url, script)
     assert h.run() == 0
     assert h.ingest.turns[1].status == "timed_out"
 
 
-def test_agent_failure_and_verification_failure_keep_the_session(tmp_path, git_url, gateway):
+def test_agent_failure_and_verification_failure_keep_the_session(tmp_path, git_url):
     def script(f, cur):
         if cur:
             return WAIT
@@ -357,7 +323,7 @@ def test_agent_failure_and_verification_failure_keep_the_session(tmp_path, git_u
             return run(1, "[stub:fail]")
         return run(2) if 2 not in f.turns else close()
 
-    h = Harness(tmp_path, git_url, gateway, script, verify=("false",))
+    h = Harness(tmp_path, git_url, script, verify=("false",))
     assert h.run() == 0
     t1, t2 = h.ingest.turns[1], h.ingest.turns[2]
     assert (t1.status, t1.verification_passed) == ("agent_failed", None)
@@ -365,34 +331,34 @@ def test_agent_failure_and_verification_failure_keep_the_session(tmp_path, git_u
     assert h.ingest.final.digest.status == "closed"
 
 
-def test_infra_turn_sends_infra_final_report_and_exits_4(tmp_path, git_url, gateway):
+def test_infra_turn_sends_infra_final_report_and_exits_4(tmp_path, git_url):
     script = lambda f, cur: WAIT if cur else run(1, "[stub:infra]")
-    h = Harness(tmp_path, git_url, gateway, script)
+    h = Harness(tmp_path, git_url, script)
     assert h.run() == 4
     assert h.ingest.turns[1].status == "infra"
     digest = h.ingest.final.digest
     assert (digest.status, digest.exit_code) == ("infra", 4)
-    assert "gateway unreachable" in digest.reason
+    assert "vendor unreachable" in digest.reason
     assert h.state()["exit_code"] == 4
 
 
-def test_gone_stops_without_final_report(tmp_path, git_url, gateway):
+def test_gone_stops_without_final_report(tmp_path, git_url):
     script = lambda f, cur: WAIT if cur else (run(1) if 1 not in f.turns else GONE)
-    h = Harness(tmp_path, git_url, gateway, script)
+    h = Harness(tmp_path, git_url, script)
     assert h.run() == 0
     assert 1 in h.ingest.turns and h.ingest.final is None
 
 
-def test_clone_failure_is_infra(tmp_path, git_url, gateway, monkeypatch):
+def test_clone_failure_is_infra(tmp_path, git_url, monkeypatch):
     monkeypatch.setattr(daemon_mod, "CLONE_RETRY_DELAYS_S", ())
-    h = Harness(tmp_path, git_url, gateway, lambda f, cur: close(), repo="missing")
+    h = Harness(tmp_path, git_url, lambda f, cur: close(), repo="missing")
     assert h.run() == 4
     assert h.ingest.polls == []
     assert (h.ingest.final.digest.status, h.ingest.final.base_sha) == ("infra", None)
 
 
-def test_duplicate_daemon_exits_5_without_touching_ingest(tmp_path, git_url, gateway):
-    h = Harness(tmp_path, git_url, gateway, lambda f, cur: close())
+def test_duplicate_daemon_exits_5_without_touching_ingest(tmp_path, git_url):
+    h = Harness(tmp_path, git_url, lambda f, cur: close())
     held = take_lock(h.cfg.runner_dir)
     assert held is not None
     write_state(h.cfg.runner_dir, 4242, None)
@@ -404,9 +370,8 @@ def test_duplicate_daemon_exits_5_without_touching_ingest(tmp_path, git_url, gat
     assert h.state() == {"pid": 4242, "exit_code": None}
 
 
-def test_a_daemon_started_without_the_link_key_exits_5_before_the_lock_ingest_or_the_state_file(tmp_path, git_url,
-                                                                                                gateway):
-    h = Harness(tmp_path, git_url, gateway, lambda f, cur: close())
+def test_a_daemon_started_without_the_link_key_exits_5_before_the_lock_ingest_or_the_state_file(tmp_path, git_url):
+    h = Harness(tmp_path, git_url, lambda f, cur: close())
     h.cfg = dataclasses.replace(h.cfg, link_key="")
     assert h.run() == 5
     assert h.ingest.requests == 0 and not (h.cfg.runner_dir / "state.json").exists()
@@ -429,7 +394,7 @@ def test_status_states(tmp_path):
     assert runner_state(d) == {"running": False, "exit_code": 4}
 
 
-def test_sigterm_stops_agent_and_records_143(tmp_path, git_url, gateway):
+def test_sigterm_stops_agent_and_records_143(tmp_path, git_url):
     seen_running: queue.Queue[int] = queue.Queue()
 
     def script(f, cur):
@@ -441,7 +406,7 @@ def test_sigterm_stops_agent_and_records_143(tmp_path, git_url, gateway):
     ingest = FakeIngest(runner_input(), script)
     runner_dir = tmp_path / "runner"
     env = {
-        "PATH": os.environ["PATH"], "AIDLC_GRANT": GRANT, "INGEST_URL": ingest.url, "GATEWAY_URL": gateway.url,
+        "PATH": os.environ["PATH"], "AIDLC_GRANT": GRANT, "INGEST_URL": ingest.url,
         "GIT_URL": git_url, "HOME": str(tmp_path / "home"), "WORKSPACE": str(tmp_path / "repo"),
         "AIDLC_RUNNER_DIR": str(runner_dir), "AIDLC_LINK_KEY": LINK_KEY,
     }
@@ -624,9 +589,8 @@ def in_session_script(home: Path):
     return script
 
 
-def test_in_session_sign_in_gates_turns_and_the_runner_never_opens_it(tmp_path, git_url, gateway, opened):
-    calls = gateway.calls
-    h = Harness(tmp_path, git_url, gateway, in_session_script(tmp_path / "home"), agent=IN_SESSION)
+def test_in_session_sign_in_gates_turns_and_the_runner_never_opens_it(tmp_path, git_url, opened):
+    h = Harness(tmp_path, git_url, in_session_script(tmp_path / "home"), agent=IN_SESSION)
     assert h.run() == 0
     ing = h.ingest
     t1, t2 = ing.turns[1], ing.turns[2]
@@ -635,7 +599,6 @@ def test_in_session_sign_in_gates_turns_and_the_runner_never_opens_it(tmp_path, 
     first_on, refused = ing.signed.index(1), ing.signed.index(0, ing.signed.index(1))
     assert first_on > 0 and 1 in ing.signed[refused:], "off until signed in, off after the refusal, on again"
     assert opened == [], "the runner only stats the owner's sign-in"
-    assert gateway.calls == calls, "a plan never calls the gateway"
     assert ".claude/" not in ing.final.patch and "src/aidlc_01jbx3orders_t2.py" in ing.final.patch
     assert "sk-ant-oat-FAKE" not in h.everything()
 
@@ -649,10 +612,10 @@ def sealed_script(f: FakeIngest, current: int):
     return close() if f.signed[-1] == 0 else WAIT
 
 
-def test_sealed_seat_installs_rotates_blocks_and_expires(tmp_path, git_url, gateway, caplog):
+def test_sealed_seat_installs_rotates_blocks_and_expires(tmp_path, git_url, caplog):
     caplog.set_level(logging.DEBUG)
     broker = FakeBroker(SEALED)
-    h = Harness(tmp_path, git_url, gateway, sealed_script, broker=broker, agent=SUB)
+    h = Harness(tmp_path, git_url, sealed_script, broker=broker, agent=SUB)
     started = datetime.now(UTC)
     assert h.run() == 0
     ing = h.ingest
@@ -678,7 +641,7 @@ def test_sealed_seat_installs_rotates_blocks_and_expires(tmp_path, git_url, gate
 
 
 @pytest.mark.parametrize("code", ["stale_generation", "identity_changed"])
-def test_watcher_stops_writing_back_once_the_broker_refuses_it(tmp_path, git_url, gateway, code):
+def test_watcher_stops_writing_back_once_the_broker_refuses_it(tmp_path, git_url, code):
     broker = FakeBroker(SEALED)
     broker.refuse["checkin"] = code
 
@@ -687,7 +650,7 @@ def test_watcher_stops_writing_back_once_the_broker_refuses_it(tmp_path, git_url
             return WAIT
         return run(1, "[stub:rotate]") if 1 not in f.turns else run(2, "[stub:rotate]") if 2 not in f.turns else close()
 
-    h = Harness(tmp_path, git_url, gateway, script, broker=broker, agent=SUB, verify=())
+    h = Harness(tmp_path, git_url, script, broker=broker, agent=SUB, verify=())
     assert h.run() == 0
     assert broker.ops() == ["checkout", "checkin"], "one refused write-back, then no more"
     errors = [e.data for e in h.ingest.events.values() if e.type == "runner.error"]
@@ -695,7 +658,7 @@ def test_watcher_stops_writing_back_once_the_broker_refuses_it(tmp_path, git_url
     assert h.ingest.turns[2].status == "succeeded"
 
 
-def test_enrollment_checks_in_then_reports_signed_in_and_ends_itself(tmp_path, git_url, gateway, caplog):
+def test_enrollment_checks_in_then_reports_signed_in_and_ends_itself(tmp_path, git_url, caplog):
     caplog.set_level(logging.DEBUG)
     broker = FakeBroker(None, generation=0)
     broker.delay["checkin"] = 1.0  # a slow broker: the file is on disk well before the check-in is accepted
@@ -707,7 +670,7 @@ def test_enrollment_checks_in_then_reports_signed_in_and_ends_itself(tmp_path, g
             stub_login(home, token, "--enroll")
         return WAIT
 
-    h = Harness(tmp_path, git_url, gateway, script, broker=broker, agent=SUB, repo=None, purpose="enroll")
+    h = Harness(tmp_path, git_url, script, broker=broker, agent=SUB, repo=None, purpose="enroll")
     assert h.run() == 0
     assert broker.ops() == ["checkout", "checkin"]
     assert broker.calls[1][1]["base_generation"] == 0
@@ -728,7 +691,7 @@ exec {sys.executable} -m aidlc.runner.stub_acp --subscription none --credential 
 """
 
 
-def test_owner_key_reaches_only_the_agent_and_never_leaves_the_sandbox(tmp_path, git_url, gateway, caplog):
+def test_owner_key_reaches_only_the_agent_and_never_leaves_the_sandbox(tmp_path, git_url, caplog):
     caplog.set_level(logging.DEBUG)
     key = "ksk_FAKE_owner_0123456789"
     bin_dir = tmp_path / "bin"
@@ -743,7 +706,7 @@ def test_owner_key_reaches_only_the_agent_and_never_leaves_the_sandbox(tmp_path,
             return WAIT
         return run(1, "[stub:env]") if 1 not in f.turns else close()
 
-    h = Harness(tmp_path, git_url, gateway, script, broker=FakeBroker({"env:KIRO_API_KEY": key}),
+    h = Harness(tmp_path, git_url, script, broker=FakeBroker({"env:KIRO_API_KEY": key}),
                 path=f"{bin_dir}:{os.environ['PATH']}", agent={"kind": "kiro", **SUB}, verify=())
     assert h.run() == 0
     t1 = h.ingest.turns[1]
@@ -765,7 +728,7 @@ OPAQUE = "opaque-FAKE-future-format-0123456789"
     "the stub's in-session sign-in: sk-ant-oat-FAKE-1234\n",
     json.dumps({"claudeAiOauth": {"accessToken": OPAQUE, "expiresAt": 1}}),
 ], ids=["oauth_token", "stub_fake", "credential_json"])
-def test_a_claude_token_the_runner_never_held_is_caught_by_its_shape(tmp_path, git_url, gateway, copied):
+def test_a_claude_token_the_runner_never_held_is_caught_by_its_shape(tmp_path, git_url, copied):
     """A Claude sign-in is never read, so no value is known; an agent that copies one out is caught by its shape."""
     dumped = json.dumps({"claudeAiOauth": {"accessToken": CLAUDE_AT, "refreshToken": OPAQUE}})
 
@@ -777,7 +740,7 @@ def test_a_claude_token_the_runner_never_held_is_caught_by_its_shape(tmp_path, g
         (f.workspace / "copied.txt").write_text(copied)
         return close()
 
-    h = Harness(tmp_path, git_url, gateway, script, verify=(f"echo '{dumped}'",))
+    h = Harness(tmp_path, git_url, script, verify=(f"echo '{dumped}'",))
     assert h.run() == 0
     tails = [e.data["output_tail"] for e in h.ingest.events.values() if e.type == "verify.finished"]
     assert tails and all("[redacted]" in t for t in tails), "verify output was read (positive control)"
@@ -787,13 +750,13 @@ def test_a_claude_token_the_runner_never_held_is_caught_by_its_shape(tmp_path, g
     assert "sk-ant-" not in sent and OPAQUE not in sent
 
 
-def test_a_stored_subscription_without_a_broker_is_infra(tmp_path, git_url, gateway):
-    h = Harness(tmp_path, git_url, gateway, lambda f, cur: close(), agent=SUB)
+def test_a_stored_subscription_without_a_broker_is_infra(tmp_path, git_url):
+    h = Harness(tmp_path, git_url, lambda f, cur: close(), agent=SUB)
     assert h.run() == 4
     assert "BROKER_URL" in h.ingest.final.digest.reason and h.ingest.polls == []
 
 
-def test_a_blocked_turn_handed_out_again_runs_again_in_the_same_attempt(tmp_path, git_url, gateway):
+def test_a_blocked_turn_handed_out_again_runs_again_in_the_same_attempt(tmp_path, git_url):
     blocked = []
 
     def script(f: FakeIngest, current: int):
@@ -807,7 +770,7 @@ def test_a_blocked_turn_handed_out_again_runs_again_in_the_same_attempt(tmp_path
             return run(1, "[stub:limit] go") if datetime.now(UTC) >= report.blocker.resets_at else WAIT
         return close()
 
-    h = Harness(tmp_path, git_url, gateway, script, broker=FakeBroker(SEALED), agent=SUB)
+    h = Harness(tmp_path, git_url, script, broker=FakeBroker(SEALED), agent=SUB)
     assert h.run() == 0
     assert blocked, "turn 1 was blocked first"
     assert h.ingest.turns[1].status == "succeeded", "the re-handed turn ran again and the limit had reset"

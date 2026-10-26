@@ -20,7 +20,6 @@ SANDBOX_NAMESPACE = "aidlc-os-sandboxes"
 SYSTEM_NAMESPACE = "aidlc-system"
 EGRESS_LABEL = "aidlc.io/egress"
 GIT_SERVER_PORT = 8080
-GATEWAY_PORT = 8080
 INGEST_PORT = 8081  # dispatch-api
 BROKER_PORT = 8083
 SANDBOX_HOME = "/workspace/home"
@@ -41,10 +40,10 @@ class Capacity(NamedTuple):
     pool_max: int
 
 
-# Warm sandboxes per pool, sized for an 8 GB Docker Desktop: the company pool stays warm for fan-out, the stub and
-# anthropic pools keep one for the kind suite, and the vendor pools nothing exercises without an account start cold.
+# Warm sandboxes per pool, sized for an 8 GB Docker Desktop: the keyless stub's pool stays warm for the kind suite's
+# fan-out, the stub and anthropic pools keep one, and the vendor pools nothing exercises without an account start cold.
 CAPACITY: dict[EgressProfile, Capacity] = {
-    EgressProfile.GATEWAY_ONLY: Capacity(2, 3, 2, 8),
+    EgressProfile.OFFLINE: Capacity(2, 3, 2, 8),
     EgressProfile.KIRO: Capacity(1, 1, 1, 2),
     EgressProfile.ANTHROPIC: Capacity(1, 1, 1, 2),
     EgressProfile.OPENAI: Capacity(0, 1, 0, 2),
@@ -114,8 +113,8 @@ def _system(app: str, port: int) -> dict:
 
 
 def network_policy(profile: EgressProfile) -> dict:
-    """DNS, git-server and ingest always; llm-gateway, the profile's own proxy port and credential-broker
-    only where its rule says so. Nothing else leaves the pod."""
+    """DNS, git-server and ingest always; the profile's own proxy port and credential-broker only where its rule
+    says so. Nothing else leaves the pod."""
     rule = EGRESS[profile]
     egress = [
         {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
@@ -123,8 +122,6 @@ def network_policy(profile: EgressProfile) -> dict:
          "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
         _system("git-server", GIT_SERVER_PORT),
     ]
-    if rule.gateway:
-        egress.append(_system("llm-gateway", GATEWAY_PORT))
     egress.append(_system("dispatch-api", INGEST_PORT))
     if rule.proxy_port is not None:
         egress.append(_system("egress-proxy", rule.proxy_port))

@@ -133,7 +133,6 @@ class Tenant:
     id: str
     max_concurrent: int
     max_timeout_s: int
-    allow_vendor_keys: bool
     terminal_control: bool
 
 
@@ -370,7 +369,7 @@ class ApiStore:
 
     async def tenant_by_token_sha256(self, token_sha256: str) -> Tenant | None:
         row = await self.pool.fetchrow(
-            """SELECT id, max_concurrent, max_timeout_s, allow_vendor_keys, terminal_control
+            """SELECT id, max_concurrent, max_timeout_s, terminal_control
                FROM tenant WHERE token_sha256 = $1""",
             token_sha256,
         )
