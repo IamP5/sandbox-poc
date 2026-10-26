@@ -95,7 +95,7 @@ from aidlc.live_protocol import (
 
 _ATTEMPT_NAME = re.compile(r"^t-([0-9a-z]{26})-a([1-9][0-9]?)$")
 
-HEARTBEAT_STALE = timedelta(seconds=60)  # ingest writes runner_seen_at at least every 20 s while the link is open
+HEARTBEAT_STALE = timedelta(seconds=60)  # ingest moves runner_seen_at every 20 s while the runner sends frames
 LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing from the server's list
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives

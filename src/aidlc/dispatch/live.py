@@ -11,7 +11,8 @@ An Events batch is stored with append_events (deduped on (task, attempt, seq)) t
 projects into (domain.ingest_effects). A Delta is never stored: it rides NOTIFY task_live to the client sockets
 of every replica. A new link takes the attempt's next link_epoch; the older socket, on any replica, hears
 attempt_inbox, sees the epoch move on and closes LINK_SUPERSEDED. Every LINK_CHECK_S the link re-checks that the
-attempt is live (LINK_GONE otherwise) and writes the heartbeat.
+attempt is live (LINK_GONE otherwise). runner_seen_at moves only when the runner sent a frame since the last write: an
+open socket to a wedged runner is not a heartbeat, and the runner sends LinkState every 10 s while idle.
 
 The client socket (live_protocol.py) subscribes to the Hub first, then sends a Snapshot as of high_water, the
 durable events after the client's cursor up to high_water (or Error lagged and none when that is more than
@@ -68,7 +69,7 @@ from aidlc.live_protocol import (
 log = logging.getLogger(__name__)
 HELLO_TIMEOUT_S = 10.0
 LINK_CHECK_S = 10.0
-HEARTBEAT_WRITE_S = 20.0  # runner_seen_at is written at most this often; decide calls a runner stale after 60 s
+HEARTBEAT_WRITE_S = 20.0  # a frame since the last write moves runner_seen_at at most this often; stale after 60 s
 MAX_EVENTS_PER_BATCH = 500
 NOTIFY_MAX_BYTES = 7000  # Postgres caps a NOTIFY payload at 8000 bytes, the prefix included
 REPLAY_MAX = 10_000  # durable events a subscribe replays; further behind, the client gets the snapshot and lagged
@@ -107,7 +108,7 @@ class _Link:
         self.ws, self.store, self.task_id, self.attempt_no, self.epoch = ws, store, task_id, attempt_no, epoch
         self.current = hello.current
         self.sent: DirectiveSet | None = None
-        self.touched = self.checked = asyncio.get_running_loop().time()
+        self.heard = self.seen_written = self.checked = asyncio.get_running_loop().time()
 
     def due(self) -> float:
         """Seconds until the next liveness check, which a busy link must not postpone."""
@@ -124,13 +125,17 @@ class _Link:
     async def state(self, frame: Hello | LinkState) -> None:
         self.current = frame.current
         await self.store.record_link(self.task_id, self.attempt_no, frame.ready, frame.signed_in)
-        self.touched = asyncio.get_running_loop().time()
+        self.seen_written = asyncio.get_running_loop().time()
+
+    def heard_from(self) -> None:
+        self.heard = asyncio.get_running_loop().time()
 
     async def heartbeat(self) -> None:
+        """Write runner_seen_at for frames heard since the last write, never for the socket merely being open."""
         now = asyncio.get_running_loop().time()
-        if now - self.touched >= HEARTBEAT_WRITE_S:
+        if self.heard > self.seen_written and now - self.seen_written >= HEARTBEAT_WRITE_S:
             await self.store.touch_link(self.task_id, self.attempt_no)
-            self.touched = now
+            self.seen_written = now
 
     async def events(self, frame: Events) -> None:
         """Store the batch, then Ack it. A batch ingest refuses is acked too, as the long poll's 4xx dropped it: the
@@ -192,6 +197,7 @@ async def serve_link(ws: WebSocket, store: ApiStore, hub, task_id: str, attempt_
                     if message["type"] == "websocket.disconnect":
                         return
                     frame = _parse(message)
+                    link.heard_from()
                     frames = asyncio.create_task(ws.receive())
                     match frame:
                         case Hello() | LinkState():

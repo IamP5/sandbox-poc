@@ -127,6 +127,25 @@ async def test_hello_and_link_state_record_the_heartbeat_ready_and_sign_in(link_
         assert row.runner_ready_at is not None and row.signed_in is True
 
 
+async def test_an_open_socket_is_no_heartbeat_only_a_frame_from_the_runner_is(link_url, api, rec, monkeypatch):
+    monkeypatch.setattr(live, "LINK_CHECK_S", 0.05)
+    monkeypatch.setattr(live, "HEARTBEAT_WRITE_S", 0.05)
+    task = await new_task(api)
+    await bound(rec, task["id"])
+
+    async def seen():
+        return (await rec.load())[0].attempts[0].runner_seen_at
+
+    async with linked(link_url, task["id"]) as runner:
+        await runner.directives()
+        hello = await seen()
+        await asyncio.sleep(0.5)
+        assert await seen() == hello, "a wedged runner that sends nothing must go stale"
+        await runner.send(Delta(turn_no=1, stream="m:1", kind="text", offset=0, text="x"))
+        await asyncio.sleep(0.5)
+        assert await seen() > hello
+
+
 # --------------------------------------------------------------------------- the link: events and their projection
 
 
