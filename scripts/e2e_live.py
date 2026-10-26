@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import socket
 import statistics
 import subprocess
 import sys
@@ -244,8 +245,14 @@ def s_live_stream() -> None:
     asyncio.run(_live_stream())
 
 
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def turn_commit(task_id: str, turn_no: int) -> str:
-    with port_forward("svc/git-server", 58182, 8080) as base, tempfile.TemporaryDirectory() as d:
+    with port_forward("svc/git-server", free_port(), 8080) as base, tempfile.TemporaryDirectory() as d:
         for _ in range(20):
             if subprocess.run(["git", "clone", "-q", "--branch", f"aidlc/{task_id}", f"{base}/demo.git", d],
                               capture_output=True).returncode == 0:
@@ -782,8 +789,6 @@ def s_agents() -> None:
         check(counts.get("session.settings", "0") != "0", f"agents: {key} ran as a live ACP agent", counts)
         check(counts.get("agent.text", "0") != "0", f"agents: {key} streamed agent.text", counts)
 
-    git = asyncio.Lock()
-
     async def asks(agent: str) -> None:
         body = live_task(f"ask-{agent.replace('_', '-')}", "[canned:shell] Write canned.txt.", mode="ask")
         body["agent"], body["verify_commands"] = {"kind": agent}, []
@@ -805,8 +810,7 @@ def s_agents() -> None:
             check("Stub reply from aidlc llm-gateway" in said, f"agents: {agent} streamed agent.text after its tool ran",
                   said[-200:])
             await wait_idle(tid, 1)
-            async with git:
-                show = await asyncio.to_thread(turn_commit, tid, 1)
+            show = await asyncio.to_thread(turn_commit, tid, 1)
             check("+++ b/canned.txt" in show, f"agents: {agent}'s allowed command wrote canned.txt into the turn's commit",
                   show[:300])
         finally:
