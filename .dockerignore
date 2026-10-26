@@ -3,4 +3,5 @@
 docs
 tests
 deploy
+!deploy/images/copilot-acp
 **/__pycache__
