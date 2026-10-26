@@ -18,6 +18,7 @@ dependencies = [
 [package.optional-dependencies]
 runner = [
     { name = "httpx" },
+    { name = "websockets" },
 ]
 server = [
     { name = "asyncpg" },
@@ -43,6 +44,7 @@ requires-dist = [
     { name = "httpx", marker = "extra == 'server'", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'server'", specifier = ">=0.32" },
+    { name = "websockets", marker = "extra == 'runner'", specifier = ">=13" },
     { name = "websockets", marker = "extra == 'server'", specifier = ">=13" },
 ]
 provides-extras = ["server", "runner"]
