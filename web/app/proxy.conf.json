@@ -1,0 +1,6 @@
+{
+  "/api": { "target": "http://localhost:8090", "changeOrigin": true, "headers": { "Origin": "http://localhost:8090" } },
+  "/deposit": { "target": "http://localhost:8090", "changeOrigin": true, "headers": { "Origin": "http://localhost:8090" } },
+  "/whoami": { "target": "http://localhost:8090", "changeOrigin": true },
+  "/stub-oauth": { "target": "http://localhost:8090", "changeOrigin": true }
+}

@@ -205,17 +205,32 @@ Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H 
 
 ## Run spec tasks from a web page (PACO demo)
 
-`web/paco/` is a PACO-style page. You pick tasks from a spec, run them on your Claude plan, connect Claude per task, and drive each live session: streamed text, tool calls, permission prompts, and messages, steers and interrupts.
+`web/app/` is a PACO-style Angular app. You pick a task from the spec's backlog, or write your own, and pick who runs it: Claude Code, GitHub Copilot, Codex, Kiro, or the stub. Each task becomes a live cloud session in auto mode, listed in a t3code-style sidebar, with a chat per session at `/s/<task id>`. The chat streams the agent's text and thoughts, folds its tool calls into work rows with diffs and command output, and shows plans, permission prompts, questions, mode and model switches, steers (Enter while a turn runs), queued messages (Cmd/Ctrl+Enter) and interrupts.
+
+Build it once with Node 22 or later, then start the demo server:
 
 ```bash
+(cd web/app && npm ci && npm run build)
 uv run python scripts/paco_demo.py
 ```
 
-Open http://localhost:8090. The server forwards `/api/*` to dispatch-api with the demo token and `X-Actor: alice`, so neither reaches the browser. The page opens the live socket and the terminal itself, with single-use tickets.
+Open http://localhost:8090. The server serves `web/app/dist/app/browser` and forwards `/api/*` to dispatch-api with the demo token and `X-Actor: alice`, so neither reaches the browser. It adds `X-Actor-Admin: true` only on `/api/v1/admin/*`, which the page calls when you switch a vendor on for the tenant. The page opens each session's socket and terminal itself, with single-use tickets. Pass `--actor bob --port 8092` to watch the same sessions as a second person and take control of one.
 
-**Connect Claude** runs `claude auth login --claudeai` in the task's sandbox terminal and shows Anthropic's sign-in link. Paste the code Anthropic shows you, and the page types it into that CLI through the terminal relay. The code never reaches PACO's API, and the sign-in stays in the sandbox. Each task needs its own sign-in.
+To work on the app, keep the demo server running and serve the app with live reload on http://localhost:4200. `proxy.conf.json` sends `/api`, `/deposit`, `/whoami` and `/stub-oauth` to the demo server:
 
-On a plan, the tenant must have Claude switched on, and you must have consented to its disclosure (steps 1 and 2 above, with `claude_code`, and `"attest_anthropic_commercial_terms": true` in step 1's body). To rehearse without an account, pick "Rehearse with the stub agent on a fake plan". The stub prints the same sign-in shapes, and `/stub-oauth` on the demo server plays Anthropic's page.
+```bash
+(cd web/app && npm start)
+```
+
+`npm test -- --watch=false` runs the unit tests: the session reducer, the timeline rows, the terminal sign-in parser, markdown blocks, and the chat page over a scripted socket.
+
+Each provider connects its own way, as its `Connect` kind in `SUBSCRIPTIONS` says:
+
+- **Claude Code** signs in per session. Once the session waits in `awaiting_credential`, **Connect** runs `claude auth login --claudeai` in the task's sandbox terminal and shows Anthropic's sign-in link. Paste the code Anthropic shows you, and the page types it into that CLI through the terminal relay. The code never reaches PACO's API, and the sign-in stays in the sandbox.
+- **Codex** enrolls once. The page starts an enrollment session, runs `codex login --device-auth` in its terminal, and shows OpenAI's device page with the one-time code. The runner seals the result in credential-broker.
+- **Copilot** and **Kiro** take a pasted key. The page gets a deposit ticket from the API and sends the key with it to credential-broker. The real app posts it from the browser straight to the broker. The broker's TLS comes from a CA only the cluster trusts (`.local/broker-ca.pem`), so here the demo server relays it on `/deposit` and neither logs nor keeps it. Port-forward the broker first: `kubectl -n aidlc-system port-forward svc/credential-broker 8083`.
+
+A provider whose tenant switch is off offers **Enable for tenant** (Claude asks you to attest Anthropic's commercial terms), then its disclosure to consent to. To rehearse without an account, pick a stub: **Stub agent** needs no sign-in, **Stub · fake plan** signs in at the terminal like Claude (`/stub-oauth` on the demo server plays Anthropic's page), and **Stub · enrolled seat** enrolls like Codex with any fake token. The stubs add `[stub:stream] [stub:slow] [stub:ask]` to the instruction, so a session streams, takes about 30 s, and asks before it writes when the mode asks.
 
 ## Agents and keys
 
