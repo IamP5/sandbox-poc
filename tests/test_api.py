@@ -91,7 +91,6 @@ def grant(task_id: str, attempt_no: int = 1, *, sandbox_id: str = "sb-1", exp_in
 
 
 def runner_headers(task_id: str, attempt_no: int = 1, *, link: str | None = None, **grant_fields) -> dict[str, str]:
-    """What the runner sends on every ingest call: the grant and the link key `bound` stored the hash of."""
     return {**grant(task_id, attempt_no, **grant_fields), LINK_KEY_HEADER: link_key(task_id, attempt_no) if link is None else link}
 
 
@@ -106,7 +105,6 @@ async def new_task(api, *, interactive: bool = True, headers=ACME, key: str = "o
 
 
 def link_key(task_id: str, attempt_no: int = 1) -> str:
-    """The link key `bound` stores the hash of, as the reconciler does at StartRunner."""
     return f"link-key-{task_id}-{attempt_no}"
 
 
@@ -135,7 +133,6 @@ async def get_task(api, task_id: str, headers=ACME) -> dict:
 
 async def hand_out(store: LiveStore, task_id: str, attempt_no: int = 1, current: int | None = None,
                    signed_in: bool | None = None) -> DirectiveSet:
-    """What a runner's link does on connect: take the next epoch, say hello, get the desired state pushed."""
     epoch = await store.open_link(task_id, attempt_no)
     await store.record_link(task_id, attempt_no, True, signed_in)
     return await store.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))
@@ -643,9 +640,6 @@ async def test_a_superseded_attempt_gets_410_and_its_successor_does_not(ingest, 
     assert (await ingest.get(base(task["id"], 2) + "/input", headers=runner_headers(task["id"], 2, sandbox_id="sb-2"))).status_code == 200
 
 
-# --------------------------------------------------------------------------- ingest: input
-
-
 async def test_input_carries_the_start_sha_and_the_spec(ingest, api, rec):
     task = await new_task(api)
     first = await bound(rec, task["id"])
@@ -660,7 +654,6 @@ async def test_input_carries_the_start_sha_and_the_spec(ingest, api, rec):
 
 @asynccontextmanager
 async def listening(hub: Hub, dsn: str):
-    """Run the hub's LISTEN loop until it has connected, so NOTIFYs reach streams, links and sockets."""
     with hub.subscribe() as queue:
         loop = asyncio.create_task(hub.run(dsn))
         try:
@@ -703,7 +696,7 @@ async def test_turn_report_validation_and_unhanded_turns(ingest, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
     url = base(task["id"]) + "/turns/1/report"
-    assert (await ingest.put(url, json=turn_report(), headers=runner_headers(task["id"]))).status_code == 404  # never handed out
+    assert (await ingest.put(url, json=turn_report(), headers=runner_headers(task["id"]))).status_code == 404
     assert (await ingest.put(url, json=turn_report(status="exploded"), headers=runner_headers(task["id"]))).status_code == 422
     assert (await ingest.put(url, content=b"nope", headers=runner_headers(task["id"]))).status_code == 422
 
@@ -729,7 +722,7 @@ async def test_final_report_put_is_204_and_frozen_after_the_outcome(ingest, api,
     assert (await ingest.put(url, json=FINAL, headers=runner_headers(task["id"]))).status_code == 204
     stored = (await rec.load())[0].final_report
     assert stored.digest == OutcomeDigest(exit_code=ExitCode.OK, status="closed") and stored.patch == FINAL["patch"]
-    assert (await ingest.put(url, json={**FINAL, "patch": "other"}, headers=runner_headers(task["id"]))).status_code == 204  # not final yet
+    assert (await ingest.put(url, json={**FINAL, "patch": "other"}, headers=runner_headers(task["id"]))).status_code == 204
     await rec.finalize(ref, Outcome(kind=OutcomeKind.CLOSED))
     # once the attempt has its outcome the grant is dead: the zombie gets 410, not a rewrite
     assert (await ingest.put(url, json={**FINAL, "patch": "third"}, headers=runner_headers(task["id"]))).status_code == 410
@@ -1230,6 +1223,6 @@ async def test_a_terminal_session_is_shared_only_once_its_shell_runs():
     async def attach(delay: float) -> bool:
         await asyncio.sleep(delay)
         pty = await shared_pty(store, upstream, "t", 1, "sb")
-        return pty in upstream.started  # what execd needs before it lets a viewer in
+        return pty in upstream.started
 
     assert all(await asyncio.gather(*(attach(d) for d in (0, 0.01, 0.02, 0.06))))

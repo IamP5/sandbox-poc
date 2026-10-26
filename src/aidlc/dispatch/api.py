@@ -292,17 +292,12 @@ def respond(view: BaseModel, status: int) -> JSONResponse:
 
 
 class Hub:
-    """Fans this replica's Postgres notifications out to the SSE streams, runner links and client sockets of the
-    tasks they name. Every channel's payload starts with the task id (task_live: "<task> <attempt> <delta>").
-    ('*', '*') means: you may have missed some. A subscriber whose queue overflows gets it alone; a LISTEN
-    reconnect gives it to everyone, since any notification may have been lost."""
-
     CHANNELS = ("task_changed", "task_status", "task_events", "attempt_inbox", "task_live", "driver_lease")
     QUEUE_MAX = 1000
 
     def __init__(self) -> None:
         self.by_task: dict[str, set[asyncio.Queue]] = {}
-        self.everything: set[asyncio.Queue] = set()  # subscribers to every task
+        self.everything: set[asyncio.Queue] = set()
 
     def publish(self, channel: str, payload: str) -> None:
         task_id = payload.split(" ", 1)[0]
@@ -324,7 +319,6 @@ class Hub:
 
     @contextlib.contextmanager
     def subscribe(self, task_ids: Iterable[str] | None = None) -> Iterator[asyncio.Queue]:
-        """A queue of (channel, payload) for `task_ids`; None = every task."""
         queue: asyncio.Queue = asyncio.Queue(maxsize=self.QUEUE_MAX)
         tasks = None if task_ids is None else set(task_ids)
         if tasks is None:
@@ -600,8 +594,6 @@ def build_public_app(deps: Deps) -> FastAPI:
 
     @app.websocket("/v1/tasks/{task_id}/live")
     async def live_socket(ws: WebSocket, task_id: str) -> None:
-        """aidlc.session.v1. Credentials on the upgrade (a tenant token, and the person as the ActorVerifier
-        says), or else a ticket as the first frame."""
         if PROTOCOL not in ws.scope.get("subprotocols", []):
             await ws.accept()
             await ws.close(CLOSE_BAD_FRAME, f"offer the {PROTOCOL} subprotocol")
@@ -887,7 +879,7 @@ def _sse(event: str, data: object, event_id: int | None = None) -> str:
 async def _event_stream(deps: Deps, tenant_id: str, run_id: str, cursor: int, only_task: str | None) -> AsyncIterator[str]:
     """A `state` snapshot per task on connect, then live states and runner events after `cursor`."""
     store = deps.store
-    run = await store.run(tenant_id, run_id)  # a run's tasks are fixed at creation; their state is read after subscribing
+    run = await store.run(tenant_id, run_id)
     keys = {t.id: t.key for t in run.tasks if only_task is None or t.id == only_task}
     with deps.hub.subscribe(keys) as queue:
 
@@ -937,8 +929,6 @@ def build_ingest_app(deps: Deps) -> FastAPI:
     app.get("/healthz")(_healthz(deps))
 
     async def runner_for(conn: HTTPConnection, task_id: str, attempt_no: int) -> AttemptGrant:
-        """Verify the grant, require the attempt to be the task's live one (410 for a zombie), then the link key.
-        The agent holds the grant too, as its gateway bearer; only the runner holds the link key."""
         scheme, _, token = conn.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise HTTPException(401, "grant required")

@@ -130,14 +130,12 @@ async def attempt_of(rec: ReconcilerStore, ref: AttemptRef):
 
 async def add_turn(api: LiveStore, task_id: str, text: str, actor: str = "ana", interrupt: bool = False, key: str = "k",
                    tenant: str = "acme") -> Receipt:
-    """A follow-up through the one command path, as POST /turns sends it."""
     cmd = Send(text=text, dispatch="interrupt" if interrupt else "queue")
     return await api.submit(tenant, task_id, Actor(actor), None, key, cmd, datetime.now(UTC))
 
 
 async def poll(api: LiveStore, task_id: str, attempt_no: int, current: int | None, ready: bool,
                signed_in: bool | None = None) -> RunTurn | Interrupt | Close | Wait:
-    """A runner link's steps: take the next epoch, say hello, and read the turn slot of the set it is pushed."""
     epoch = await api.open_link(task_id, attempt_no)
     await api.record_link(task_id, attempt_no, ready, signed_in)
     return (await api.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))).turn or Wait()
@@ -218,9 +216,6 @@ async def test_existing_run_and_reads_are_tenant_scoped(api):
     assert await api.run("globex", run_id) is None
     task_id = (await api.run("acme", run_id)).tasks[0].id
     assert await api.task("globex", task_id) is None
-
-
-# --------------------------------------------------------------------------- follow-ups through submit
 
 
 async def test_follow_up_turns_are_numbered_from_2_and_carry_instruction_and_actor(api):
@@ -496,9 +491,6 @@ async def test_close_request_is_set_once_and_refused_on_terminal(api, rec):
     second = await make_task(api, key="b")
     await rec.set_task_phase(second, TaskPhase.SUCCEEDED, "")
     assert await api.request_close("acme", second) is False
-
-
-# --------------------------------------------------------------------------- ingest: the link's directives
 
 
 async def test_link_records_heartbeat_and_ready_once(api, rec):
@@ -1200,7 +1192,7 @@ async def test_signed_in_is_recorded_on_every_link_state_and_gates_turns(api, re
     row = await attempt_of(rec, ref)
     assert row.signed_in is True and row.signed_in_changed_at is not None
     flipped = row.signed_in_changed_at
-    await poll(api, ref.task_id, 1, 1, True, None)  # a runner that does not say changes nothing
+    await poll(api, ref.task_id, 1, 1, True, None)
     await poll(api, ref.task_id, 1, 1, True, True)
     row = await attempt_of(rec, ref)
     assert row.signed_in is True and row.signed_in_changed_at == flipped
@@ -1225,7 +1217,7 @@ async def test_a_blocked_turn_reruns_after_resume_in_the_same_attempt(api, rec, 
     assert (run["tries"], run["report"], run["received_at"]) == (2, None, None)
     assert await admin.fetchval("SELECT count(*) FROM attempt WHERE task_id = $1", ref.task_id) == 1
     assert (await api.task("acme", ref.task_id)).blocker is None
-    assert isinstance(await poll(api, ref.task_id, 1, 1, True, True), Wait)  # handed once: tries stays 2
+    assert isinstance(await poll(api, ref.task_id, 1, 1, True, True), Wait)
     assert await admin.fetchval("SELECT tries FROM turn_run WHERE task_id = $1", ref.task_id) == 2
     await api.put_turn_report(ref.task_id, 1, 1, report(1))
     assert (await api.task("acme", ref.task_id)).turns[0].state == "succeeded"
@@ -1274,9 +1266,6 @@ async def test_keda_counts_only_gateway_sessions(api, rec, keda_pool):
 async def test_attach_reads_the_task_spec_to_authorize_again(api, att):
     task_id = await make_sub_task(api)
     assert (await att.task_spec(task_id)).owner == OWNER
-
-
-# --------------------------------------------------------------------------- live sessions: what creation and the reconciler read
 
 
 async def test_a_task_starts_with_its_initial_settings_and_its_runner_input_carries_the_live_policy(api, rec, admin):

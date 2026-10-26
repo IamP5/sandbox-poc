@@ -11,11 +11,6 @@ and dispatch-api (which sandboxes can reach on :8081) must not. It accepts no tr
   4. Frames are execd's PTY protocol, unchanged: binary 0x01 stdout / 0x02 stderr / 0x03 replay out,
      JSON stdin / resize / signal (or binary 0x00 stdin) in.
 
-Control of the terminal follows the live session's driver lease (live_domain.terminal_control_allowed): a control
-ticket is refused while another person drives, and when the driver changes hands (NOTIFY driver_lease, or a LISTEN
-reconnect that may have lost one) the old holder's controller is evicted. A connection watches for that before its
-driver check, so no change slips between the two. attach reads driver_lease and writes nothing of the live session.
-
 Close codes: 4401 bad ticket, 4403 not this person's terminal or not allowed to control, 4404 no live sandbox, 4409 another
 controller holds the lease (reason = who), 4410 evicted by a takeover or a driver change.
 """
@@ -86,11 +81,8 @@ class Upstream:
 
 
 class Evictions:
-    """Open connections that must close. A terminal_lease notification names one ("<task_id>:<conn_id>"). A driver
-    change names a task, and every controller whose person may no longer control its terminal goes."""
-
     def __init__(self) -> None:
-        self.waiting: dict[str, tuple[str | None, asyncio.Event]] = {}  # key -> (the controller's person, event)
+        self.waiting: dict[str, tuple[str | None, asyncio.Event]] = {}
 
     def notify(self, _channel: str, payload: str) -> None:
         if watched := self.waiting.get(payload):
@@ -106,7 +98,6 @@ class Evictions:
 
     @contextlib.contextmanager
     def watch(self, task_id: str, conn_id: str, controller: str | None = None):
-        """controller = the person, for a controlling connection; None for a viewer."""
         _, event = self.waiting.setdefault(f"{task_id}:{conn_id}", (controller, asyncio.Event()))
         try:
             yield event
@@ -115,8 +106,6 @@ class Evictions:
 
 
 async def driver_changed(store: AttachStore, evictions: Evictions, task_id: str) -> None:
-    """driver_lease changed hands: control of the terminal follows the driver, so close the old holder's
-    controller with 4410. Viewers stay."""
     lease, now = await store.driver_lease(task_id), datetime.now(UTC)
     evictions.evict_controllers(task_id, lambda actor: terminal_control_allowed(lease, Actor(actor), now))
 
@@ -163,14 +152,12 @@ def input_counts(frame: str | bytes) -> tuple[int, int]:
 
 
 async def shared_pty(store: AttachStore, upstream: Upstream, task_id: str, attempt_no: int, sandbox_id: str) -> str:
-    """The attempt's one PTY, with its shell running. A session is shared only once its shell started: execd
-    refuses a viewer before that, so a viewer that found the id early was closed 1008."""
     existing = await store.pty_session(task_id, attempt_no)
     if existing and await upstream.alive(sandbox_id, existing):
         return existing
     created = await upstream.create(sandbox_id)
     await upstream.start_shell(sandbox_id, created)
-    if existing:  # the old shell exited
+    if existing:
         await store.forget_pty_session(task_id, attempt_no, existing)
     return await store.save_pty_session(task_id, attempt_no, created)
 
@@ -210,8 +197,6 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
             await audit("denied", {"why": denied.code})
             await ws.close(4403, denied.why[:120])
             return
-        # Watch before the driver check: a driver change from here on evicts this connection, and one before it fails
-        # the check, so none falls between the two.
         with deps.evictions.watch(ticket.task_id, conn_id, ticket.actor if control else None) as evicted:
             if control:
                 if not await store.tenant_allows_control(ticket.tenant_id):
@@ -235,7 +220,7 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
             counts = {"input_bytes": 0, "input_lines": 0, "dropped_frames": 0}
             try:
                 pty_id = await shared_pty(store, deps.upstream, ticket.task_id, attempt_no, sandbox_id)
-                if evicted.is_set():  # the driver changed hands while the PTY was being found or made
+                if evicted.is_set():
                     raise _Evicted
                 url = deps.upstream.ws_url(sandbox_id, pty_id, viewer=not control)
                 async with websockets.connect(url, additional_headers=deps.upstream.headers, max_size=2**22) as up:

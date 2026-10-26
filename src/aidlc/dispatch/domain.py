@@ -11,21 +11,6 @@
 Batch is not a second lifecycle: it is a task with interactive=False, whose policy is "close as soon
 as turn 1 is done, publish only if it succeeded". `decide` holds every rule the reconciler applies,
 `directives_for` the whole desired state ingest pushes to the runner, and `admit` the cross-task rules.
-What a person's live command writes (`plan_command`) and what ingest stores of the runner's events (`ingest_rows`)
-are in live_domain.py.
-
-A live session adds rows with one writer each, and no second lifecycle: the live features project from rows.
-
-  Thing            Row                          Writer   Notes
-  queued message   turn                         API      a turn not yet handed out is the queue
-  interrupt        turn.interrupt_requested_at  API      bare interrupt: the session survives, the queue runs on
-  steer            steer; delivered_*           API; ingest  joins the running turn and its commit
-  pending request  permission_request           ingest   projected from request.opened / request.resolved
-  answer           permission_answer            API      one per request; the runner decides the outcome
-  allow rule       allow_rule                   API      a person's "allow always", kept across attempts
-  settings         task.settings, settings_rev  API      desired; attempt.settings_applied_rev (ingest) is applied
-  driver           driver_lease                 API      one person at a time sends, answers and configures
-  command receipt  live_command                 API      idempotency for every command, and the audit
 
 Subscription mode (AgentSpec.auth) adds an owner, and `authorize` is the only function that says who may
 do what to the task. Its runner reports `signed_in`; while that is false no turn is handed out. A turn
@@ -85,11 +70,11 @@ from aidlc.live_protocol import (
 
 _ATTEMPT_NAME = re.compile(r"^t-([0-9a-z]{26})-a([1-9][0-9]?)$")
 
-HEARTBEAT_STALE = timedelta(seconds=60)  # ingest moves runner_seen_at every 20 s while the runner sends frames
+HEARTBEAT_STALE = timedelta(seconds=60)
 LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing from the server's list
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives
-DRIVER_LEASE_S = 30  # renewed by each of the driver's commands, and every 10 s by their live sockets
+DRIVER_LEASE_S = 30
 APP_ACTOR = "app"  # a service run with no person behind it, so never a subscription
 
 # --------------------------------------------------------------------------- identity
@@ -319,7 +304,7 @@ class TurnRow(BaseModel):
     interrupt: bool  # stop the running turn and run this one next
     created_at: datetime
     published_sha: str | None = None
-    interrupt_requested_at: datetime | None = None  # API, set once: a bare interrupt of this turn
+    interrupt_requested_at: datetime | None = None
 
 
 class TurnRunRow(BaseModel):
@@ -348,21 +333,16 @@ class TaskRow(BaseModel):
 
 
 class SteerRow(BaseModel):
-    """API inserts; ingest stamps the delivery from the runner's user.message{source: steer}. A re-run of the turn
-    in a later attempt is a cold agent that never heard it, so delivery is per attempt."""
-
-    steer_id: str  # the command id
-    turn_no: int  # the turn running when the API accepted it; delivered only while that turn runs
+    steer_id: str
+    turn_no: int
     text: str
     actor: str
     created_at: datetime
     delivered_at: datetime | None = None
-    delivered_attempt: int | None = None  # the newest attempt it reached
+    delivered_attempt: int | None = None
 
 
 class PermissionRequestRow(BaseModel):
-    """Ingest: one per request.opened, closed by request.resolved, stamped with ingest's clock."""
-
     attempt_no: int
     request_id: str
     kind: Literal["permission", "question"]
@@ -374,17 +354,15 @@ class PermissionRequestRow(BaseModel):
     options: tuple[RequestOption, ...] = ()
     question_schema: dict | None = None
     opened_at: datetime
-    deadline: datetime | None = None  # the runner denies it by itself here
+    deadline: datetime | None = None
     resolved_at: datetime | None = None
     resolution: RequestResolved | None = None
 
 
 class PermissionAnswerRow(BaseModel):
-    """API: a person's answer, one per request (the primary key), so a second answer loses at insert."""
-
     attempt_no: int
     request_id: str
-    answer_id: str  # the command id
+    answer_id: str
     decision: Decision
     option_id: str | None = None
     values: dict | None = None
@@ -409,8 +387,8 @@ class TaskSnapshot:
     sandboxes: tuple[SandboxObservation, ...]  # every observed sandbox labelled with this task
     admitted: bool  # from `admit`: may the latest attempt claim a sandbox now
     controller_until: datetime | None = None  # terminal lease; a live controller counts as activity
-    last_command_at: datetime | None = None  # the newest accepted live command: answers, steers, settings, control
-    requests: tuple[PermissionRequestRow, ...] = ()  # the latest attempt's; waiting on a person pauses the turn clock
+    last_command_at: datetime | None = None
+    requests: tuple[PermissionRequestRow, ...] = ()
 
 
 # --------------------------------------------------------------------------- actions
@@ -569,9 +547,9 @@ class Act(StrEnum):
     READ = "read"  # state, events, patch, branch: company work product, events redacted in the sandbox
     REVOKE_SEAT = "revoke_seat"
     READ_AUDIT = "read_audit"  # a seat's credential audit, never values
-    ANSWER = "answer"  # answer a permission prompt or a question
-    CONFIGURE = "configure"  # switch the live agent's mode or model
-    DRIVE = "drive"  # hold the driver lease, which every live command but release needs
+    ANSWER = "answer"
+    CONFIGURE = "configure"
+    DRIVE = "drive"
 
 
 class Who(StrEnum):
@@ -894,7 +872,6 @@ def decide(s: TaskSnapshot, now: datetime) -> list[Action]:
     closing = latest.close_reason is not None
     if not closing:
         why = _close_why(s, latest, running, pending, session_end, now)
-        # A graceful close waits for the running turn. A deadline interrupts it (directives_for does that).
         if why is not None and (running is None or why is CloseReason.DEADLINE):
             acts.append(RequestClose(latest.ref, why))
             closing = True
@@ -931,10 +908,6 @@ def _close_why(
 
 
 def last_activity(s: TaskSnapshot, latest: AttemptRow) -> datetime:
-    """Idle clock: the newest of a turn request, a turn report, the runner becoming ready, a terminal controller, a
-    live command, and a blocked turn's reset time, which may lie in the future: waiting for a limit to reset is not
-    idling. The driver lease is not activity: any open socket of its holder renews it, so a forgotten tab would keep
-    the session up until session_timeout_s. last_command_at is what the person did."""
     times = [t.created_at for t in s.turns]
     times += [r.received_at for r in s.turn_runs if r.received_at is not None]
     times += [x for x in (latest.runner_ready_at, s.controller_until, s.last_command_at) if x is not None]
@@ -986,30 +959,20 @@ class Handout:
 
 @dataclass(frozen=True)
 class AttemptView:
-    """Everything directives_for reads about one attempt, loaded in one transaction by the runner's link."""
-
     spec: TaskSpec
     attempt: AttemptRow
     turns: tuple[TurnRow, ...]
-    runs: tuple[TurnRunRow, ...]  # every attempt's
+    runs: tuple[TurnRunRow, ...]
     resume_requested_at: datetime | None
-    settings: LiveSettings  # task.settings
+    settings: LiveSettings
     settings_rev: int = 0
-    rules: tuple[AllowRule, ...] = ()  # the task's
-    steers: tuple[SteerRow, ...] = ()  # the task's
-    requests: tuple[PermissionRequestRow, ...] = ()  # this attempt's
-    answers: tuple[PermissionAnswerRow, ...] = ()  # this attempt's
+    rules: tuple[AllowRule, ...] = ()
+    steers: tuple[SteerRow, ...] = ()
+    requests: tuple[PermissionRequestRow, ...] = ()
+    answers: tuple[PermissionAnswerRow, ...] = ()
 
 
 def directives_for(view: AttemptView, current: int | None, *, now: datetime) -> tuple[DirectiveSet, Handout | None]:
-    """The attempt's whole desired state, and the hand-out ingest must record (if any).
-
-    `current` is the turn the runner says it is running (None = none). A projection of rows, never a policy of its
-    own: close and deadlines are decided by `decide`. The set carries the desired settings, every allow rule, the
-    answers to this attempt's open requests, the undelivered steers for the running turn, and the turn slot:
-    Interrupt, RunTurn or Close, or None (wait). A subscription attempt that is not signed in gets no new turn;
-    one it already runs is still re-sent.
-    """
     n = view.attempt.ref.attempt_no
     turn, handout = _turn_directive(view, current, now)
     running = next((r for r in view.runs if r.attempt_no == n and r.report is None), None)
@@ -1037,8 +1000,6 @@ def _turn_directive(view: AttemptView, current: int | None, now: datetime) -> tu
     if running is not None:
         turn = next(t for t in turns if t.turn_no == running.turn_no)
         if current != running.turn_no:
-            # The runner lost it, or never took it: the link keeps only the newest set, so a RunTurn followed at
-            # once by an Interrupt reaches it as the Interrupt alone. Hand it out again; the stop follows once it runs.
             return _run(spec, turn, turns, runs, mine), None
         later_interrupt = any(t.interrupt and t.turn_no > running.turn_no for t in turns)
         if attempt.close_reason is CloseReason.DEADLINE or later_interrupt or turn.interrupt_requested_at is not None:
@@ -1092,25 +1053,17 @@ def grant_ttl_s(spec: TaskSpec) -> int:
     return spec.limits.session_timeout_s + int(CLOSE_GRACE.total_seconds()) + 600
 
 
-# --------------------------------------------------------------------------- live sessions
-
-
 def live_policy(spec: TaskSpec) -> LivePolicy | None:
-    """RunnerInput.live, its mode resolved. None = the turn-by-turn CLI path: an enrollment, or an agent whose plan
-    keeps the CLI (subscription Claude)."""
     if spec.purpose is Purpose.ENROLL or spec.agent.live_caps is None:
         return None
     return LivePolicy(mode=initial_settings(spec).mode, permission_timeout_s=spec.live.permission_timeout_s)
 
 
 def initial_settings(spec: TaskSpec) -> LiveSettings:
-    """task.settings at creation. Batch is auto, always: TaskSpec refuses anything else."""
     return LiveSettings(mode=spec.live.mode or ("ask" if spec.interactive else "auto"), model=spec.agent.model)
 
 
 def turn_deadline(run: TurnRunRow, requests: Iterable[PermissionRequestRow], turn_timeout_s: int, now: datetime) -> datetime:
-    """The run's soft deadline: its clock stops while the agent waits on a person (contracts.paused) on one of the
-    run's own requests."""
     waits = [(r.opened_at, r.resolved_at, r.deadline) for r in requests
              if (r.attempt_no, r.turn_no) == (run.attempt_no, run.turn_no)]
     return run.started_at + timedelta(seconds=turn_timeout_s) + paused(waits, run.started_at, now)

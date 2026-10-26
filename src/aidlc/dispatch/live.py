@@ -1,29 +1,3 @@
-"""Live sessions on dispatch-api: the runner link on ingest :8081, and the aidlc.session.v1 client socket on :8080.
-
-The runner dials one WebSocket per attempt (contracts.LINK_PATH) with its grant and its link key on the upgrade.
-Ingest answers 401 or 403 for a bad grant, 401 for a missing or wrong link key (the agent holds the grant, never the
-key), and 410 when the attempt is not the task's live one, before accepting. Then:
-
-  runner -> ingest   Hello first (else 4400), LinkState on change, Events batches, Delta frames
-  ingest -> runner   Directives (the whole DirectiveSet) after Hello, after every LinkState, and whenever a row
-                     behind it changes; Ack{upto_seq} after each Events batch is committed
-
-An Events batch is judged one event at a time (live_domain.ingest_rows) and stored with append_events (deduped on
-(task, attempt, seq)) together with the rows it projects into. An event ingest or Postgres refuses is stored as a
-runner.error at its seq, so the loss is in the log, and the batch is acked: resending it would be refused again. A
-Delta is never stored: it rides NOTIFY task_live to the client sockets of every replica. A new link takes the
-attempt's next link_epoch; the older socket, on any replica, hears attempt_inbox, sees the epoch move on and closes
-LINK_SUPERSEDED. Every LINK_CHECK_S the link re-checks that the attempt is live (LINK_GONE otherwise).
-runner_seen_at moves only when the runner sent a frame since the last write: an open socket to a wedged runner is not
-a heartbeat, and the runner sends LinkState every 10 s while idle.
-
-The client socket (live_protocol.py) subscribes to the Hub first, then sends a Snapshot as of high_water, the
-durable events after the client's cursor up to high_water (or Error lagged and none when that is more than
-REPLAY_MAX), and Synced. From then on: event frames on task_events, delta frames on task_live, state frames on
-task_status and task_changed, control frames on driver_lease, and a Receipt for every command, which goes through
-LiveStore.submit like POST /commands. A frame the server fails on is answered Error internal and the socket stays
-open. While the socket's person holds the driver lease, the socket renews it every LEASE_RENEW_S.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -77,17 +51,15 @@ from aidlc.live_protocol import (
 log = logging.getLogger(__name__)
 HELLO_TIMEOUT_S = 10.0
 LINK_CHECK_S = 10.0
-HEARTBEAT_WRITE_S = 20.0  # a frame since the last write moves runner_seen_at at most this often; stale after 60 s
+HEARTBEAT_WRITE_S = 20.0
 NOTIFY_MAX_BYTES = 7000  # Postgres caps a NOTIFY payload at 8000 bytes, the prefix included
-REPLAY_MAX = 10_000  # durable events a subscribe replays; further behind, the client gets the snapshot and lagged
+REPLAY_MAX = 10_000
 LEASE_RENEW_S = 10.0
 
 _runner_frame: TypeAdapter[RunnerFrame] = TypeAdapter(RunnerFrame)
 
 
 class Notes(Protocol):
-    """api.Hub as the link and the socket use it: a queue of (channel, payload) for the tasks named."""
-
     def subscribe(self, task_ids: Iterable[str] | None = None) -> AbstractContextManager[asyncio.Queue[tuple[str, str]]]: ...
 
 
@@ -105,8 +77,6 @@ def _parse(message: dict) -> RunnerFrame:
 
 
 def notify_payloads(delta: Delta) -> list[str]:
-    """One Delta as NOTIFY-sized pieces. Text that encodes too long splits in two, the second half at the offset
-    where the first ends, so a client sees the same characters at the same offsets."""
     body = delta.model_dump_json()
     if len(body.encode()) <= NOTIFY_MAX_BYTES or len(delta.text) == 1:
         return [body]
@@ -124,11 +94,9 @@ class _Link:
         self.heard = self.seen_written = self.checked = asyncio.get_running_loop().time()
 
     def due(self) -> float:
-        """Seconds until the next liveness check, which a busy link must not postpone."""
         return max(0.0, self.checked + LINK_CHECK_S - asyncio.get_running_loop().time())
 
     async def push(self, always: bool = False) -> None:
-        """Recompute the set, which also checks liveness and the epoch, and send it if it changed."""
         self.checked = asyncio.get_running_loop().time()
         dset = await self.store.link_directives(self.task_id, self.attempt_no, self.epoch, self.current, datetime.now(UTC))
         if always or dset != self.sent:
@@ -144,7 +112,6 @@ class _Link:
         self.heard = asyncio.get_running_loop().time()
 
     async def heartbeat(self) -> None:
-        """Write runner_seen_at for frames heard since the last write, never for the socket merely being open."""
         now = asyncio.get_running_loop().time()
         if self.heard > self.seen_written and now - self.seen_written >= HEARTBEAT_WRITE_S:
             await self.store.touch_link(self.task_id, self.attempt_no)
@@ -179,7 +146,6 @@ def _wakes(note: tuple[str, str], task_id: str) -> bool:
 
 
 async def serve_link(ws: WebSocket, store: LiveStore, hub: Notes, task_id: str, attempt_no: int) -> None:
-    """One runner link, after the upgrade passed the grant and liveness checks."""
     await ws.accept()
     try:
         message = await asyncio.wait_for(ws.receive(), HELLO_TIMEOUT_S)
@@ -238,11 +204,9 @@ async def serve_link(ws: WebSocket, store: LiveStore, hub: Notes, task_id: str, 
 
 
 async def _close(ws: WebSocket, code: int, reason: str) -> None:
-    with contextlib.suppress(Exception):  # the peer may be gone already
+    with contextlib.suppress(Exception):
         await ws.close(code, reason[:120])
 
-
-# --------------------------------------------------------------------------- the client socket (public :8080)
 
 _client_frame: TypeAdapter[ClientFrame] = TypeAdapter(ClientFrame)
 
@@ -281,9 +245,9 @@ class _Client:
                  view: Callable[[TaskRecord], dict]) -> None:
         self.ws, self.store, self.tenant_id, self.task_id, self.actor, self.view = ws, store, tenant_id, task_id, actor, view
         self.run_id = ""
-        self.cursor: int | None = None  # None until subscribed
+        self.cursor: int | None = None
         self.client_id = ""
-        self.driving = False  # this person holds the driver lease, as of the last snapshot or control frame
+        self.driving = False
 
     async def send(self, frame) -> None:
         await self.ws.send_text(frame.model_dump_json())
@@ -375,7 +339,6 @@ class _Client:
 
 async def serve_client(ws: WebSocket, store: LiveStore, hub: Notes, tenant_id: str, task_id: str, actor: Actor,
                        view: Callable[[TaskRecord], dict]) -> None:
-    """One person's socket on one task, already accepted and authorized to READ it."""
     client = _Client(ws, store, tenant_id, task_id, actor, view)
     loop = asyncio.get_running_loop()
     renew_at = loop.time() + LEASE_RENEW_S

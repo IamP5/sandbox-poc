@@ -209,7 +209,6 @@ def s_interactive() -> None:
         print(f"INFO  interactive: follow-up POST -> turn.started {time.time() - t0 - (seen2[-1][2] - started):.2f}s")
     v = wait_tasks([tid], 120, until=lambda t: t["state"] == "idle" and len(t["turns"]) == 2 and t["turns"][1]["state"] == "succeeded")[tid]
     check([t["state"] for t in v["turns"]] == ["succeeded", "succeeded"], "interactive: both turns succeeded", v["turns"])
-    # The follow-up made alice the driver, and terminal control follows the driver: she hands it back first.
     released = httpx.post(f"{API}/v1/tasks/{tid}/commands", headers=actor("alice"),
                           json={"id": uuid.uuid4().hex, "cmd": {"kind": "release"}}, timeout=10)
     check(released.status_code == 202, "interactive: the driver releases the lease", released.text[:200])

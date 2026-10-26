@@ -1,12 +1,3 @@
-"""The client-side fold of one task's aidlc.session.v1 frames. Pure: frames in, Changes out, no IO.
-
-Every local client renders from Changes, so they agree on what is new. Text from deltas and from durable
-agent.text chunks is merged by (stream, offset): a reconnect replays durable chunks a client already showed from
-deltas, and only the characters past what it holds come out as new. A hole the log can never fill (ingest refused
-a chunk, or a lagged subscribe skipped the log) shows as ELIDED, and the text goes on after it. Tool calls are
-last-write-wins by tool_call_id. A request is pending from request.opened (or a snapshot that lists it pending) until
-request.resolved (or a snapshot that no longer does).
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -45,20 +36,15 @@ from aidlc.live_protocol import (
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
 TextKind = Literal["text", "thought"]
 SHOWN: frozenset[str] = frozenset(TextKind.__args__)
-ELIDED = "… "  # where text this client will never get was
+ELIDED = "… "
 _frame: TypeAdapter[ServerFrame] = TypeAdapter(ServerFrame)
 
 
 def parse(raw: str | bytes) -> ServerFrame | None:
-    """None for a frame this client does not know, so a newer server does not break it."""
     try:
         return _frame.validate_json(raw)
     except ValidationError:
         return None
-
-
-# --------------------------------------------------------------------------- changes
-# history = it came with the first subscribe's catch-up, before the first Synced. A reconnect's catch-up is news.
 
 
 @dataclass(frozen=True)
@@ -91,8 +77,6 @@ class UserText:
 
 @dataclass(frozen=True)
 class Prompt:
-    """A request. pending = a person can answer it now; False = shown as history."""
-
     request: RequestView
     pending: bool
     history: bool = False
@@ -100,8 +84,6 @@ class Prompt:
 
 @dataclass(frozen=True)
 class Choice:
-    """One option a person can pick, worded as what picking it does."""
-
     option: RequestOption
     text: str
 
@@ -109,7 +91,7 @@ class Choice:
 @dataclass(frozen=True)
 class PromptClosed:
     request_id: str
-    resolved: RequestResolved | None  # None = it stopped being pending without a resolution yet (answered, expired)
+    resolved: RequestResolved | None
     history: bool = False
 
 
@@ -148,8 +130,6 @@ class Snapshot:
 
 @dataclass(frozen=True)
 class Caught:
-    """Synced: everything up to high_water is in."""
-
     high_water: int
     first: bool
 
@@ -172,21 +152,14 @@ Change = (Text | Tool | Plan | UserText | Prompt | PromptClosed | TurnStarted | 
           | Snapshot | Caught | Control | Phase)
 
 
-# --------------------------------------------------------------------------- the fold
-
-
 @dataclass
 class Block:
-    """One stream as far as this client holds it, and deltas that arrived past a hole."""
-
     kind: TextKind
     turn_no: int | None
-    end: int = 0  # the offset after the last character shown
+    end: int = 0
     ahead: dict[int, str] = field(default_factory=dict)
 
     def merge(self, offset: int, piece: str, jump: bool = False) -> str:
-        """Add one piece at its offset; the characters that are new, in order. jump = no piece will fill a hole
-        before this one, so show ELIDED for it and go on."""
         if offset > self.end and not jump:
             if len(piece) > len(self.ahead.get(offset, "")):
                 self.ahead[offset] = piece
@@ -206,20 +179,20 @@ class Block:
 
 @dataclass
 class Transcript:
-    cursor: int | None = None  # the last durable event id held; what a reconnect subscribes after
+    cursor: int | None = None
     snapshot: SessionSnapshot | None = None
     task: dict = field(default_factory=dict)
     driver: DriverView | None = None
-    settings: LiveSettings | None = None  # desired; what a mode cycle starts from
-    applied: SessionSettingsApplied | None = None  # what the agent last reported running with
+    settings: LiveSettings | None = None
+    applied: SessionSettingsApplied | None = None
     running_turn: int | None = None
     blocks: dict[str, Block] = field(default_factory=dict)
     tools: dict[str, AgentToolCall] = field(default_factory=dict)
-    requests: dict[str, RequestView] = field(default_factory=dict)  # pending ones, oldest first
+    requests: dict[str, RequestView] = field(default_factory=dict)
     synced_once: bool = False
     _catching_up: bool = False
-    _lagged: bool = False  # this subscribe's catch-up skipped events
-    _listed: frozenset[str] = frozenset()  # what the current snapshot lists pending
+    _lagged: bool = False
+    _listed: frozenset[str] = frozenset()
 
     @property
     def caps(self) -> LiveCaps | None:
@@ -238,10 +211,6 @@ class Transcript:
         return self.task.get("state") in TERMINAL
 
     def choices(self, request: RequestView) -> list[Choice]:
-        """The options to show, in order. "Allow always" says the rule it stores: a command rule covers every
-        command that starts with the stored one word for word, any other kind only its one path or URL. One that
-        stores no rule is left out beside "allow once", since the runner answers it as allow once. Alone, it is
-        shown with that said."""
         once = any(o.kind == "allow_once" for o in request.options)
         out = []
         for o in request.options:
@@ -273,7 +242,6 @@ class Transcript:
             case Synced():
                 first, self.synced_once, self._catching_up = not self.synced_once, True, False
                 self.cursor = max(self.cursor or 0, frame.high_water)
-                # Announced after the catch-up, under the history they belong to; again on every reconnect.
                 return [Prompt(r, pending=True) for r in self.requests.values()] + [Caught(frame.high_water, first)]
             case StateFrame():
                 self.task = frame.task
@@ -314,7 +282,7 @@ class Transcript:
                     chunk = AgentText.model_validate(data)
                     kind = "text" if e.event == "agent.text" else "thought"
                     return self._text(chunk.stream, kind, e.turn_no, chunk.offset, chunk.text, h, durable=True)
-                case "agent.message":  # the turn-by-turn CLI path: one whole block per event
+                case "agent.message":
                     text = str(data.get("text", ""))
                     return [Text(f"e:{e.id}", "text", e.turn_no, text, h)] if text else []
                 case "agent.tool_call":
@@ -358,7 +326,6 @@ class Transcript:
         return []
 
     def _opened(self, e: EventFrame, opened: RequestOpened) -> list[Change]:
-        # In the first catch-up, the snapshot (as of high_water) says whether it is still open; live, it is.
         pending = not self._catching_up or opened.request_id in self._listed
         request = RequestView(
             request_id=opened.request_id, attempt=e.attempt, kind=opened.kind, turn_no=e.turn_no or 0,
@@ -369,13 +336,11 @@ class Transcript:
         if pending:
             self.requests.setdefault(opened.request_id, request)
             if self._catching_up:
-                return []  # Synced announces it
+                return []
         return [Prompt(request, pending, self._history)]
 
     def _text(self, stream: str, kind, turn_no: int | None, offset: int, piece: str, history: bool,
               durable: bool) -> list[Change]:
-        """A durable chunk past a hole proves the hole is lost: the log has nothing for it after the cursor. After
-        lagged, the log before the cursor is lost to this client, so any hole is."""
         block = self.blocks.get(stream)
         if block is None:
             block = self.blocks[stream] = Block(kind, turn_no)

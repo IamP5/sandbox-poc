@@ -1,10 +1,3 @@
-"""`aidlc attach <task>`: a terminal UI on one live session, and `--plain`, its line-oriented twin for scripts.
-
-Both read the same input language. A line of text sends it: a new turn when the agent is idle, a steer into the
-running turn when the agent can take one, else a turn queued behind it. A digit answers the pending prompt with
-that option. Slash commands do the rest (/help lists them). The TUI adds keys: Esc interrupts, Shift-Tab cycles
-the mode, a digit answers the prompt.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -50,8 +43,6 @@ HELP = """\
 DIFF_LINES = 40
 STATUS_MARK = {"completed": "done", "failed": "failed", "cancelled": "cancelled"}
 
-# --------------------------------------------------------------------------- input
-
 
 @dataclass(frozen=True)
 class SendText:
@@ -61,7 +52,7 @@ class SendText:
 
 @dataclass(frozen=True)
 class Answer:
-    option: int | None = None  # 1-based index into the prompt's options
+    option: int | None = None
     deny: bool = False
     reason: str = ""
 
@@ -73,7 +64,7 @@ class Simple:
 
 @dataclass(frozen=True)
 class SetMode:
-    mode: str | None  # None = the next one
+    mode: str | None
 
 
 @dataclass(frozen=True)
@@ -85,7 +76,6 @@ Action = SendText | Answer | Simple | SetMode | SetModel
 
 
 def parse_line(line: str, prompt_open: bool) -> Action | str | None:
-    """An action, a usage message, or None for a blank line."""
     line = line.strip()
     if not line:
         return None
@@ -119,24 +109,18 @@ def parse_line(line: str, prompt_open: bool) -> Action | str | None:
     return f"unknown command /{word}; /help lists them"
 
 
-# --------------------------------------------------------------------------- what an action does
-
-
 class Controls:
-    """Actions against the session. A watcher never sends a command, so it never takes the driver lease."""
-
     def __init__(self, client: LiveClient, watch: bool) -> None:
         self.client, self.watch = client, watch
-        self.mine: set[int] = set()  # turns this client sent or steered that have not finished
+        self.mine: set[int] = set()
         self.quit = asyncio.Event()
-        self.eof = False  # stdin ended: leave once this client's own turns finish
+        self.eof = False
 
     @property
     def t(self) -> Transcript:
         return self.client.transcript
 
     async def do(self, action: Action) -> str | None:
-        """Run one action; a line to show the person, or None."""
         if isinstance(action, Simple) and action.what == "quit":
             self.quit.set()
             return None
@@ -171,7 +155,7 @@ class Controls:
             how = "steer" if running is not None and caps is not None and caps.steer else "queue"
         receipt = await self.client.command(Send(text=action.text, dispatch=how))
         if not receipt.ok and receipt.error == "not_running" and action.how == "auto":
-            receipt = await self.client.command(Send(text=action.text, dispatch="queue"))  # the turn ended meanwhile
+            receipt = await self.client.command(Send(text=action.text, dispatch="queue"))
             how = "queue"
         if receipt.ok and receipt.turn_no is not None:
             self.mine.add(receipt.turn_no)
@@ -210,7 +194,7 @@ class Controls:
         receipt = await self.client.command(Configure(mode=mode))
         if receipt.ok and current is not None:
             self.t.settings = current.model_copy(update={"mode": mode})
-        return refusal(receipt, self.t)  # the agent's session.settings confirms it
+        return refusal(receipt, self.t)
 
     def finished(self, turn_no: int) -> None:
         self.mine.discard(turn_no)
@@ -229,9 +213,6 @@ def refusal(receipt: Receipt, t: Transcript) -> str | None:
     }.get(receipt.error or "", "")
     detail = hint or receipt.detail
     return f"refused ({receipt.error})" + (f": {detail}" if detail else "")
-
-
-# --------------------------------------------------------------------------- how a change reads
 
 
 class Style:
@@ -261,7 +242,6 @@ def diff_lines(d: DiffContent, s: Style) -> list[str]:
 
 
 def tool_lines(call: AgentToolCall, seen: dict[str, str], s: Style) -> list[str]:
-    """A tool shows once when first seen and once when it ends, with its diffs and output."""
     before = seen.get(call.tool_call_id)
     seen[call.tool_call_id] = call.status
     out = []
@@ -299,8 +279,6 @@ def prompt_lines(p: Prompt, t: Transcript, watch: bool, s: Style) -> list[str]:
 
 
 class View:
-    """Turns Changes into lines, keeping what it needs to show each thing once."""
-
     def __init__(self, client: LiveClient, controls: Controls, watch: bool, color: bool) -> None:
         self.client, self.controls, self.watch, self.s = client, controls, watch, Style(color)
         self.tools: dict[str, str] = {}
@@ -379,14 +357,11 @@ class View:
         return []
 
 
-# --------------------------------------------------------------------------- plain: lines on stdout, commands on stdin
-
-
 class PlainOut:
     def __init__(self, stream=None) -> None:
         self.stream = stream or sys.stdout
         self.open: str | None = None
-        self.newlines = 0  # held back until more text comes, so a block never ends on an indented blank line
+        self.newlines = 0
 
     def text(self, change: Text) -> None:
         if change.stream != self.open:
@@ -498,13 +473,7 @@ async def _serve(client: LiveClient, done: asyncio.Event, *work) -> int:
             await asyncio.gather(runner, waiter, *tasks, return_exceptions=True)
 
 
-# --------------------------------------------------------------------------- the TUI
-
-
 class TuiOut:
-    """Whole lines print above the input line; the line still streaming shows in the status area until it ends
-    or fills the terminal's width."""
-
     def __init__(self, s: Style) -> None:
         self.s = s
         self.open: str | None = None

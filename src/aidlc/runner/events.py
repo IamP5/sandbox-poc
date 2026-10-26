@@ -1,5 +1,3 @@
-"""The ingest client for what stays plain HTTP: the attempt's input and its reports. Events and directives ride
-the link (link.py)."""
 from __future__ import annotations
 
 import asyncio
@@ -38,9 +36,6 @@ def _clip(value: object) -> object:
 
 
 class Ingest:
-    """Client for the attempt's ingest endpoints. Every call carries the grant and the link key: the agent holds
-    the grant too, so the grant alone could forge a report."""
-
     def __init__(self, http: httpx.AsyncClient, base_url: str, task_id: str, attempt_no: int, grant: str,
                  link_key: str, retry_s: float = 300) -> None:
         self._http = http

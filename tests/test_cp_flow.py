@@ -64,7 +64,7 @@ class FakeOpenSandbox:
         self.exit_codes: dict[str, int] = {}
         self.lose_next_create_response = False
         self.lose_next_start_response = False
-        self.starts: list[dict[str, str]] = []  # every StartRunner's env, repeats included
+        self.starts: list[dict[str, str]] = []
         self.pool_capacity: int | None = None
         self.n = 0
 
@@ -88,7 +88,7 @@ class FakeOpenSandbox:
 
     async def start_runner(self, sandbox_id: str, env: dict[str, str]) -> None:
         self.starts.append(env)
-        self.envs.setdefault(sandbox_id, env)  # a second start finds the runner's lock taken and exits
+        self.envs.setdefault(sandbox_id, env)
         if self.lose_next_start_response:
             self.lose_next_start_response = False
             raise ConnectionError("response lost after the runner started")
@@ -107,8 +107,6 @@ class FakeOpenSandbox:
 
 
 class FakeRunner:
-    """One runner daemon per started sandbox, stepped by the test over a real link. Makes real cumulative git
-    patches."""
 
     def __init__(self, ingest: httpx.AsyncClient, link_url: str, env: dict[str, str], git_url: str, workdir: Path) -> None:
         self.ingest = ingest
@@ -125,7 +123,7 @@ class FakeRunner:
         self.seq = 0
         self.done = False
         self.histories: list[int] = []
-        self.signed_in: bool | None = None  # what a subscription runner reports in Hello and LinkState
+        self.signed_in: bool | None = None
 
     async def start(self) -> None:
         inp = (await self.ingest.get(f"{self.base}/input", headers=self.h)).json()
@@ -135,8 +133,6 @@ class FakeRunner:
         self.base_sha = git(self.workdir, "rev-parse", "HEAD")
 
     async def poll(self) -> dict:
-        """The turn slot of the whole desired state: pushed after Hello on the first call, the answer to a LinkState
-        after that. {"kind": "gone"} once ingest refuses the attempt (410 at the upgrade, or LINK_GONE)."""
         try:
             if self.link is None:
                 self.link = await LinkRunner.connect(self.link_url, self.h, current=self.current,
@@ -427,9 +423,6 @@ async def test_runner_env_holds_only_the_grant_the_link_key_and_service_urls(wor
 
 
 async def test_a_runner_started_twice_gets_the_link_key_once_and_the_first_keeps_working(world) -> None:
-    """The start response is lost, so the next tick starts the runner again; the first one holds the lock and is
-    the one that dials ingest, with the key from the first start. The repeat gets no key: while it boots, before it
-    can make itself undumpable, the first runner's agent could read its environ."""
     world.backend.lose_next_start_response = True
     [tid] = await world.post("orders", interactive=True)
     r = await world.runner()

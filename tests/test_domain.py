@@ -384,9 +384,6 @@ def test_terminal_task_is_immutable():
         assert decide(snap(task(p, cancel=T0), [bound()]), T0) == []
 
 
-# --------------------------------------------------------------------------- directives_for
-
-
 def _dir(attempt_row, turns, runs, current=None, s=None):
     s = s or spec(True)
     view = AttemptView(s, attempt_row, tuple(turns), tuple(runs), None, initial_settings(s))
@@ -445,8 +442,6 @@ def test_decide_is_stable_on_its_own_output_snapshot(phase):
     s = snap(task(phase), [bound()], runs=[run(status=None)], sandboxes=[obs()])
     assert decide(s, T0) == decide(s, T0)
 
-
-# --------------------------------------------------------------------------- live: what the runner is pushed
 
 ALICE, BOB = Actor("alice"), Actor("bob")
 OPTIONS = (RequestOption(option_id="ok1", kind="allow_once", label="Allow"),
@@ -524,9 +519,6 @@ def test_steer_fate_is_derived():
     assert steer_fate(steer_row("a", 1, delivered_attempt=1), runs) == "delivered"
     assert steer_fate(steer_row("b", 1), runs) == "missed"
     assert steer_fate(steer_row("c", 2), runs) == "pending"
-
-
-# --------------------------------------------------------------------------- live: requests and the clocks
 
 
 def test_request_fate_is_a_derived_state_machine():
@@ -617,9 +609,6 @@ def test_ingest_refuses_a_bad_event_alone_and_records_why_at_its_seq():
         assert row.data["seq"] == seq and why in row.data["reason"]
     many = ingest_rows(1, [ev(i, "agent.message", {"text": str(i)}) for i in range(EVENTS_PER_BATCH_MAX + 2)], T0)
     assert [r.type for r in many].count("runner.error") == 2 and many[EVENTS_PER_BATCH_MAX].type == "runner.error"
-
-
-# --------------------------------------------------------------------------- live: commands
 
 
 def cctx(s: TaskSpec | None = None, lease: DriverLease | None = None, running: int | None = 1, **kw) -> CommandContext:

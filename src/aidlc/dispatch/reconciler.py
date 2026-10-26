@@ -52,15 +52,10 @@ SANDBOX_TTL_SLACK_S = 300  # the provider's own expiry, a backstop behind decide
 
 
 class RunnerEnv:
-    """The env a runner daemon starts with. Its credentials are the grant, which the agent also holds as its API key,
-    and the link key, which only the runner holds; the pool's proxy port and broker reach come from EGRESS, the same
-    table its NetworkPolicy is rendered from."""
-
     def __init__(self, ingest_url: str, gateway_url: str, git_url: str) -> None:
         self.ingest_url, self.gateway_url, self.git_url = ingest_url, gateway_url, git_url
 
     def for_attempt(self, grant: str, link_key: str | None, rule: EgressRule) -> dict[str, str]:
-        """link_key None = a repeated start, which gets no key."""
         return {
             GRANT_ENV: grant,
             **({LINK_KEY_ENV: link_key} if link_key is not None else {}),
@@ -186,13 +181,6 @@ class Reconciler:
                     log.info("task %s -> %s %s", task.task_id, phase.value, reason)
 
     async def _start_runner(self, loaded: LoadedTask, ref: AttemptRef) -> None:
-        """The grant and the link key are minted here, after the bind, for the bound sandbox: a duplicate never gets
-        them. The key's hash is stored before the runner starts, so the runner's first upgrade finds it.
-
-        The key goes out once per attempt. A repeated StartRunner (its start response lost, or a reconciler crash
-        after the key's hash was stored) sends the grant alone: a runner's environ is readable by the agent's uid until the
-        runner makes itself undumpable, and by then the first runner's agent may be running. The keyless repeat
-        exits at once; if the first start never ran, the attempt is lost and retried."""
         task = loaded.task
         sandbox_id = await self.store.bound_sandbox(ref)
         assert sandbox_id is not None, "StartRunner before the bind"

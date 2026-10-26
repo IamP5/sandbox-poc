@@ -78,7 +78,7 @@ GIT_EXCLUDES = [".aidlc/", "__pycache__/", "*.pyc", ".pytest_cache/", *CREDENTIA
 PATCH_PATHSPEC = [".", ":(exclude).aidlc"]
 SECRET_IN_PATCH = "the patch contains the owner's credential and was not published"
 FINAL_SYNC_S = 15
-CANCEL_GRACE_S = 10.0  # session/cancel, then kill and respawn the agent
+CANCEL_GRACE_S = 10.0
 
 
 @dataclass(frozen=True)
@@ -98,7 +98,7 @@ class Config:
     broker_url: str | None = None  # credential-broker; set only in pools whose profile stores the credential
     broker_ca: str | None = None  # the broker's TLS CA bundle; None = system roots
     seat_tick_s: float = 5
-    link_key: str = ""  # the link's own credential; never in an agent child's env
+    link_key: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -165,9 +165,6 @@ class Running:
 
 
 class Session:
-    """One attempt: the clone, the directive loop over the link, at most one running turn, and the final report.
-    The turn-by-turn CLI path runs each turn as one CLI process; LiveSession runs one ACP agent for all of them."""
-
     def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
         self.cfg = cfg
         self.ingest = ingest
@@ -178,7 +175,7 @@ class Session:
         self.base_sha: str | None = None
         self.running: Running | None = None
         self.reported: set[int] = set()
-        self.interrupted: set[int] = set()  # turns told to stop; an interrupt acts once per run of a turn
+        self.interrupted: set[int] = set()
         self.session_ref: str | None = None
 
     # ------------------------------------------------------------------ workspace
@@ -250,7 +247,6 @@ class Session:
         return await self.finish_turn(n, outcome)
 
     async def finish_turn(self, n: int, outcome: TurnOutcome, verify: bool = True) -> TurnReport:
-        """Every turn's tail: the seat, the cumulative patch, verification, redaction, the report."""
         assert self.inp
         status, reason, blocker = outcome.status, outcome.reason, outcome.blocker
         if self.seat:
@@ -311,15 +307,12 @@ class Session:
         self.running = Running(turn, stop, asyncio.create_task(self.run_turn(turn, stop)))
 
     def state(self) -> None:
-        """What ingest hears on the link: the turn running now, ready, and signed_in on a subscription."""
         self.link.set_state(self.running.turn.turn_no if self.running else None, True, self.signed_in())
 
     async def apply(self, dset: DirectiveSet) -> int | None:
-        """The turn-by-turn CLI path acts on the set's turn slot only. Returns the exit code when the session is over."""
         return await self.apply_turn(dset.turn)
 
     async def apply_turn(self, directive: TurnDirective | None) -> int | None:
-        """The turn slot, keyed by turn_no, so a resent set changes nothing. Returns the exit code once closed."""
         running = self.running
         assert self.inp
         if isinstance(directive, RunTurn) and self.inp.purpose is Purpose.ENROLL:
@@ -345,7 +338,6 @@ class Session:
         return None
 
     async def serve(self) -> int:
-        """Apply each DirectiveSet ingest pushes, and tell it the state whenever the turn or the sign-in changes."""
         assert self.inp
         self.state()
         watcher = asyncio.ensure_future(self.watch()) if self.seat else None
@@ -421,27 +413,20 @@ class Session:
 
 
 class LiveSession(Session):
-    """One live attempt: the link instead of the long poll, and one ACP agent process for every turn.
-
-    Every item of a DirectiveSet is a no-op once applied: answers by request_id, rules as a set, steers by
-    steer_id, settings by rev, the turn slot by turn_no. The agent's own settings change goes last, so an agent slow
-    to answer it holds up no answer, steer or interrupt in the same set.
-    """
-
     def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
         super().__init__(cfg, ingest, link, redactor)
         self.driver: AcpDriver | None = None
         self.broker: PermissionBroker | None = None
         self.streams = TextStreams(redactor, link.emit, link.delta)
-        self.settings: ApplySettings | None = None  # the newest desired settings
-        self.applied_rev: int | None = None  # the rev the agent runs with
-        self.stashed: dict[str, Steer] = {}  # accepted, not yet handed to the agent
+        self.settings: ApplySettings | None = None
+        self.applied_rev: int | None = None
+        self.stashed: dict[str, Steer] = {}
         self.steered: set[str] = set()
         self.steer_wake = asyncio.Event()
-        self.agent_lock = asyncio.Lock()  # one settings change or restart at a time
-        self.briefs: list[TurnBrief] = []  # this attempt's finished turns, for an agent that lost its session
-        self.cold = False  # the agent's session was lost: the next prompt carries the briefs
-        self.prompted = False  # the agent's current session has run a turn
+        self.agent_lock = asyncio.Lock()
+        self.briefs: list[TurnBrief] = []
+        self.cold = False
+        self.prompted = False
         self.turn_no: int | None = None
         self.turn_started = 0.0
         self.turn_timeout_s = 0
@@ -459,7 +444,7 @@ class LiveSession(Session):
         return await super().serve()
 
     async def between_turns(self) -> None:
-        await self.configure()  # a change the agent refused while the turn ran
+        await self.configure()
 
     async def shutdown(self) -> None:
         if self.driver is not None:
@@ -467,7 +452,7 @@ class LiveSession(Session):
 
     async def apply(self, dset: DirectiveSet) -> int | None:
         assert self.broker
-        for answer in dset.answers:  # before the rules, so a person's answer is told as theirs
+        for answer in dset.answers:
             self.broker.answer(answer)
         self.broker.set_rules(dset.rules)
         for steer in dset.steers:
@@ -481,8 +466,6 @@ class LiveSession(Session):
         return None
 
     def want(self, settings: ApplySettings) -> None:
-        """The newest desired settings. The broker applies their mode at once; the agent gets them in configure,
-        and a turn starting now waits for that."""
         assert self.broker
         if self.settings is not None and settings.rev <= self.settings.rev:
             return
@@ -490,12 +473,10 @@ class LiveSession(Session):
         self.broker.set_mode(settings.settings.mode)
 
     async def configure(self) -> None:
-        """Bring the agent to the newest desired settings, once per rev. A change the agent refuses mid-turn is
-        retried between turns; an agent that leaves it unanswered is restarted, and the new process gets it."""
         async with self.agent_lock:
             driver, want = self.driver, self.settings
             if driver is None or want is None or want.rev == self.applied_rev or not driver.alive:
-                return  # nothing to change, or the agent that is (re)started gets it
+                return
             try:
                 applied = await driver.configure(want.settings)
             except (RpcError, AgentExited):
@@ -515,8 +496,6 @@ class LiveSession(Session):
             rev=want.rev, settings=want.settings, applied=applied.applied, reason=applied.reason,
             available_modes=applied.available_modes, available_models=applied.available_models).model_dump(mode="json"))
 
-    # ------------------------------------------------------------------ the agent's callbacks
-
     def turn_left(self) -> float:
         assert self.broker and self.turn_no is not None
         now = asyncio.get_running_loop().time()
@@ -525,7 +504,7 @@ class LiveSession(Session):
 
     async def on_request(self, req: AgentRequest) -> Reply:
         if self.turn_no is None or self.broker is None:
-            return denied(req)  # nothing asks between turns; nobody would be waiting for it
+            return denied(req)
         return await self.broker.ask(self.turn_no, req, self.turn_left())
 
     def on_update(self, update: AgentUpdate) -> None:
@@ -544,10 +523,7 @@ class LiveSession(Session):
                     self.cost_usd = float(cost["amount"])
                 self.link.emit("agent.usage", data, n)
 
-    # ------------------------------------------------------------------ one turn
-
     async def ensure_agent(self) -> AcpDriver:
-        """The attempt's one agent: started on the first turn, respawned if it died since."""
         assert self.inp and self.broker
         if self.driver is None:
             ctx = SessionContext(
@@ -587,7 +563,7 @@ class LiveSession(Session):
         self.cost_usd = None
         try:
             driver = await self.ensure_agent()
-        except (AgentInfra, AgentExited) as exc:  # an agent that cannot start, or dies as it starts
+        except (AgentInfra, AgentExited) as exc:
             return await self.finish_turn(n, TurnOutcome("infra", f"the agent did not start: {exc}"[:2000]))
         history = turn.history or (tuple(self.briefs) if self.cold else ())
         self.cold = False
@@ -600,7 +576,7 @@ class LiveSession(Session):
         try:
             stopped_by = await self.wait_turn(prompt, stop, n)
             result, exited = await self.end_prompt(prompt, n, stopped_by)
-        except (AgentInfra, AgentExited) as exc:  # the cancel ladder could not respawn the agent
+        except (AgentInfra, AgentExited) as exc:
             result, exited, stopped_by = None, None, None
             infra = f"the agent did not restart: {exc}"[:2000]
         else:
@@ -611,9 +587,8 @@ class LiveSession(Session):
             self.broker.end_turn(n)
             self.turn_no = None
             for steer_id in [k for k, s in self.stashed.items() if s.turn_no == n]:
-                del self.stashed[steer_id]  # missed: the turn ended before the agent heard it
+                del self.stashed[steer_id]
         outcome = TurnOutcome("infra", infra) if infra else self.outcome(n, result, exited, stopped_by, turn.timeout_s)
-        # plan edits nothing, so there is nothing to verify, and failing the turn for it would be wrong
         report = await self.finish_turn(n, outcome, verify=self.broker.mode != "plan")
         if report.status != "blocked":
             self.briefs.append(TurnBrief(turn_no=n, instruction=turn.instruction, summary=report.summary))
@@ -621,7 +596,6 @@ class LiveSession(Session):
 
     async def wait_turn(self, prompt: asyncio.Future, stop: asyncio.Event, n: int
                         ) -> Literal["interrupt", "deadline"] | None:
-        """Until the prompt ends, an interrupt, or the soft deadline, whose clock stops while a person is asked."""
         assert self.broker
         stopping = asyncio.ensure_future(stop.wait())
         try:
@@ -639,8 +613,6 @@ class LiveSession(Session):
 
     async def end_prompt(self, prompt: asyncio.Future, n: int, stopped_by: str | None
                          ) -> tuple[PromptResult | None, str | None]:
-        """The prompt's result, or the exit tail of an agent that died. Stopping is session/cancel, then, after
-        CANCEL_GRACE_S, killing and respawning the agent: the session goes on either way."""
         assert self.driver and self.broker
         if stopped_by is not None:
             await self.driver.cancel()
@@ -683,12 +655,10 @@ class LiveSession(Session):
         return TurnOutcome("agent_failed", f"the agent stopped: {result.stop}", **common)
 
     async def pump_steers(self, n: int) -> None:
-        """Hand each accepted steer for turn n to the agent once its prompt runs. A taken steer is told as
-        user.message; one the agent refuses is missed, and the control plane says so."""
         assert self.driver
         while True:
             await self.driver.prompting.wait()
-            self.steer_wake.clear()  # before draining: a steer stashed while one is handed over wakes the next pass
+            self.steer_wake.clear()
             for steer in [s for s in self.stashed.values() if s.turn_no == n]:
                 del self.stashed[steer.steer_id]
                 self.steered.add(steer.steer_id)
@@ -756,7 +726,6 @@ async def attempt(cfg: Config) -> int:
         ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.link_key,
                         cfg.ingest_retry_s)
         redactor = Redactor()
-        # Both reach the agent's env or the runner's, and the live path publishes tool input and output.
         redactor.learn({GRANT_ENV: cfg.grant, LINK_KEY_ENV: cfg.link_key})
         link: Link | None = None
         try:

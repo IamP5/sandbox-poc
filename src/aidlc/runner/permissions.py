@@ -1,8 +1,3 @@
-"""Who answers what the live agent asks: the mode policy, the allow rules, or a person.
-
-The runner owns every pending request while it waits (the Future, the deadline, the policy). The control plane
-owns the person's answer row. Each request resolves exactly once, and only an asked one is ever announced.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -30,21 +25,17 @@ Emit = Callable[[EventType, dict, int | None], None]
 
 @dataclass(frozen=True)
 class AgentRequest:
-    """session/request_permission or elicitation/create, as the runner sees it."""
-
     kind: Literal["permission", "question"]
     title: str
     tool_kind: ToolKind | None = None
     tool_call_id: str | None = None
     options: tuple[RequestOption, ...] = ()
     question_schema: dict | None = None
-    rule_prefix: str | None = None  # the dialect's rule key for the tool call; None = no rule covers it
+    rule_prefix: str | None = None
 
 
 @dataclass(frozen=True)
 class Reply:
-    """What the agent hears back. `reason` is a deny's reason; the dialect decides how it reaches the agent."""
-
     outcome: Literal["selected", "cancelled", "accepted", "declined"]
     option_id: str | None = None
     values: dict | None = None
@@ -53,7 +44,6 @@ class Reply:
 
 CANCELLED = Reply("cancelled")
 
-# What runs without asking anyone, per mode. auto runs everything; plan changes nothing on its own.
 FREE: Mapping[Mode, frozenset[ToolKind]] = MappingProxyType({
     "ask": frozenset({"read", "search", "think"}),
     "edits": frozenset({"read", "search", "think", "edit"}),
@@ -64,8 +54,6 @@ Verdict = Literal["allow", "decline", "ask"]
 
 
 def verdict(mode: Mode, rules: Iterable[AllowRule], req: AgentRequest) -> Verdict:
-    """The policy, before any person. A question in auto is declined: batch has nobody to ask. Plan changes
-    nothing on its own, so no allow rule lets a change through there."""
     if req.kind == "question":
         return "decline" if mode == "auto" else "ask"
     if mode == "auto" or req.tool_kind in FREE[mode]:
@@ -80,8 +68,6 @@ def pick(options: Iterable[RequestOption], prefer: tuple[OptionKind, ...]) -> Re
     return next((by_kind[k] for k in prefer if k in by_kind), None)
 
 
-# Never the agent's own allow always: the agent would stop asking for that action class, and no later mode switch
-# could take it back. A person's allow always is the task's AllowRule, which the broker applies in every mode.
 ALLOW_ONCE: tuple[OptionKind, ...] = ("allow_once", "allow_always")
 REJECT: tuple[OptionKind, ...] = ("reject_once", "reject_always")
 
@@ -119,7 +105,7 @@ class Wait:
 class Denial:
     """A deny this turn's agent heard: Codex can only answer one by ending the turn."""
 
-    request_id: str | None  # None: the policy declined it before anyone was asked
+    request_id: str | None
     title: str
     by: ResolvedBy
     actor: str | None
@@ -135,11 +121,11 @@ class PermissionBroker:
     attempt_no: int
     mode: Mode
     emit: Emit
-    timeout_s: int | None = None  # LivePolicy.permission_timeout_s; None = what the turn has left when asked
+    timeout_s: int | None = None
     rules: tuple[AllowRule, ...] = ()
     open: dict[str, Pending] = field(default_factory=dict)
-    waits: dict[int, dict[str, Wait]] = field(default_factory=dict)  # per turn, for the turn's clock
-    denials: dict[int, Denial] = field(default_factory=dict)  # per turn, the latest
+    waits: dict[int, dict[str, Wait]] = field(default_factory=dict)
+    denials: dict[int, Denial] = field(default_factory=dict)
     _n: int = 0
 
     async def ask(self, turn_no: int, req: AgentRequest, turn_left_s: float) -> Reply:
@@ -164,7 +150,6 @@ class PermissionBroker:
         return await future
 
     def answer(self, a: Answer) -> None:
-        """A person's answer. A second one, or one for a request already resolved, changes nothing."""
         p = self.open.get(a.request_id)
         if p is None:
             return
@@ -200,7 +185,6 @@ class PermissionBroker:
         return any(p.turn_no == turn_no for p in self.open.values())
 
     def _release(self) -> None:
-        """A mode switch or a new rule re-runs the policy over what is still open."""
         for p in list(self.open.values()):
             if verdict(self.mode, self.rules, p.request) == "allow":
                 reply = allowed(p.request)

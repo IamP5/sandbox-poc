@@ -1,29 +1,3 @@
-"""The stub as an ACP v1 agent, for the live path: deterministic and keyless. stub_cli stays for the CLI path.
-
-It speaks the subset the real adapters do: initialize, session/new, session/load (replays its transcript, kept
-under --state-dir so a respawned stub can load it), session/prompt, session/cancel, session/set_mode,
-session/set_config_option (model) and _session/steering. Modes: auto, ask, edits, plan (plan describes the
-change and writes nothing). Each turn writes src/<slug>_t<turn>.py and a test, as stub_cli does, so the verify
-commands pass. The turn number comes from the prompt's _meta.aidlc.turn_no.
-
-Markers in the current instruction (history briefs never count):
-  (none)      a short reply, then the write; in gateway mode one gateway call per turn, as stub_cli
-  fail infra limit 401 rotate   stub_cli's meanings, as a session/prompt error or a rotated credential file
-  hang        never ends on its own; honours session/cancel
-  stuck       ignores session/cancel, to prove the runner's kill-and-respawn ladder
-  stream      a long reply in many chunks
-  slow        streams for about 30 s; honours session/cancel
-  ask         one permission request before the write: allowed writes both files, rejected writes none
-  ask2        one permission request per file
-  cancel      with ask or ask2, a rejected request ends the turn cancelled, as Codex's only reject option does
-  question    an elicitation; the answer is echoed in the reply
-  steer       waits for a steer before the write
-  secret      a Claude-shaped token split across two chunks
-  fsread      calls fs/read_text_file and reports the error code it got
-  nul         a reply and a tool output carrying NUL and a lone surrogate, which Postgres cannot store
-  env         shows its credential env vars (ENV_SHOWN), as a tool call's input and output and in its reply
-A steer during any turn is echoed in the stream ("steered: <text>") and appended to the module it writes.
-"""
 from __future__ import annotations
 
 import argparse
@@ -87,8 +61,6 @@ class StubAgent:
         self.next = 0
         self.state_dir = Path(args.state_dir) if args.state_dir else None
 
-    # ------------------------------------------------------------------ wire
-
     def send(self, obj: dict) -> None:
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
@@ -124,7 +96,7 @@ class StubAgent:
                 self.notified(method, params)
                 continue
             if method == "session/prompt" and (s := self.sessions.get(params.get("sessionId"))):
-                self.begin(s)  # before the next line is read, so a steer right behind the prompt finds the turn
+                self.begin(s)
             task = asyncio.create_task(self.serve(mid, method, params))
             tasks.add(task)
             task.add_done_callback(tasks.discard)
@@ -144,8 +116,6 @@ class StubAgent:
         s = self.sessions.get(params.get("sessionId"))
         if method == "session/cancel" and s is not None and not s.stuck:
             s.cancelled.set()
-
-    # ------------------------------------------------------------------ sessions
 
     def session(self, params: dict) -> Session:
         s = self.sessions.get(params.get("sessionId"))
@@ -215,8 +185,6 @@ class StubAgent:
         await self.say(s, f"steered: {text}\n", 1)
         return {}
 
-    # ------------------------------------------------------------------ the turn
-
     def begin(self, s: Session) -> None:
         s.active, s.stuck, s.steers = True, False, []
         s.cancelled.clear()
@@ -253,7 +221,6 @@ class StubAgent:
         await self.say_parts(s, [text[i:i + size] for i in range(0, len(text), size)], pause_s)
 
     async def say_parts(self, s: Session, parts: list[str], pause_s: float = 0.002) -> None:
-        """One message, in these chunks."""
         mid = str(uuid.uuid4())
         for part in parts:
             self.update(s, {"sessionUpdate": "agent_message_chunk", "messageId": mid,

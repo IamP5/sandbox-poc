@@ -1,5 +1,3 @@
-"""`aidlc acp` as an editor runs it: a subprocess speaking ACP v1 on stdio, driven by a small ACP client here,
-bridged to the real public API with a fake runner on the link."""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +8,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 
-from test_api import admin, api, bound, deps, gateway, new_task, rec  # noqa: F401 - fixtures
+from test_api import admin, api, bound, deps, gateway, new_task, rec  # noqa: F401
 from test_client_attach import DIFF, TOKEN, Runner, world
 from test_live_api import PERMISSION
 
@@ -20,14 +18,13 @@ pytest_plugins = ["test_cp_pg"]
 
 
 class Editor:
-    """The editor's end: requests out, notifications and the agent's requests in."""
 
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc = proc
         self.next = 0
         self.calls: dict[int, asyncio.Future] = {}
         self.updates: list[dict] = []
-        self.asked: list[dict] = []  # the agent's requests to us, unanswered first
+        self.asked: list[dict] = []
         self._new = asyncio.Event()
         self.reader = asyncio.create_task(self._read())
 
@@ -63,7 +60,6 @@ class Editor:
         self.proc.stdin.write(json.dumps(obj).encode() + b"\n")
 
     async def call(self, method: str, params: dict, timeout: float = 20) -> dict:
-        """The whole response: {"result": ...} or {"error": ...}."""
         self.next += 1
         future = asyncio.get_running_loop().create_future()
         self.calls[self.next] = future

@@ -47,8 +47,8 @@ CREATE TABLE task (
   cancel_requested_at timestamptz,        -- api, set once. Hard stop
   close_requested_at  timestamptz,        -- api, set once. Graceful
   resume_requested_at timestamptz,        -- api, the owner's latest resume: re-runs a blocked turn reported before it
-  settings            jsonb NOT NULL DEFAULT '{"mode": "auto"}',  -- api: LiveSettings the person wants, set at create
-  settings_rev        int   NOT NULL DEFAULT 0,  -- api: bumped by every settings change
+  settings            jsonb NOT NULL DEFAULT '{"mode": "auto"}',
+  settings_rev        int   NOT NULL DEFAULT 0,
   phase               text NOT NULL DEFAULT 'queued',  -- reconciler
   phase_reason        text NOT NULL DEFAULT '',
   terminal_at         timestamptz,
@@ -72,9 +72,9 @@ CREATE TABLE attempt (
   runner_seen_at      timestamptz,         -- ingest, every poll (heartbeat)
   signed_in           bool NOT NULL DEFAULT false,  -- ingest, subscription: the runner's report on every poll
   signed_in_changed_at timestamptz,        -- ingest, when signed_in last flipped
-  settings_applied_rev int NOT NULL DEFAULT -1,  -- ingest: GREATEST of the runner's session.settings{applied} revs
-  link_epoch          int  NOT NULL DEFAULT 0,  -- ingest: bumped by each runner link; an older link closes 4409
-  link_key_sha256     text,                -- reconciler, at StartRunner: the runner's link key, hashed; ingest checks it
+  settings_applied_rev int NOT NULL DEFAULT -1,
+  link_epoch          int  NOT NULL DEFAULT 0,
+  link_key_sha256     text,
   close_reason        text,                -- set once: user | idle | deadline | batch_done | signin_timeout
   closed_at           timestamptz,
   terminate_reason    text,                -- set once, before a hard delete
@@ -102,7 +102,7 @@ CREATE TABLE turn (
   instruction     text NOT NULL,
   actor           text NOT NULL,           -- "app" for turn 1, else the app's user id
   interrupt       bool NOT NULL DEFAULT false,  -- stop the running turn and run this one next
-  interrupt_requested_at timestamptz,      -- api, set once: a bare interrupt of this turn
+  interrupt_requested_at timestamptz,
   idempotency_key text NOT NULL,
   created_at      timestamptz NOT NULL DEFAULT now(),
   published_sha   text,                    -- reconciler, set once: commit for this turn's checkpoint
@@ -135,56 +135,48 @@ CREATE TABLE event (                      -- ingest, append-only
   UNIQUE (task_id, attempt_no, seq)       -- ON CONFLICT DO NOTHING: batch retries are free
 );
 
--- Live sessions ------------------------------------------------------------------------------------------
-
--- A message for the running turn. Not a turn: it lands in that turn's commit. Delivery is per attempt, because
--- a re-run of the turn in a later attempt is a cold agent that never heard it.
-CREATE TABLE steer (                       -- api INSERT, ingest UPDATE delivered_*
+CREATE TABLE steer (
   task_id           text NOT NULL,
-  steer_id          text NOT NULL,         -- the command id
-  turn_no           int  NOT NULL,         -- running when accepted; delivered only while it runs
+  steer_id          text NOT NULL,
+  turn_no           int  NOT NULL,
   text              text NOT NULL,
   actor             text NOT NULL,
   created_at        timestamptz NOT NULL DEFAULT now(),
   delivered_at      timestamptz,
-  delivered_attempt int,                   -- the newest attempt it reached
+  delivered_attempt int,
   PRIMARY KEY (task_id, steer_id),
   FOREIGN KEY (task_id, turn_no) REFERENCES turn
 );
 
--- What the agent waits on a person for: a projection of request.opened / request.resolved, written in the same
--- transaction as those event rows. Pending, answered and expired are derived (domain.request_fate), never stored.
-CREATE TABLE permission_request (          -- ingest
+CREATE TABLE permission_request (
   task_id         text NOT NULL,
-  request_id      text NOT NULL,           -- runner-minted, unique within the task
+  request_id      text NOT NULL,
   attempt_no      int  NOT NULL,
   turn_no         int  NOT NULL,
   kind            text NOT NULL CHECK (kind IN ('permission', 'question')),
   title           text NOT NULL,
   tool_call_id    text,
-  tool_kind       text,                    -- with rule_prefix, what an "allow always" answer remembers
+  tool_kind       text,
   rule_prefix     text,
   options         jsonb NOT NULL DEFAULT '[]',
   question_schema jsonb,
-  opened_at       timestamptz NOT NULL,    -- ingest's clock, like turn_run.started_at
-  deadline        timestamptz,             -- the runner denies it by itself here
-  resolved_at     timestamptz,             -- set once
-  resolution      jsonb,                   -- RequestResolved: outcome, by, answer_id, actor
+  opened_at       timestamptz NOT NULL,
+  deadline        timestamptz,
+  resolved_at     timestamptz,
+  resolution      jsonb,
   PRIMARY KEY (task_id, request_id),
   FOREIGN KEY (task_id, attempt_no) REFERENCES attempt
 );
 CREATE INDEX permission_request_open ON permission_request (task_id) WHERE resolved_at IS NULL;
 
--- A person's answer. The request is the key, so of two tabs answering at once the first insert wins and the
--- second gets already_answered. The runner decides the outcome; this row is the person's intent.
-CREATE TABLE permission_answer (           -- api, append-only
+CREATE TABLE permission_answer (
   task_id    text NOT NULL,
   request_id text NOT NULL,
   attempt_no int  NOT NULL,
-  answer_id  text NOT NULL,                -- the command id
+  answer_id  text NOT NULL,
   decision   text NOT NULL CHECK (decision IN ('allow_once', 'allow_always', 'deny', 'answer')),
-  option_id  text,                         -- the agent's option the API picked
-  answer_values jsonb,                     -- a question's values, typed by a person and not redacted
+  option_id  text,
+  answer_values jsonb,
   reason     text NOT NULL DEFAULT '',
   actor      text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -193,34 +185,29 @@ CREATE TABLE permission_answer (           -- api, append-only
   FOREIGN KEY (task_id, request_id) REFERENCES permission_request
 );
 
--- A person's "allow always", kept for the task so a retried attempt does not ask again.
-CREATE TABLE allow_rule (                  -- api, append-only
+CREATE TABLE allow_rule (
   task_id      text NOT NULL REFERENCES task,
   tool_kind    text NOT NULL,
   title_prefix text NOT NULL,
-  answer_id    text NOT NULL,              -- the answer that made it
+  answer_id    text NOT NULL,
   actor        text NOT NULL,
   created_at   timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (task_id, tool_kind, title_prefix)
 );
 
--- One person drives a task at a time. Per person, not per socket: the driver's own tabs and local clients share
--- it. Control of the terminal follows it (attach reads it); terminal_lease stays per PTY connection.
-CREATE TABLE driver_lease (                -- api
+CREATE TABLE driver_lease (
   task_id     text PRIMARY KEY REFERENCES task,
   actor       text NOT NULL,
   lease_until timestamptz NOT NULL
 );
 
--- Every command a person sent, accepted or refused: the idempotency receipt and the audit. A command's text is in
--- turn or steer, not repeated here.
-CREATE TABLE live_command (                -- api, append-only
+CREATE TABLE live_command (
   task_id     text NOT NULL REFERENCES task,
-  command_id  text NOT NULL,               -- client ULID
+  command_id  text NOT NULL,
   actor       text NOT NULL,
-  client_id   text,                        -- which tab or local client
-  kind        text NOT NULL,               -- send | answer | interrupt | configure | take_control | release
-  receipt     jsonb NOT NULL,              -- Receipt, returned verbatim on a resend
+  client_id   text,
+  kind        text NOT NULL,
+  receipt     jsonb NOT NULL,
   received_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (task_id, command_id)
 );
@@ -238,7 +225,7 @@ CREATE TABLE attach_ticket (               -- api INSERT, attach UPDATE used_at.
   used_at       timestamptz
 );
 
-CREATE TABLE live_ticket (                 -- api INSERT, api UPDATE used_at. Single use, 60 s, hash only
+CREATE TABLE live_ticket (
   ticket_sha256 text PRIMARY KEY,
   task_id       text NOT NULL REFERENCES task,
   tenant_id     text NOT NULL,

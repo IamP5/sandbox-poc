@@ -101,12 +101,6 @@ def canned_response_stream(model: str) -> list[bytes]:
     return [f"event: {e['type']}\ndata: {json.dumps({**e, 'sequence_number': n})}\n\n".encode() for n, e in enumerate(events)]
 
 
-# --------------------------------------------------------------------------- canned tool calls
-# A keyless cluster cannot show a real agent asking permission unless the model asks for a tool. When the last user
-# message carries CANNED_TOOL_MARKER, the canned answer is one call of the agent's own shell tool running
-# CANNED_COMMAND; the turn's next request carries the tool's result and gets the canned text.
-
-
 def _text_of(content: object) -> str:
     if isinstance(content, str):
         return content
@@ -117,7 +111,6 @@ def _text_of(content: object) -> str:
 
 
 def _shell_args(schema: object) -> dict | None:
-    """Arguments for a tool whose schema takes a command, or None when it does not take one."""
     props = (schema or {}).get("properties") or {} if isinstance(schema, dict) else {}
     key = next((k for k in ("command", "cmd") if k in props), None)
     if key is None:
@@ -133,8 +126,6 @@ def _shell_args(schema: object) -> dict | None:
 
 
 def canned_tool_use(req: dict) -> tuple[str, dict] | None:
-    """Anthropic Messages: (tool name, input) when the last message asks for the canned shell call."""
-    # Claude Code appends a system-role message after the turn's user message.
     messages = [m for m in req.get("messages") or [] if isinstance(m, dict) and m.get("role") != "system"]
     last = messages[-1] if messages else {}
     if last.get("role") != "user" or CANNED_TOOL_MARKER not in _text_of(last.get("content")):
@@ -148,7 +139,6 @@ def canned_tool_use(req: dict) -> tuple[str, dict] | None:
 
 
 def canned_function_call(req: dict) -> tuple[str, dict] | None:
-    """OpenAI Responses: (function name, arguments) when the last input item asks for the canned shell call."""
     items = req.get("input") or []
     last = items[-1] if isinstance(items, list) and items else {}
     if not isinstance(last, dict) or last.get("role") != "user" or CANNED_TOOL_MARKER not in _text_of(last.get("content")):

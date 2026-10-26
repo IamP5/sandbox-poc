@@ -1,4 +1,3 @@
-"""Test kit for the live paths: serve an ASGI app on a real socket, and a runner's side of the link."""
 from __future__ import annotations
 
 import asyncio
@@ -22,8 +21,6 @@ class _Server(uvicorn.Server):
 
 @asynccontextmanager
 async def serving(app) -> AsyncIterator[str]:
-    """Serve `app` on a free localhost port for the block; yields its ws:// base URL. WebSockets need a real
-    server: httpx's ASGI transport speaks only HTTP."""
     server = _Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off",
                                     timeout_graceful_shutdown=1))
     task = asyncio.create_task(server.serve())
@@ -44,7 +41,6 @@ def event(seq: int, type_: str, turn_no: int | None = 1, **data) -> RunnerEvent:
 
 
 class LinkRunner:
-    """The runner's end of one link, stepped by the test. Opens with Hello, like the real runner."""
 
     def __init__(self, ws) -> None:
         self.ws = ws
@@ -52,7 +48,6 @@ class LinkRunner:
     @classmethod
     async def connect(cls, url: str, credentials: dict[str, str], *, current: int | None = None,
                       ready: bool = True, signed_in: bool | None = None) -> LinkRunner:
-        """`credentials` are what the runner sends on every ingest call: the grant and LINK_KEY_HEADER."""
         ws = await websockets.connect(url, additional_headers=credentials, open_timeout=5)
         runner = cls(ws)
         await runner.send(Hello(current=current, ready=ready, signed_in=signed_in))
@@ -65,7 +60,6 @@ class LinkRunner:
         return json.loads(await asyncio.wait_for(self.ws.recv(), timeout))
 
     async def directives(self, timeout: float = 5.0) -> DirectiveSet:
-        """The next Directives frame; Acks in between are skipped."""
         while (f := await self.frame(timeout))["type"] != "directives":
             pass
         return DirectiveSet.model_validate(f["set"])
@@ -78,20 +72,17 @@ class LinkRunner:
         return frames
 
     async def state(self, current: int | None, ready: bool = True, signed_in: bool | None = None) -> DirectiveSet:
-        """Say what it runs and get the whole desired state back: ingest answers every LinkState."""
         await self.drain()
         await self.send(LinkState(current=current, ready=ready, signed_in=signed_in))
         return await self.directives()
 
     async def events(self, *events: RunnerEvent) -> int:
-        """Send one batch and wait for its Ack."""
         await self.send(Events(events=events))
         while (f := await self.frame())["type"] != "ack":
             pass
         return f["upto_seq"]
 
     async def closed(self, timeout: float = 5.0) -> int:
-        """Wait for ingest to close the link; its close code."""
         with contextlib.suppress(websockets.ConnectionClosed):
             while True:
                 await asyncio.wait_for(self.ws.recv(), timeout)
@@ -102,7 +93,6 @@ class LinkRunner:
 
 
 async def upgrade_status(url: str, headers: dict[str, str]) -> int:
-    """The HTTP status a refused upgrade answered."""
     try:
         ws = await websockets.connect(url, additional_headers=headers, open_timeout=5)
     except websockets.InvalidStatus as exc:

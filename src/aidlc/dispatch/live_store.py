@@ -1,8 +1,3 @@
-"""ApiStore's live-session SQL, as role aidlc_api like the rest of ApiStore: a person's commands (submit) and the
-driver lease, the session snapshot, live tickets, and ingest's side of the runner link (the link key, link_epoch,
-the heartbeat, the DirectiveSet hand-out, deltas and event batches with their projection). The rules they apply are
-in live_domain.py.
-"""
 from __future__ import annotations
 
 import hmac
@@ -71,33 +66,23 @@ from aidlc.live_protocol import AnswerRequest, Command, Receipt
 
 @dataclass(frozen=True)
 class SessionRows:
-    """What a live client's snapshot is built from, read in one repeatable-read transaction as of high_water."""
-
     task: TaskRecord
     settings: LiveSettings
     settings_rev: int
-    settings_applied_rev: int  # the latest attempt's; -1 before it applied any
-    live_attempt: int | None  # the latest attempt, while it has no outcome
+    settings_applied_rev: int
+    live_attempt: int | None
     running_turn: int | None
-    requests: tuple[PermissionRequestRow, ...]  # the live attempt's open ones, the latest finished attempt's expired ones
-    answers: tuple[PermissionAnswerRow, ...]  # for those
-    steers: tuple[SteerRow, ...]  # the undelivered ones
+    requests: tuple[PermissionRequestRow, ...]
+    answers: tuple[PermissionAnswerRow, ...]
+    steers: tuple[SteerRow, ...]
     runs: tuple[TurnRunRow, ...]
     driver: DriverLease | None
     high_water: int
 
 
 class LiveStore(ApiStore):
-    """dispatch-api's store: ApiStore and the live session's SQL."""
-
     async def submit(self, tenant_id: str, task_id: str, actor: Actor, client_id: str | None, command_id: str,
                      cmd: Command, now: datetime) -> Receipt:
-        """The one path for a person's command, from the client socket, POST /commands and POST /turns.
-
-        Under the task row lock, the same lock ReconcilerStore.request_close takes: a command id resent by the person
-        who sent it returns its stored receipt and writes nothing, and anyone else's is refused id_taken. Otherwise
-        load the CommandContext, run plan_command, apply its effects in order, and store the receipt, accepted or
-        refused, as the audit. Raises UnknownTask."""
         async with self.pool.acquire() as conn, conn.transaction():
             task = await conn.fetchrow(
                 """SELECT spec, phase, cancel_requested_at, close_requested_at, settings, settings_rev FROM task
@@ -135,7 +120,6 @@ class LiveStore(ApiStore):
         return DriverLease(row["actor"], row["lease_until"]) if row else None
 
     async def renew_driver(self, task_id: str, actor: str) -> None:
-        """A live socket of the holder keeps the lease; it never takes a free one, only a command does."""
         await self.pool.execute(
             """UPDATE driver_lease SET lease_until = now() + $3::interval
                WHERE task_id = $1 AND actor = $2 AND lease_until > now()""",
@@ -143,7 +127,6 @@ class LiveStore(ApiStore):
         )
 
     async def create_live_ticket(self, task_id: str, tenant_id: str, actor: str) -> str:
-        """Single use, 60 s, stored hashed, like a terminal ticket. A browser sends it as its socket's first frame."""
         ticket = secrets.token_urlsafe(32)
         await self.pool.execute(
             """INSERT INTO live_ticket (ticket_sha256, task_id, tenant_id, actor, expires_at)
@@ -153,7 +136,6 @@ class LiveStore(ApiStore):
         return ticket
 
     async def redeem_live_ticket(self, ticket: str, task_id: str) -> tuple[str, str] | None:
-        """(tenant_id, actor). The first redemption wins; an expired, reused or other task's ticket gets None."""
         row = await self.pool.fetchrow(
             """UPDATE live_ticket SET used_at = now()
                WHERE ticket_sha256 = $1 AND task_id = $2 AND used_at IS NULL AND expires_at > now()
@@ -206,16 +188,12 @@ class LiveStore(ApiStore):
         )
 
     async def link_key_matches(self, task_id: str, attempt_no: int, presented: str) -> bool:
-        """The runner's link key, checked against the hash the reconciler stored at StartRunner, in constant time.
-        False for an attempt that has none."""
         stored = await self.pool.fetchval(
             "SELECT link_key_sha256 FROM attempt WHERE task_id = $1 AND attempt_no = $2", task_id, attempt_no
         )
         return stored is not None and hmac.compare_digest(link_key_sha256(presented), stored)
 
     async def open_link(self, task_id: str, attempt_no: int) -> int:
-        """A runner link connected: it takes the attempt's next epoch. The NOTIFY wakes an older link of the same
-        attempt on any replica, which sees the epoch move on and closes itself."""
         row = await self.pool.fetchrow(
             """WITH u AS (
                  UPDATE attempt SET link_epoch = link_epoch + 1 WHERE task_id = $1 AND attempt_no = $2
@@ -228,8 +206,6 @@ class LiveStore(ApiStore):
         return row["link_epoch"]
 
     async def record_link(self, task_id: str, attempt_no: int, ready: bool, signed_in: bool | None) -> None:
-        """What the runner said in Hello or LinkState, and a heartbeat: runner_seen_at, runner_ready_at once,
-        signed_in (None = it did not say) with the time it last flipped."""
         row = await self.pool.fetchrow(
             """UPDATE attempt SET runner_seen_at = now(),
                  runner_ready_at = CASE WHEN $3 AND runner_ready_at IS NULL THEN now() ELSE runner_ready_at END,
@@ -242,21 +218,16 @@ class LiveStore(ApiStore):
         )
         if row is None:
             raise UnknownTask(task_id)
-        if row["runner_seen_at"] in (row["runner_ready_at"], row["signed_in_changed_at"]):  # changed just now
+        if row["runner_seen_at"] in (row["runner_ready_at"], row["signed_in_changed_at"]):
             await self.pool.execute("SELECT pg_notify('task_changed', $1)", task_id)
 
     async def touch_link(self, task_id: str, attempt_no: int) -> None:
-        """The heartbeat while a link stays up."""
         await self.pool.execute(
             "UPDATE attempt SET runner_seen_at = now() WHERE task_id = $1 AND attempt_no = $2", task_id, attempt_no
         )
 
     async def link_directives(self, task_id: str, attempt_no: int, epoch: int, current: int | None,
                               now: datetime) -> DirectiveSet:
-        """The attempt's whole desired state for the link holding `epoch`, with its hand-out recorded. Raises
-        AttemptGone when the attempt is no longer live and LinkSuperseded when a newer link took over. Handing a
-        blocked turn out again resets its row by compare-and-set on the blocked report; losing that race means
-        another link handed it out, so recompute against the winner's row."""
         async with self.pool.acquire() as conn:
             while True:
                 async with conn.transaction():
@@ -295,13 +266,9 @@ class LiveStore(ApiStore):
                     return dset
 
     async def publish_delta(self, task_id: str, attempt_no: int, frame: str) -> None:
-        """A Delta never becomes a row: it rides one NOTIFY to every replica's client sockets."""
         await self.pool.execute("SELECT pg_notify('task_live', $1)", f"{task_id} {attempt_no} {frame}")
 
     async def append_events(self, task_id: str, attempt_no: int, events: Sequence[EventRow]) -> int:
-        """Insert the rows, duplicates by seq ignored, and apply the rows they project into (EventRow.effects) in
-        the same transaction. Every effect is a conditional write, so a replayed batch changes nothing. Returns how
-        many events were new."""
         async with self.pool.acquire() as conn, conn.transaction():
             run_id = await conn.fetchval("SELECT run_id FROM task WHERE id = $1", task_id)
             if run_id is None:
@@ -359,8 +326,6 @@ async def _command_context(conn: asyncpg.Connection, task_id: str, task: asyncpg
 
 
 async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor: str, effect: Effect) -> int | None:
-    """One planned Effect as SQL. Returns the turn it concerns, for the receipt. The command id is the steer's and
-    the answer's id, and, prefixed cmd:, the new turn's idempotency key, which cannot then meet turn 1's turn-1."""
     match effect:
         case SetLease(actor=holder, until=until, changed_hands=changed_hands):
             await conn.execute(
@@ -417,7 +382,6 @@ async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor:
 
 
 async def _project(conn: asyncpg.Connection, task_id: str, attempt_no: int, effect: RowEffect) -> bool:
-    """One RowEffect as the conditional write its docstring names. True when a row changed."""
     match effect:
         case OpenRequest(row=r):
             changed = await conn.fetchval(
@@ -451,8 +415,6 @@ async def _project(conn: asyncpg.Connection, task_id: str, attempt_no: int, effe
 
 
 async def _attempt_view(conn: asyncpg.Connection, task_id: str, attempt: AttemptRow) -> AttemptView:
-    """Everything directives_for reads, inside the caller's transaction. Requests and answers are this attempt's;
-    allow rules and steers are the task's."""
     n = attempt.ref.attempt_no
     task = await conn.fetchrow("SELECT spec, resume_requested_at, settings, settings_rev FROM task WHERE id = $1", task_id)
     turns = await conn.fetch("SELECT * FROM turn WHERE task_id = $1 ORDER BY turn_no", task_id)

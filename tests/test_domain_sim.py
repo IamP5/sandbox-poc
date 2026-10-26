@@ -1,18 +1,3 @@
-"""Random crash histories against `decide` and `directives_for`, with a model of the world they drive.
-
-Each tick the reconciler may crash after any action, and a sandbox create may land while its response is
-lost (so a later claim makes a duplicate). The fake runner pulls directives exactly as ingest serves them.
-Checks: one live attempt per task, grants only for bound sandboxes, no stray outlives the session, and
-every history converges to the right terminal phase with every checkpoint published in order.
-
-Live histories add people and the link: a turn marked [stub:ask] blocks its agent on a permission prompt,
-two people answer, steer, interrupt, switch modes and pass the driver lease through `plan_command`, and the
-runner's link drops events and acks, so ingest replays batches and the runner sees directive sets again.
-
-Subscription histories add the owner and the vendor: a turn marked [stub:limit] or [stub:401] ends blocked,
-a 401 also signs the runner out, and the owner signs in again and resumes. A fleet of tasks on one rotating
-seat goes through the reconciler's own admission.
-"""
 from __future__ import annotations
 
 import random
@@ -109,19 +94,18 @@ OWNER = "u-17"
 OWNER_ACCOUNT = ("acct-FAKE-u-17", None, None)
 SUB = AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION)  # rotating, one live attempt per seat
 ALICE, BOB = Actor("alice"), Actor("bob")
-ASK_TITLE = "Run `npm test`"  # what a [stub:ask] turn asks to do; an allow-always answer remembers "Run `npm"
+ASK_TITLE = "Run `npm test`"
 
 
 @dataclass
 class FakeRunner:
-    """One runner daemon's live state. It keys every directive item by its identity, like the real one."""
 
     turn: int | None = None
     mode: str = "auto"
     applied_rev: int = -1
     rules: tuple[AllowRule, ...] = ()
     asked: set[int] = field(default_factory=set)
-    open: dict[str, datetime] = field(default_factory=dict)  # request_id -> when it denies by itself
+    open: dict[str, datetime] = field(default_factory=dict)
     resolved: set[str] = field(default_factory=set)
     steered: set[str] = field(default_factory=set)
     seq: int = 0
@@ -159,8 +143,7 @@ class World:
         self.sandboxes: dict[str, SandboxObservation] = {}
         self.visible_at: dict[str, datetime] = {}  # the server's list lags a create by up to one tick
         self.granted: set[str] = set()
-        self.runner: dict[str, FakeRunner] = {}  # sandbox_id -> its daemon
-        # live rows, each with the one writer the schema gives it: commands (API) or ingest_rows (ingest)
+        self.runner: dict[str, FakeRunner] = {}
         self.live = live
         self.answer_p = answer_p
         self.interrupts = interrupts
@@ -298,7 +281,7 @@ class World:
             dset, handed = directives_for(self.view(a), rn.turn, now=self.now)
             if self.live:
                 self.apply_set(rn, dset)
-                if self.rng.random() < 0.2:  # the link reconnected and pushed the same set again
+                if self.rng.random() < 0.2:
                     assert self.apply_set(rn, dset) == 0, "a resent directive set did something"
             if rn.turn is not None:
                 self.progress(a, rn, dset)
@@ -332,7 +315,6 @@ class World:
                 raise AssertionError("an interrupt for a turn nobody runs")
 
     def progress(self, a: AttemptRow, rn: FakeRunner, dset: DirectiveSet) -> None:
-        """One poll of a running turn: finish it, or, live, ask a person first and wait for the answer."""
         no = rn.turn
         if self.live and dset.turn == Interrupt(turn_no=no):
             return self.end_turn(a, rn, TurnReport(turn_no=no, status="interrupted", base_sha="b", patch=f"i{no}"))
@@ -354,7 +336,7 @@ class World:
             if self.now >= deadline:
                 self.resolve(rn, rid, {"outcome": "denied", "option_id": "n", "by": "timeout"})
         if rn.open:
-            return None  # the agent waits on a person
+            return None
         return self.end_turn(a, rn, self._outcome(no))
 
     def end_turn(self, a: AttemptRow, rn: FakeRunner, report: TurnReport) -> None:
@@ -364,14 +346,13 @@ class World:
         rn.turn = None
 
     def apply_set(self, rn: FakeRunner, dset: DirectiveSet) -> int:
-        """Apply the live items of one pushed set. Returns how many events that emitted."""
         before = rn.seq
         assert dset.settings.rev >= rn.applied_rev, "the desired settings rev went back"
         if dset.settings.rev > rn.applied_rev:
             rn.applied_rev, rn.mode = dset.settings.rev, dset.settings.settings.mode
             self.emit(rn, "session.settings", {"rev": rn.applied_rev, "settings": dset.settings.settings.model_dump(),
                                                "applied": True}, rn.turn)
-            if rn.mode == "auto":  # the policy runs again over what is open, and auto asks nobody
+            if rn.mode == "auto":
                 for rid in list(rn.open):
                     self.resolve(rn, rid, {"outcome": "allowed", "option_id": "yy", "by": "policy"})
         rn.rules = dset.rules
@@ -401,8 +382,6 @@ class World:
         rn.seq += 1
 
     def ingest(self, a: AttemptRow, rn: FakeRunner) -> None:
-        """The link up: a batch commits with its projection, or the link is down and the runner keeps its buffer.
-        A lost ack makes the runner send the same batch again, which must project to nothing new."""
         if not rn.unacked or self.rng.random() < 0.15:
             return
         n = a.ref.attempt_no
@@ -422,14 +401,12 @@ class World:
         if self.rng.random() < 0.7:
             rn.unacked = []
 
-    # ---------------------------------------------------------------- people, through plan_command
 
     def live_attempt(self) -> AttemptRow | None:
         latest = self.attempts[-1] if self.attempts else None
         return latest if latest is not None and latest.outcome is None else None
 
     def command(self, actor: Actor, cmd: Command):
-        """POST /commands: plan under the row lock, then apply every effect in one transaction."""
         live = self.live_attempt()
         snap = self.snapshot()
         running = outstanding_run(snap) if live else None
@@ -615,8 +592,6 @@ def test_every_crash_history_converges(seed, interactive, follow_ups, lose, cras
        lose=st.one_of(st.none(), st.integers(2, 25)), crash_p=st.sampled_from([0.0, 0.1, 0.3]),
        answer_p=st.sampled_from([0.0, 0.4]), interrupts=st.booleans())
 def test_live_histories_converge(seed, interactive, follow_ups, lose, crash_p, answer_p, interrupts):
-    """answer_p 0 is a person who closed the laptop: every prompt waits out its 120 s, twice the turn's own budget,
-    so these histories converge only because waiting on a person stops the turn clock."""
     w = World(random.Random(seed), interactive, follow_ups, lose, markers=("[stub:ask]",), live=True,
               limits=Limits(turn_timeout_s=60, idle_timeout_s=60, session_timeout_s=3600), permission_timeout_s=120,
               answer_p=answer_p, interrupts=interrupts)

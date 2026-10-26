@@ -1,10 +1,3 @@
-"""The live agent: one long-lived ACP v1 agent process per attempt, and the runner as its client.
-
-JSON-RPC 2.0, newline-delimited, over the child's stdio. The runner advertises no fs and no terminal (every agent
-runs its tools against the pod's own disk), answers session/request_permission and elicitation/create through
-its PermissionBroker, and turns session/update into canonical updates. No ACP shape leaves this module; what
-differs per vendor is its `Dialect`.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -45,7 +38,7 @@ log = logging.getLogger("aidlc.runner")
 
 PROTOCOL_VERSION = 1
 INIT_TIMEOUT_S = 60.0
-AGENT_RPC_TIMEOUT_S = 30.0  # session, mode, model and steer calls; an agent that cannot answer one is restarted
+AGENT_RPC_TIMEOUT_S = 30.0
 METHOD_NOT_FOUND = -32601
 INTERNAL_ERROR = -32603
 MAX_DIFF_SIDE = 64 * 1024
@@ -92,16 +85,12 @@ class RpcError(Exception):
 
     @property
     def status(self) -> int | None:
-        """The vendor's HTTP status, where the agent puts one in the error's data."""
         status = self.data.get("api_error_status") if isinstance(self.data, dict) else None
         return status if isinstance(status, int) else None
 
 
 class AgentExited(Exception):
-    """The agent process ended; the message is its stderr tail."""
-
-
-# --------------------------------------------------------------------------- what the driver hands the runner
+    ...
 
 
 @dataclass(frozen=True)
@@ -113,7 +102,7 @@ class TextChunk:
 
 @dataclass(frozen=True)
 class ToolUpdate:
-    call: AgentToolCall  # the whole entity, merged from tool_call and tool_call_update
+    call: AgentToolCall
 
 
 @dataclass(frozen=True)
@@ -129,20 +118,18 @@ class UsageUpdate:
 AgentUpdate = TextChunk | ToolUpdate | PlanUpdate | UsageUpdate
 OnUpdate = Callable[[AgentUpdate], None]
 OnRequest = Callable[[AgentRequest], Awaitable[Reply]]
-Learn = Callable[[Mapping[str, str]], None]  # the redactor's: a secret the runner now holds
+Learn = Callable[[Mapping[str, str]], None]
 
 
 @dataclass(frozen=True)
 class Answered:
-    """A request's result, and what to do once the agent has it: a follow-up the agent must hear after the answer."""
-
     result: dict
     then: Callable[[], Awaitable[object]]
 
 
 @dataclass(frozen=True)
 class PromptResult:
-    stop: str | None = None  # ACP stopReason: end_turn, cancelled, max_tokens, max_turn_requests, refusal
+    stop: str | None = None
     error: RpcError | None = None
 
 
@@ -152,9 +139,6 @@ class Applied:
     reason: str = ""
     available_modes: tuple[Mode, ...] = ()
     available_models: tuple[str, ...] = ()
-
-
-# --------------------------------------------------------------------------- JSON-RPC over stdio
 
 
 class Rpc:
@@ -171,7 +155,6 @@ class Rpc:
         self._reader = asyncio.create_task(self._read())
 
     async def request(self, method: str, params: dict) -> asyncio.Future:
-        """Write the call and return the Future of its answer."""
         self._next += 1
         future = asyncio.get_running_loop().create_future()
         self._calls[self._next] = future
@@ -236,7 +219,7 @@ class Rpc:
         elif isinstance(method, str):
             try:
                 self._on_notify(method, msg.get("params") or {})
-            except Exception:  # one update the runner cannot read must not end the session
+            except Exception:
                 log.exception("dropping a %s the runner could not read", method)
         elif (future := self._calls.pop(mid, None)) is not None and not future.done():
             if (err := msg.get("error")) is not None:
@@ -256,16 +239,13 @@ class Rpc:
             reply = {"jsonrpc": "2.0", "id": mid, "result": result}
         except RpcError as exc:
             reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}}
-        except Exception:  # the agent waits on this answer, so it gets one
+        except Exception:
             log.exception("answering %s failed", method)
             reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": INTERNAL_ERROR, "message": "the client failed"}}
         with contextlib.suppress(AgentExited):
             await self._write(reply)
             if then is not None:
                 await then()
-
-
-# --------------------------------------------------------------------------- the driver
 
 
 def _no_session(exc: RpcError | TimeoutError) -> AgentInfra:
@@ -284,7 +264,7 @@ def _tool_content(block: object) -> DiffContent | TextContent | None:
     inner = block.get("content") if block.get("type") == "content" else None
     if isinstance(inner, dict) and inner.get("type") == "text":
         return TextContent(text=str(inner.get("text", ""))[:16_000])
-    return None  # terminal content: we advertise no terminal
+    return None
 
 
 def _options(raw: object) -> tuple[RequestOption, ...]:
@@ -293,9 +273,6 @@ def _options(raw: object) -> tuple[RequestOption, ...]:
 
 
 class AcpDriver:
-    """One agent session for one attempt. The runner serializes calls, except cancel and steer, which may come
-    while a prompt is in flight."""
-
     def __init__(self, dialect: Dialect, ctx: SessionContext, on_update: OnUpdate, on_request: OnRequest, *,
                  learn: Learn) -> None:
         self.dialect = dialect
@@ -303,7 +280,7 @@ class AcpDriver:
         self._learn = learn
         self.session_id: str | None = None
         self.settings: LiveSettings | None = None
-        self.prompting = asyncio.Event()  # the prompt request is written and not yet answered
+        self.prompting = asyncio.Event()
         self._on_update = on_update
         self._on_request = on_request
         self._proc: asyncio.subprocess.Process | None = None
@@ -312,8 +289,8 @@ class AcpDriver:
         self._stderr_task: asyncio.Task | None = None
         self._loads = False
         self._loading = False
-        self._modes: tuple[str, ...] = ()  # native mode ids the agent offers
-        self._config: dict[str, dict] = {}  # its config options, by id
+        self._modes: tuple[str, ...] = ()
+        self._config: dict[str, dict] = {}
         self._tools: dict[str, AgentToolCall] = {}
 
     @property
@@ -324,7 +301,6 @@ class AcpDriver:
         return "".join(self._stderr)
 
     async def start(self, settings: LiveSettings) -> Applied:
-        """Spawn, initialize, session/new, apply settings. Raises AgentInfra when the agent cannot start."""
         if self.ctx.subscription is None:
             await wait_for_gateway(self.ctx.gateway, self.ctx.gateway_wait_s)
         await self._spawn()
@@ -335,8 +311,6 @@ class AcpDriver:
             raise _no_session(exc) from None
 
     async def restart(self) -> bool:
-        """Kill and respawn the agent and continue its session. True = the ACP session was loaded back. Raises
-        AgentInfra, as start does, when the new process cannot start a session."""
         await self._kill()
         await self._spawn()
         try:
@@ -353,7 +327,6 @@ class AcpDriver:
         return reloaded
 
     async def prompt(self, text: str, turn_no: int) -> PromptResult:
-        """session/prompt, which spans the turn. Raises AgentExited when the process dies first."""
         rpc = self._live_rpc()
         self._tools.clear()
         params = {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}],
@@ -369,7 +342,6 @@ class AcpDriver:
         return PromptResult(stop=str((result or {}).get("stopReason", "end_turn")))
 
     async def steer(self, text: str) -> bool:
-        """The dialect's steering method into the running prompt. False = not taken (no turn runs)."""
         if self.dialect.steer_method is None or not self.prompting.is_set() or self._rpc is None:
             return False
         try:
@@ -386,8 +358,6 @@ class AcpDriver:
                 await self._rpc.notify("session/cancel", {"sessionId": self.session_id})
 
     async def configure(self, settings: LiveSettings) -> Applied:
-        """Mode, then model. A refusal while a prompt runs raises RpcError, so the caller can retry after it. An
-        agent that leaves a call unanswered for AGENT_RPC_TIMEOUT_S raises TimeoutError."""
         rpc = self._live_rpc()
         self.settings = settings
         d, reasons = self.dialect, []
@@ -434,8 +404,6 @@ class AcpDriver:
                 pass
         await self._kill()
 
-    # ------------------------------------------------------------------ process and session
-
     def _live_rpc(self) -> Rpc:
         if self._rpc is None or not self.alive:
             raise AgentExited(self.stderr_tail())
@@ -446,7 +414,7 @@ class AcpDriver:
         if shutil.which(argv[0], path=self.ctx.path) is None:
             raise AgentInfra(f"agent not found: {argv[0]}")
         fetched = await self.dialect.prepare(self.ctx) if self.dialect.prepare else {}
-        self._learn(fetched)  # a fetched value is a key (Kiro's), and the agent may print its env
+        self._learn(fetched)
         env = {"PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang, **self.dialect.env(self.ctx),
                **fetched, **self.ctx.seat_env}
         try:
@@ -495,7 +463,6 @@ class AcpDriver:
         self._read_session(res)
 
     async def _load(self) -> bool:
-        """session/load. Its replay of the transcript is not news, so updates are dropped while it runs."""
         self._loading = True
         try:
             res = await self._live_rpc().call("session/load", {"sessionId": self.session_id,
@@ -528,14 +495,12 @@ class AcpDriver:
                                                            "value": value}, timeout=AGENT_RPC_TIMEOUT_S)
         self._read_options((res or {}).get("configOptions"))
 
-    # ------------------------------------------------------------------ agent -> client
-
     async def _serve(self, method: str, params: dict) -> dict | Answered:
         if method == "session/request_permission":
             return await self._permission(params)
         if method == "elicitation/create":
             return await self._elicitation(params)
-        raise RpcError(METHOD_NOT_FOUND, f"method not found: {method}")  # fs/* and terminal/* among them
+        raise RpcError(METHOD_NOT_FOUND, f"method not found: {method}")
 
     async def _permission(self, params: dict) -> dict | Answered:
         call = self._merge_tool(params.get("toolCall") or {})
@@ -580,7 +545,6 @@ class AcpDriver:
             self._on_update(UsageUpdate({k: v for k, v in u.items() if k != "sessionUpdate"}))
 
     def _merge_tool(self, u: dict) -> AgentToolCall:
-        """tool_call and tool_call_update into the whole entity; a new one, or any change to it, is news."""
         tid = str(u.get("toolCallId") or "unknown")
         old = self._tools.get(tid)
         fields: dict[str, Any] = {}

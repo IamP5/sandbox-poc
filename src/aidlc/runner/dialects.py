@@ -1,10 +1,3 @@
-"""The live agents, one `Dialect` per AgentKind: everything that differs per vendor at the ACP hop.
-
-The runner is the ACP v1 client. A vendor differs from another only by the data here: how to start its ACP agent,
-its env, how our four modes map to its own, which config option holds the model, its steering method, and how
-its errors classify. `verified` marks an entry observed against its pinned build in the agent image; Kiro is not,
-since a Kiro turn needs a real key.
-"""
 from __future__ import annotations
 
 import json
@@ -45,8 +38,6 @@ from .signals import SIGNALS
 
 @dataclass(frozen=True)
 class SessionContext:
-    """Per attempt: what starting the live agent needs. Never the runner's own env, which holds the grant."""
-
     inp: RunnerInput
     workspace: Path
     home: Path
@@ -56,7 +47,7 @@ class SessionContext:
     path: str = "/usr/local/bin:/usr/bin:/bin"
     lang: str = "C.UTF-8"
     gateway_wait_s: float = 120
-    seat_env: Mapping[str, str] = field(default_factory=dict)  # the owner's ENV artifacts; empty in gateway mode
+    seat_env: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def kind(self) -> AgentKind:
@@ -72,16 +63,11 @@ class SessionContext:
 
 
 Classify = Callable[[str, int | None, str, SessionContext], tuple[TurnStatus, str, Blocker | None]]
-"""(the agent's error text, its HTTP status if it says one, the stderr tail, ctx) -> (status, reason, blocker)."""
 
 Prepare = Callable[[SessionContext], Awaitable[dict[str, str]]]
-"""Runs before each spawn: what the agent needs on disk, and env that has to be fetched (a vendor key)."""
 
 
 def classify_by(unreachable: re.Pattern[str] | None) -> Classify:
-    """A failed session/prompt, read the way that vendor's CLI adapter reads a failed turn: on a plan the vendor's
-    refusal is a blocker; in gateway mode the gateway's 401, 403 and 5xx, or no gateway at all, are infra."""
-
     def classify(text: str, status: int | None, stderr_tail: str, ctx: SessionContext
                  ) -> tuple[TurnStatus, str, Blocker | None]:
         if ctx.subscription is not None:
@@ -100,16 +86,12 @@ def classify_by(unreachable: re.Pattern[str] | None) -> Classify:
 classify_claude_shaped = classify_by(CLAUDE_UNREACHABLE)
 
 
-# Anything that chains, pipes, redirects, substitutes or expands: behind it a harmless first command can run a second.
 SHELL_META = re.compile(r"[;&|`$<>\n\r]")
 PATH_KINDS = frozenset({"read", "edit", "delete", "move"})
 RuleKey = Callable[[AgentToolCall], str | None]
-"""What an "allow always" for this tool call remembers, and what an allow rule is matched against: the tool's own
-command or path, as the agent will run it. None = nothing safe to key, so no rule is offered or matched."""
 
 
 def command_key(call: AgentToolCall) -> str | None:
-    """An execute request's command, when it is one plain command."""
     command = call.input.get("command")
     if call.kind != "execute" or not isinstance(command, str) or SHELL_META.search(command):
         return None
@@ -117,7 +99,6 @@ def command_key(call: AgentToolCall) -> str | None:
 
 
 def tool_key(call: AgentToolCall) -> str | None:
-    """command_key, the one path a file tool touches, or the URL a fetch reads."""
     if call.kind == "execute":
         return command_key(call)
     if call.kind == "fetch":
@@ -138,18 +119,18 @@ def no_key(call: AgentToolCall) -> str | None:
 class Dialect:
     kind: AgentKind
     argv: Callable[[SessionContext], list[str]]
-    env: Callable[[SessionContext], dict[str, str]]  # its own vars; the driver adds PATH, HOME, LANG and seat_env
-    native_mode: Mapping[Mode, str]  # our mode -> its mode id (or mode config value); absent = unsupported
+    env: Callable[[SessionContext], dict[str, str]]
+    native_mode: Mapping[Mode, str]
     mode_via: Literal["set_mode", "config_option"] = "set_mode"
-    mode_config_id: str | None = None  # when mode_via is config_option
-    mode_extras: Mapping[Mode, Mapping[str, str]] = field(default_factory=dict)  # config options set with the mode
-    model_config_id: str | None = "model"  # ACP config option id for the model; None = no model switch
+    mode_config_id: str | None = None
+    mode_extras: Mapping[Mode, Mapping[str, str]] = field(default_factory=dict)
+    model_config_id: str | None = "model"
     steer_method: str | None = "_session/steering"
-    hide_auth_methods: tuple[str, ...] = ()  # never offered to anyone: the runner does not run an auth flow
+    hide_auth_methods: tuple[str, ...] = ()
     rule_key: RuleKey = tool_key
     classify: Classify = classify_claude_shaped
     prepare: Prepare | None = None
-    verified: bool = False  # mappings checked against a real run of the pinned build
+    verified: bool = False
 
     @property
     def caps(self) -> LiveCaps:
@@ -166,7 +147,6 @@ def _stub_argv(ctx: SessionContext) -> list[str]:
 
 
 def _cli(name: str, ctx: SessionContext) -> str:
-    """The image's pinned CLI, which an adapter runs instead of the copy its own package would bring."""
     return shutil.which(name, path=ctx.path) or name
 
 
@@ -177,7 +157,6 @@ def _anthropic_gateway_env(ctx: SessionContext) -> dict[str, str]:
 
 
 def _claude_env(ctx: SessionContext) -> dict[str, str]:
-    # Gateway mode only: LIVE_CAPS keeps subscription Claude on the CLI path.
     return {**_anthropic_gateway_env(ctx), "IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "CLAUDE_AGENT_ACP_PROTOCOL": "v1", "CLAUDE_CODE_EXECUTABLE": _cli("claude", ctx),
             "ANTHROPIC_MODEL": ctx.inp.agent.resolved_model}
@@ -228,7 +207,7 @@ def _kiro_env(ctx: SessionContext) -> dict[str, str]:
 
 async def _kiro_prepare(ctx: SessionContext) -> dict[str, str]:
     (ctx.home / ".kiro").mkdir(parents=True, exist_ok=True)
-    if ctx.subscription is not None:  # the owner's key comes in the seat env, never from the gateway
+    if ctx.subscription is not None:
         if not ctx.seat_env.get("KIRO_API_KEY"):
             raise AgentInfra("kiro key unavailable: nothing checked out")
         return {}
@@ -238,8 +217,6 @@ async def _kiro_prepare(ctx: SessionContext) -> dict[str, str]:
 _D = Dialect
 _CODEX_PLAN: dict[Mode, dict[str, str]] = {m: {"collaboration_mode": "plan" if m == "plan" else "default"}
                                             for m in ("auto", "ask", "plan")}
-# Every mapping below except the stub's was observed against the pinned build: tests/fixtures/acp/<kind>.json,
-# captured by scripts/capture_acp.sh, and pinned by tests/test_dialects.py.
 DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
     d.kind: d
     for d in (

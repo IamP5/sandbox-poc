@@ -1,5 +1,3 @@
-"""What every e2e scenario shares: the cluster's coordinates, the PASS/FAIL ledger (check), and small clients for the
-API, kubectl, psql, port-forwards and the terminal socket. scripts/e2e.py runs the scenarios."""
 from __future__ import annotations
 
 import asyncio
@@ -21,7 +19,7 @@ TOKEN = (ROOT / ".local" / "demo-token").read_text().strip()
 OS_KEY = (ROOT / ".local" / "opensandbox-api-key").read_text().strip()
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 TERMINAL = {"succeeded", "failed", "timed_out", "cancelled"}
-QUOTA = 4  # tenant demo max_concurrent
+QUOTA = 4
 
 failures: list[str] = []
 
@@ -59,8 +57,6 @@ def port_forward(target: str, local: int, remote: int, ns: str = "aidlc-system")
 
 @contextlib.contextmanager
 def attach_url():
-    """kind maps 30082 to localhost:8082 on clusters created from deploy/kind/cluster.yaml; older clusters
-    get a port-forward."""
     with contextlib.suppress(httpx.HTTPError):
         if httpx.get("http://localhost:8082/healthz", timeout=2).status_code == 200:
             yield "ws://localhost:8082/v1/terminal"
@@ -116,7 +112,6 @@ def sandboxes_for(task_id: str) -> list[dict]:
 
 
 def no_sandboxes(task_ids: list[str], timeout_s: float = 60) -> bool:
-    """Delete returns at once; the sandbox shows Stopping and then leaves the list."""
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if all(sandboxes_for(t) == [] for t in task_ids):
@@ -126,7 +121,6 @@ def no_sandboxes(task_ids: list[str], timeout_s: float = 60) -> bool:
 
 
 def branch_log(task_id: str) -> tuple[list[str], set[str]]:
-    """(commit subjects newest first, files in the head tree) of aidlc/<task_id>."""
     with port_forward("svc/git-server", 58181, 8080) as base, tempfile.TemporaryDirectory() as d:
         for _ in range(20):
             if subprocess.run(["git", "clone", "-q", "--branch", f"aidlc/{task_id}", f"{base}/demo.git", d], capture_output=True).returncode == 0:
@@ -138,7 +132,6 @@ def branch_log(task_id: str) -> tuple[list[str], set[str]]:
 
 
 def events_of(task_id: str, stop_when, timeout_s: float = 240) -> list[tuple[str, dict, float]]:
-    """(event, data, seconds since connect) from the task's SSE stream until stop_when(event, data)."""
     seen = []
     t0 = time.time()
     with httpx.stream("GET", f"{API}/v1/tasks/{task_id}/events", headers=HEADERS, timeout=httpx.Timeout(10, read=timeout_s)) as s:

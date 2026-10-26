@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-// aidlc-copilot-acp: an ACP v1 agent over @github/copilot-sdk, with the runner as its one client.
-// `copilot --acp` approves tool calls itself (github/copilot-cli#4537). Here, in ask, every permission the Copilot
-// runtime asks becomes a session/request_permission, so the runner's broker decides it; in auto the shim approves it
-// once, as the other vendors' native auto modes do.
+// `copilot --acp` approves tool calls itself (github/copilot-cli#4537).
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { CopilotClient } from "@github/copilot-sdk";
@@ -24,7 +21,6 @@ function compact(obj) {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined && v !== ""));
 }
 
-// BYOK from the same COPILOT_PROVIDER_* env the CLI reads, so the batch adapter and this agent configure alike.
 function providerFromEnv() {
   if (!env.COPILOT_PROVIDER_BASE_URL) return undefined;
   return compact({
@@ -49,7 +45,7 @@ class Turn {
   constructor() {
     this.cancelled = false;
     this.error = null;
-    this.streamed = new Set();  // message ids that arrived as deltas, so the whole message is not sent again
+    this.streamed = new Set();
     this.done = new Promise((resolve) => { this.end = resolve; });
   }
 }
@@ -61,7 +57,7 @@ class Session {
     this.sdk = null;
     this.mode = "ask";
     this.turn = null;
-    this.context = {};  // the latest session.usage_info
+    this.context = {};
   }
 
   update(update) {
@@ -69,7 +65,7 @@ class Session {
   }
 
   // Never "approve-for-session": the runtime would stop asking for that action class, and a later switch to ask could
-  // not take it back. An allow always is the runner's own rule, which it applies to every request it is asked.
+  // not take it back.
   async permission(req) {
     if (this.mode === "auto") return { kind: "approve-once" };
     const { kind, title, rawInput } = describe(req);
@@ -88,7 +84,6 @@ class Session {
     return compact({ kind: "reject", feedback: res?._meta?.aidlc?.reason });
   }
 
-  // The turn ends on idle, on an error, and when the runtime goes away; otherwise its prompt would never answer.
   endTurn(error) {
     const turn = this.turn;
     if (!turn) return;
@@ -203,15 +198,12 @@ class CopilotAcpAgent {
     return {};
   }
 
-  // The runtime is this agent's whole engine: end what runs, then exit, so the runner sees the agent die and
-  // respawns it instead of prompting a session that can no longer answer.
   runtimeGone(reason) {
     for (const s of this.sessions.values()) s.endTurn({ message: reason });
     process.stderr.write(`aidlc-copilot-acp: ${reason}\n`);
     setTimeout(() => process.exit(1), 200);
   }
 
-  // No model list is advertised: under BYOK the gateway decides which model names exist.
   async setSessionConfigOption({ sessionId, configId, value }) {
     if (configId !== "model") throw acp.RequestError.invalidParams(undefined, `unknown config option ${configId}`);
     await this.session(sessionId).sdk.setModel(String(value));
@@ -257,4 +249,4 @@ class CopilotAcpAgent {
 
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
 const connection = new acp.AgentSideConnection((conn) => new CopilotAcpAgent(conn), stream);
-connection.closed.then(() => process.exit(0));  // the runner went away: nobody is left to answer a prompt
+connection.closed.then(() => process.exit(0));

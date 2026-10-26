@@ -1,4 +1,3 @@
-"""Where a local client finds dispatch-api and who it acts as: ~/.config/aidlc/config.json, mode 0600."""
 from __future__ import annotations
 
 import json
@@ -13,9 +12,9 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class Config:
-    server: str  # http(s)://host[:port] of dispatch-api's public API
-    token: str  # the tenant token; production replaces it with the person's OIDC token
-    actor: str  # X-Actor: the person, which the ActorVerifier trusts only where it is configured to (kind)
+    server: str
+    token: str
+    actor: str
 
     def headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}", "X-Actor": self.actor}
@@ -42,7 +41,6 @@ def save(cfg: Config) -> Path:
 
 
 def load(server: str | None = None, token: str | None = None, actor: str | None = None) -> Config:
-    """The saved config, with any value given on the command line taking precedence."""
     path = config_path()
     saved: dict = {}
     if path.exists():

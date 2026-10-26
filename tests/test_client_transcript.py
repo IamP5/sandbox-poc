@@ -1,5 +1,3 @@
-"""The local clients' fold of aidlc.session.v1 frames: text merges by (stream, offset) without doubling, and a
-pending prompt is announced again by every snapshot that lists it."""
 from __future__ import annotations
 
 import json
@@ -178,7 +176,6 @@ ALWAYS = [OPTIONS[0], {"option_id": "always", "kind": "allow_always", "label": "
 
 
 def snapshot_choices(**req) -> list[str]:
-    """The choices of a prompt this client knows only from the snapshot, as after lagged: no request.opened."""
     t = Transcript()
     t.apply(snapshot(7, [request("r-1", options=ALWAYS, **req)]))
     t.apply(frame(type="synced", high_water=7))

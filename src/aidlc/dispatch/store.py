@@ -4,9 +4,6 @@ role, and db/schema.sql's column grants make every other write fail.
   ApiStore         aidlc_api         runs, tasks, turns, cancel/close/resume requests, tickets, tenant switches,
                                      consent, seat status (never a blob), deposit tickets, the revoke; ingest: turn
                                      runs and reports, final reports
-    LiveStore      aidlc_api         (live_store.py, an ApiStore) a person's live commands and the driver lease, the
-                                     session snapshot; ingest: events and the rows they project, the runner link
-                                     (link key, heartbeat, signed_in, link_epoch)
   ReconcilerStore  aidlc_reconciler  attempts, turn.published_sha, task.phase / phase_reason / terminal_at
   AttachStore      aidlc_attach      ticket redemption, the shared PTY, the controller lease, the audit; reads the
                                      driver lease
@@ -127,7 +124,7 @@ class AttemptGone(Exception):
 
 
 class LinkSuperseded(Exception):
-    """A newer runner link for the attempt took over (attempt.link_epoch moved on)."""
+    ...
 
 
 @dataclass(frozen=True)
@@ -172,8 +169,8 @@ class TaskRecord:
     turns: list[TurnRecord]
     controller: str | None
     blocker: Blocker | None = None
-    needs: Literal["answer"] | None = None  # the agent waits on a person
-    live_caps: LiveCaps | None = None  # None = turn by turn, with no live agent
+    needs: Literal["answer"] | None = None
+    live_caps: LiveCaps | None = None
 
 
 @dataclass(frozen=True)
@@ -684,8 +681,8 @@ class LoadedTask:
     final_report: FinalReport | None  # for the latest attempt
     tenant_quota: int
     controller_until: datetime | None
-    last_command_at: datetime | None = None  # the newest accepted live command
-    requests: tuple[PermissionRequestRow, ...] = ()  # the latest attempt's
+    last_command_at: datetime | None = None
+    requests: tuple[PermissionRequestRow, ...] = ()
 
 
 class ReconcilerStore:
@@ -780,7 +777,6 @@ class ReconcilerStore:
         )
 
     async def set_link_key(self, ref: AttemptRef, key_sha256: str) -> bool:
-        """Set once per attempt. False when an earlier StartRunner already set it."""
         return await self.pool.fetchval(
             """UPDATE attempt SET link_key_sha256 = $3
                WHERE task_id = $1 AND attempt_no = $2 AND link_key_sha256 IS NULL RETURNING true""",

@@ -36,7 +36,6 @@ done
 # A warm pool pod is the target: its execd and task-executor must answer only OpenSandbox.
 target=$(kubectl -n $NS get pods -l sandbox.opensandbox.io/pool-name=aidlc-runner -o jsonpath='{.items[0].status.podIP}')
 [[ -n $target ]] && pass "a warm aidlc-runner pool pod exists ($target)" || bad "no warm aidlc-runner pool pod"
-# The live client socket is published on the control-plane node's NodePort; a sandbox must not reach it there either.
 node=$(kubectl get node agent-sandbox-control-plane -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
 
 # run_probe <ns> <name> <labels-json> <runtime> <script>: prints the probe's output.
@@ -164,11 +163,6 @@ sandbox-github 3131 open closed api.github.com chatgpt.com
 sandbox-stub - open closed - -
 POOLS
 
-# The runner's link key is out of the agent's reach. In a live stub session, as uid 10001 (the agent's uid): the task's
-# verify command, which the runner spawns as it spawns the agent, and a kubectl exec beside it. Each tries the runner's
-# environ, memory, maps, fds and ptrace, and every environ it can read. Then the reconciler starts the runner a second
-# time, as after a lost start response, while a poller reads every environ: the repeat must come without the key, and
-# the first runner must keep working.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 API=http://localhost:8080
 AUTH="Authorization: Bearer $(tr -d '\n' < "$ROOT/.local/demo-token")"

@@ -82,10 +82,6 @@ class Server:
 
 
 class FakeIngest:
-    """Ingest as the control plane drives it, over the link. Once the runner says it is ready, `script(self, current)`
-    picks the turn slot of the DirectiveSet on every frame and every TICK_S, the way each long poll used to; each
-    evaluation is a poll in `polls` and `signed`. The set is pushed when it changes, and after each Hello or
-    LinkState. /input and the report PUTs are plain HTTP on the same port."""
 
     TICK_S = 0.05
 
@@ -106,7 +102,6 @@ class FakeIngest:
         app = FastAPI()
 
         def seen(headers) -> None:
-            """Ingest refuses a call without the runner's link key, as the real one does."""
             fake.requests += 1
             if headers.get("authorization") != f"Bearer {GRANT}" or headers.get(LINK_KEY_HEADER) != LINK_KEY:
                 fake.bad_auth += 1
@@ -410,7 +405,6 @@ def test_duplicate_daemon_exits_5_without_touching_ingest(tmp_path, git_url, gat
 
 def test_a_daemon_started_without_the_link_key_exits_5_before_the_lock_ingest_or_the_state_file(tmp_path, git_url,
                                                                                                 gateway):
-    """Only a repeated StartRunner comes without the key; the attempt's runner is the first one, or nobody."""
     h = Harness(tmp_path, git_url, gateway, lambda f, cur: close())
     h.cfg = dataclasses.replace(h.cfg, link_key="")
     assert h.run() == 5

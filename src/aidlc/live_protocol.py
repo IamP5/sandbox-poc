@@ -36,14 +36,11 @@ from aidlc.contracts import (
 
 PROTOCOL = "aidlc.session.v1"
 
-# Close codes, aligned with the terminal's.
 CLOSE_BAD_FRAME = 4400  # a bad frame, or the wrong subprotocol
 CLOSE_BAD_CREDENTIAL = 4401  # a bad ticket or token
 CLOSE_FORBIDDEN = 4403  # not allowed to read this task
 CLOSE_UNKNOWN_TASK = 4404
 # A finished task does not close the socket: the client sees the terminal state frame and closes itself.
-
-# --------------------------------------------------------------------------- commands (a person's intent)
 
 
 class Send(BaseModel):
@@ -134,8 +131,6 @@ DENIAL_STATUS: Mapping[DenialCode, int] = MappingProxyType({
     "id_taken": 409,
 })
 
-# --------------------------------------------------------------------------- client -> server
-
 
 class Auth(BaseModel):
     type: Literal["auth"] = "auth"
@@ -159,8 +154,6 @@ class Ping(BaseModel):
 
 
 ClientFrame = Annotated[Auth | Subscribe | CommandFrame | Ping, Field(discriminator="type")]
-
-# --------------------------------------------------------------------------- server -> client
 
 RequestFate = Literal["pending", "answered", "resolved", "expired"]
 """Derived, never stored (live_domain.request_fate). answered = a person's answer is on its way to the agent;

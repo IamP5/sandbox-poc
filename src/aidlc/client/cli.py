@@ -1,4 +1,3 @@
-"""The `aidlc` command: login, attach, acp."""
 from __future__ import annotations
 
 import argparse
@@ -19,7 +18,6 @@ the person's own token) is not built yet."""
 
 
 def client_id(kind: str) -> str:
-    """Stable per install and use, so the audit can tell a laptop's terminal from its editor."""
     return f"aidlc-{kind}@{socket.gethostname()}"[:200]
 
 

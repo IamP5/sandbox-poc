@@ -1,5 +1,3 @@
-"""Live sessions against a real Postgres and real sockets: the runner link on ingest, and the aidlc.session.v1
-client socket and commands on the public API. A small fake runner (live_kit.LinkRunner) speaks the link."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +9,7 @@ from contextlib import asynccontextmanager
 import pytest
 import websockets
 from live_kit import LinkRunner, event, serving, upgrade_status
-from test_api import (  # noqa: F401 - fixtures
+from test_api import (  # noqa: F401
     ACME,
     MATE,
     OTHER_PRIVATE,
@@ -81,13 +79,9 @@ async def linked(link_url: str, task_id: str, attempt_no: int = 1, **hello):
 
 @asynccontextmanager
 async def live_world(api_pool, gateway, database):
-    """Ingest served for real, with the hub LISTENing, so NOTIFYs reach the link."""
     deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
     async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as url:
         yield deps, url
-
-
-# --------------------------------------------------------------------------- the link: upgrade and hello
 
 
 async def test_the_link_upgrade_checks_the_grant_the_link_key_and_that_the_attempt_is_live(link_url, api, rec):
@@ -171,9 +165,6 @@ async def test_an_open_socket_is_no_heartbeat_only_a_frame_from_the_runner_is(li
         await runner.send(Delta(turn_no=1, stream="m:1", kind="text", offset=0, text="x"))
         await asyncio.sleep(0.5)
         assert await seen() > hello
-
-
-# --------------------------------------------------------------------------- the link: events and their projection
 
 
 async def test_events_are_stored_once_by_seq_and_acked(link_url, api, rec, admin):
@@ -263,9 +254,6 @@ async def test_an_unparseable_frame_closes_the_link(link_url, api, rec):
         assert await runner.closed() == 4400
 
 
-# --------------------------------------------------------------------------- the link: pushes, supersede, liveness
-
-
 async def test_a_follow_up_is_pushed_without_asking(api_pool, gateway, database, api, rec, ingest):
     task = await new_task(api)
     await bound(rec, task["id"])
@@ -283,7 +271,6 @@ async def test_a_follow_up_is_pushed_without_asking(api_pool, gateway, database,
 
 
 async def next_turn(runner: LinkRunner):
-    """The next pushed set that carries a turn directive."""
     while (pushed := await runner.directives()).turn is None:
         pass
     return pushed.turn
@@ -335,9 +322,6 @@ async def test_the_link_closes_once_its_attempt_is_no_longer_live(link_url, api,
         assert await runner.closed() == LINK_GONE
 
 
-# --------------------------------------------------------------------------- the link: deltas
-
-
 async def test_a_delta_rides_a_notify_and_is_never_stored(api_pool, gateway, database, api, rec, admin):
     task = await new_task(api)
     await bound(rec, task["id"])
@@ -373,7 +357,7 @@ def test_the_hub_hands_a_task_its_own_notes_and_an_overflow_resyncs_only_that_su
 
 
 def test_a_delta_too_long_for_one_notify_splits_at_advancing_offsets():
-    text = "界" * 4000  # 12 000 bytes of UTF-8 in 4000 characters
+    text = "界" * 4000
     pieces = [Delta.model_validate_json(p) for p in live.notify_payloads(
         Delta(turn_no=1, stream="m:1", kind="text", offset=100, text=text))]
     assert len(pieces) > 1 and all(len(p.model_dump_json().encode()) <= live.NOTIFY_MAX_BYTES for p in pieces)
@@ -381,8 +365,6 @@ def test_a_delta_too_long_for_one_notify_splits_at_advancing_offsets():
     assert [p.offset for p in pieces] == [100 + sum(len(q.text) for q in pieces[:i]) for i in range(len(pieces))]
 
 
-
-# --------------------------------------------------------------------------- commands: POST /commands and the one path
 
 ANA = {"X-Actor": "ana"}
 BEN = {"X-Actor": "ben"}
@@ -527,12 +509,8 @@ async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, g
     assert await admin.fetchval("SELECT settings_rev FROM task") == 1, "configuring what is already set changes nothing"
 
 
-# --------------------------------------------------------------------------- the session socket (aidlc.session.v1)
-
-
 @asynccontextmanager
 async def both_served(api_pool, gateway, database):
-    """Ingest and the public API on real sockets, sharing one LISTENing hub, like one dispatch-api replica."""
     deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
     async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as ingest_url, \
             serving(build_public_app(deps)) as public_url:
@@ -540,7 +518,6 @@ async def both_served(api_pool, gateway, database):
 
 
 class Client:
-    """A session-protocol client: one socket on one task."""
 
     def __init__(self, ws) -> None:
         self.ws = ws
@@ -562,14 +539,12 @@ class Client:
         return json.loads(await asyncio.wait_for(self.ws.recv(), timeout))
 
     async def until(self, type_: str, timeout: float = 5.0) -> tuple[dict, list[dict]]:
-        """The next frame of `type_`, and every frame before it."""
         seen = []
         while (f := await self.frame(timeout))["type"] != type_:
             seen.append(f)
         return f, seen
 
     async def subscribe(self, after: int | None = None) -> tuple[dict, list[dict], dict]:
-        """snapshot, the replayed events, synced."""
         await self.send({"type": "subscribe", "after": after, "client_id": "tab-1"})
         snapshot = await self.frame()
         assert snapshot["type"] == "snapshot", snapshot
@@ -809,11 +784,7 @@ async def test_a_teammate_may_watch_a_subscription_task_but_not_drive_it(api_poo
         await mate.close()
 
 
-# --------------------------------------------------------------------------- the terminal follows the driver
-
-
 class _DrivenAttachStore:
-    """attach's store for one gateway task whose driver lease ben holds."""
 
     def __init__(self, driver: str = "ben") -> None:
         self.lease = DriverLease(driver, datetime.now(UTC) + timedelta(seconds=30))
@@ -855,7 +826,6 @@ async def test_a_driver_change_evicts_only_the_old_holders_terminal_controller()
 
 
 class _ControlAttachStore(_DrivenAttachStore):
-    """ana drives and holds a control ticket; the terminal lease is free."""
 
     def __init__(self) -> None:
         super().__init__(driver="ana")
@@ -871,7 +841,6 @@ class _ControlAttachStore(_DrivenAttachStore):
 
 
 class _SlowUpstream:
-    """Finding the PTY takes a round trip, during which ben takes control and attach hears driver_lease."""
 
     headers: dict = {}
 

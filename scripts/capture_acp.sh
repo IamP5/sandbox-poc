@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Captures each live agent's real ACP answers into tests/fixtures/acp/<kind>.json: the agent image runs the
-# adapter exactly as its Dialect starts it, against a canned llm-gateway (the dispatch image) on a private network.
 # Usage: scripts/capture_acp.sh [kind ...]   (default: claude_code codex copilot kiro)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,8 +13,8 @@ trap 'docker rm -f aidlc-capture-gw >/dev/null 2>&1 || true; docker network rm $
 
 uv run python -m aidlc.grant "$keys" >/dev/null
 chmod a+r "$keys"/*
-# The gateway is all an agent can reach on the internal network. kiro-cli does not answer initialize without
-# Kiro's own hosts, so it alone runs on a network with egress, with a fake key fetched the way a run fetches one.
+# kiro-cli does not answer initialize without Kiro's own hosts, so it alone runs on a network with egress,
+# with a fake key fetched the way a run fetches one.
 docker network create --internal $NET >/dev/null 2>&1 || true
 docker network create $NET-egress >/dev/null 2>&1 || true
 docker rm -f aidlc-capture-gw >/dev/null 2>&1 || true
@@ -25,7 +23,6 @@ docker run -d --name aidlc-capture-gw --network $NET -v "$keys:/keys:ro" \
   "$GATEWAY_IMAGE" python -m aidlc.gateway.app >/dev/null
 docker network connect $NET-egress aidlc-capture-gw
 mkdir -p tests/fixtures/acp
-# A model each adapter offers other than its default, so the turn after the switch shows which model ran.
 other_model() { case $1 in claude_code) echo opus ;; codex) echo gpt-5.5 ;; copilot) echo claude-opus-5-5 ;; *) echo auto ;; esac; }
 
 for kind in "${KINDS[@]}"; do

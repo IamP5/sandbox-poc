@@ -5,9 +5,6 @@ that command's env. From then on it holds one outbound WebSocket to ingest (the 
 down, events and deltas go up, and it PUTs one TurnReport per turn and one FinalReport before it exits. Nothing calls into the sandbox per turn, and nothing is mounted
 into it: pool sandboxes take no per-request volumes.
 
-The live agent's own protocol, ACP over stdio, never leaves the pod: the runner normalizes it into the
-event payloads here.
-
 Runner env: AIDLC_GRANT, AIDLC_LINK_KEY, INGEST_URL, GATEWAY_URL, GIT_URL (read-only clone).
 The sandbox never pushes. The control plane publishes each checkpoint as a commit on aidlc/<task_id>.
 """
@@ -320,8 +317,6 @@ STUB_IN_SESSION = _S(
     terms_url="https://example.invalid/stub-terms", disclosure_version=_DISCLOSURE)
 
 
-# --------------------------------------------------------------------------- live sessions: modes and caps
-
 Mode = Literal["auto", "ask", "edits", "plan"]
 """The one mode axis a person sees. The runner maps it to each agent's native mode, and its permission broker
 applies the same mode to whatever the agent still asks.
@@ -370,7 +365,6 @@ _ALL_MODES: frozenset[Mode] = frozenset(MODES)
 LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
     AgentKind.STUB: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
                        reload=True, deny_reason="native", subscription=True),
-    # The vendor rows match tests/fixtures/acp/<kind>.json, captured from the pinned builds (tests/test_dialects.py).
     # claude-agent-acp 0.95.0 pinned to ACP v1. Gateway mode only: the Agent SDK's terms bar offering claude.ai login.
     # questions and diffs are read from its source (AskUserQuestion as a form elicitation, Edit diffs), not observed.
     AgentKind.CLAUDE_CODE: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
@@ -392,10 +386,6 @@ LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
 
 
 def paused[T](waits: Iterable[tuple[T, T | None, T | None]], start: T, now: T) -> Any:
-    """How long a turn's clock stood still since `start`: the sum of its waits on a person, each (opened, resolved or
-    None while open, its own deadline or None). An open wait counts up to now, none past its deadline (the runner
-    denies it there) or before `start`, and overlapping waits count once. Any ordered T with a difference: seconds
-    in, seconds out; datetimes in, a timedelta out."""
     spans = sorted((max(opened, start), min(t for t in (now if resolved is None else resolved, deadline) if t is not None))
                    for opened, resolved, deadline in waits)
     total, until = now - now, start
@@ -475,7 +465,6 @@ class AgentSpec(BaseModel):
 
     @property
     def live_caps(self) -> LiveCaps | None:
-        """None = this agent runs turn by turn through its CLI, with no live session."""
         caps = LIVE_CAPS[self.kind]
         return None if self.auth is AuthMode.SUBSCRIPTION and not caps.subscription else caps
 
@@ -633,7 +622,6 @@ EventType = Literal[
     "turn.finished",
     "runner.finished",
     "runner.error",
-    # the live path; each payload is a model in EVENT_PAYLOADS
     "user.message",
     "agent.text",
     "agent.thought",
@@ -657,7 +645,6 @@ class RunnerEvent(BaseModel):
     data: dict = Field(default_factory=dict)
 
 
-# --------------------------------------------------------------------------- live event payloads (durable lane)
 # Every payload passes the runner's redactor before it is framed. Text in both lanes is addressed by
 # (stream, offset) in redacted characters, so a client merges a delta and a later durable chunk without doubling.
 
@@ -807,9 +794,6 @@ EVENT_PAYLOADS: Mapping[str, type[BaseModel]] = MappingProxyType({
 })
 
 
-# --------------------------------------------------------------------------- live directives (ingest -> runner)
-
-
 class AllowRule(BaseModel):
     """A person's "allow always", kept for the task so a retried attempt does not ask again. title_prefix is the
     rule_prefix of the request it answered. It covers a later request of the same kind whose key starts with it
@@ -863,8 +847,7 @@ class DirectiveSet(BaseModel):
     """The attempt's whole desired state, recomputed by domain.directives_for whenever a row behind it changes and
     pushed whole over the link. The runner keys every item by its identity (rev, rule, answer_id, steer_id,
     turn_no), so a resent set is a no-op and a reconnect needs no catch-up. It applies a person's answers first and
-    the agent's own settings change last, so a slow agent delays no answer or interrupt. A turn of None is the long
-    poll's Wait."""
+    the agent's own settings change last, so a slow agent delays no answer or interrupt."""
 
     model_config = ConfigDict(frozen=True)
     settings: ApplySettings
@@ -874,7 +857,6 @@ class DirectiveSet(BaseModel):
     turn: TurnDirective | None = None
 
 
-# --------------------------------------------------------------------------- the link (runner <-> ingest WS)
 # The runner dials one WebSocket to ingest with "Authorization: Bearer <grant>" and LINK_KEY_HEADER on the upgrade.
 # 401 = a bad grant or link key.
 # 410 at the upgrade, or LINK_GONE later, = the attempt is no longer the task's live one: exit 0 without a

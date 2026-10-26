@@ -1,5 +1,3 @@
-"""`aidlc attach --plain` against the real public API and ingest, a fake runner on the link, and the CLI as a
-subprocess, the way a person runs it. A TCP proxy between the CLI and the API cuts the socket on demand."""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +10,7 @@ import time
 from contextlib import asynccontextmanager
 
 from live_kit import LinkRunner, event
-from test_api import (  # noqa: F401 - fixtures
+from test_api import (  # noqa: F401
     ACME,
     PUBLIC,
     admin,
@@ -39,7 +37,6 @@ DIFF = {"type": "diff", "path": "src/refunds.py", "old_text": None, "new_text": 
 
 
 class Proxy:
-    """TCP between a client and a server; cut() drops every open connection, as a flaky network would."""
 
     def __init__(self, target_port: int) -> None:
         self.target_port = target_port
@@ -79,7 +76,6 @@ class Proxy:
 
 @asynccontextmanager
 async def world(api_pool, gateway, database, api, rec):
-    """A fresh interactive task bound to attempt 1, its fake runner linked, and a proxy to the public API."""
     task = await new_task(api)
     await bound(rec, task["id"])
     async with both_served(api_pool, gateway, database) as (deps, ingest_url, public_url), \
@@ -88,7 +84,6 @@ async def world(api_pool, gateway, database, api, rec):
 
 
 class Runner:
-    """The runner's side as a script: events numbered in order, and turn reports."""
 
     def __init__(self, link: LinkRunner, store, task_id: str) -> None:
         self.link, self.store, self.task_id = link, store, task_id
@@ -100,7 +95,6 @@ class Runner:
         self.seq += 1
 
     async def desired(self, pred, timeout: float = 30) -> DirectiveSet:
-        """The pushed desired state once pred holds. Asks for it whole, since events() skips pushes."""
         deadline = time.monotonic() + timeout
         while not pred(dset := await self.link.state(current=self.current)):
             assert time.monotonic() < deadline, f"no directive set matched: {dset}"
@@ -121,7 +115,6 @@ class Runner:
 
 
 class Cli:
-    """`aidlc ...` as a subprocess: lines in on stdin, stdout collected."""
 
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc = proc
@@ -174,7 +167,6 @@ async def cli(server: str, *args: str, actor: str = "ana"):
 
 
 async def ask(r: Runner) -> None:
-    """Turn 1 runs and its write waits on a person."""
     await r.start(1)
     await r.emit("agent.tool_call", tool_call_id="tc1", title="Write src/refunds.py", kind="edit", status="pending")
     await r.emit("request.opened", request_id="r-1", **PERMISSION)
@@ -285,7 +277,6 @@ def test_a_bare_number_answers_a_prompt_and_is_never_sent_as_a_turn():
 
 
 class Recorder:
-    """A LiveClient as Controls sees it: the transcript, and every command it sends."""
 
     def __init__(self) -> None:
         self.transcript, self.sent = Transcript(), []

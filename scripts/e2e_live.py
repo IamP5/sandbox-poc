@@ -1,5 +1,3 @@
-"""The live-session e2e scenarios (aidlc.session.v1 on the stub and the real ACP agents). scripts/e2e.py registers
-them in its SCENARIOS table."""
 from __future__ import annotations
 
 import asyncio
@@ -40,8 +38,6 @@ from e2e_kit import (
 )
 
 
-# --------------------------------------------------------------------------- live sessions (aidlc.session.v1, the stub)
-
 LIVE_PROTOCOL = "aidlc.session.v1"
 TIMINGS: dict[str, list[float]] = {}
 
@@ -58,7 +54,7 @@ def live_task(key: str, instruction: str, mode: str | None = None, permission_ti
     return body
 
 
-LIVE_TASKS: list[str] = []  # every task post_live started; the scenario loop cancels what a scenario leaves live
+LIVE_TASKS: list[str] = []
 
 
 def post_live(body: dict) -> str:
@@ -69,8 +65,6 @@ def post_live(body: dict) -> str:
 
 
 def cancel_all(task_ids: list[str]) -> None:
-    """A live session left idle keeps llm-gateway scaled up for its idle_timeout_s, and gateway_idle fails on it.
-    Cancelling a finished task changes nothing."""
     for tid in task_ids:
         try:
             r = httpx.post(f"{API}/v1/tasks/{tid}/cancel", headers=HEADERS, timeout=10)
@@ -87,12 +81,11 @@ def is_event(f: dict, name: str, turn_no: int | None = None, **data) -> bool:
 
 
 class Live:
-    """One person's aidlc.session.v1 socket on one task, and every frame it got with its arrival time."""
 
     def __init__(self, task_id: str, who: str) -> None:
         self.task_id, self.who = task_id, who
         self.frames: list[tuple[float, dict]] = []
-        self.start = 0  # until() looks at frames from here: the current connection's
+        self.start = 0
         self.cursor: int | None = None
         self.snapshot: dict = {}
         self.ws = None
@@ -128,7 +121,6 @@ class Live:
         return [f for _, f in self.frames[self.start:]]
 
     async def until_at(self, pred, timeout: float = 60) -> tuple[float, dict]:
-        """The first frame on this connection that matches, and when it arrived."""
         deadline = time.monotonic() + timeout
         checked = self.start
         while True:
@@ -170,8 +162,6 @@ async def finished(c: Live, turn_no: int, timeout: float = 120) -> dict:
 
 
 def texts(frames: list[dict], turn_no: int, kind: str) -> dict[str, str]:
-    """Per stream, the text of `kind` frames (delta or durable agent.text) of one turn, in offset order. Raises on
-    a hole or an overlap, so equal text also means contiguous offsets."""
     pieces: dict[str, list[tuple[int, str]]] = {}
     for f in frames:
         if kind == "delta" and f["type"] == "delta" and f["turn_no"] == turn_no and f["kind"] == "text":
@@ -200,7 +190,7 @@ async def _live_stream() -> None:
     c = Live(tid, "alice")
     await c.open()
     for n in range(2, 7):
-        await wait_idle(tid, n - 1)  # sent at turn.finished, a command would wait for that turn's report, not measure itself
+        await wait_idle(tid, n - 1)
         cid, sent = await c.send_command({"kind": "send", "text": f"[stub:stream] turn {n}"})
         receipt = await c.until(lambda f: f["type"] == "receipt" and f["id"] == cid, 30)
         check(receipt["ok"] and receipt["turn_no"] == n, f"live stream: send queued turn {n}", receipt)
@@ -213,7 +203,7 @@ async def _live_stream() -> None:
             check(t_delta < t_done, "live stream: the first delta arrives before turn.finished",
                   (round(t_delta - t_started, 3), round(t_done - t_started, 3)))
             check(done["data"]["status"] == "succeeded", "live stream: the streamed turn succeeded", done["data"])
-            await asyncio.sleep(0.5)  # a durable chunk lands within EVENT_WINDOW_S of its delta
+            await asyncio.sleep(0.5)
             frames = c.seen()
             deltas, durable = texts(frames, n, "delta"), texts(frames, n, "event")
             longest = max(durable.values(), key=len, default="")
@@ -245,12 +235,10 @@ def datetime_of(ts: str) -> float:
 
 
 def s_live_stream() -> None:
-    """[stub:stream]: deltas arrive before the turn ends and add up to the durable lane, stream by stream."""
     asyncio.run(_live_stream())
 
 
 def turn_commit(task_id: str, turn_no: int) -> str:
-    """`git show` of the turn's checkpoint commit on aidlc/<task_id>, or "" when the turn has none."""
     with port_forward("svc/git-server", 58182, 8080) as base, tempfile.TemporaryDirectory() as d:
         for _ in range(20):
             if subprocess.run(["git", "clone", "-q", "--branch", f"aidlc/{task_id}", f"{base}/demo.git", d],
@@ -269,7 +257,6 @@ def module(task_id: str, turn_no: int) -> str:
 
 
 async def answer_when_asked(c: Live, turn_no: int, decision: str = "allow_once", reason: str = "") -> tuple[dict, dict]:
-    """Answers the turn's next permission request as soon as it opens, timing the round trip. (opened, resolved)."""
     t_open, opened = await c.until_at(lambda f: is_event(f, "request.opened", turn_no), 120)
     rid, tool = opened["data"]["request_id"], opened["data"]["tool_call_id"]
     cid, sent = await c.send_command({"kind": "answer", "request_id": rid, "decision": decision, "reason": reason})
@@ -332,7 +319,6 @@ async def _live_permission() -> None:
 
 
 def s_live_permission() -> None:
-    """A prompt survives a reconnect, is answered once, and the answer is attributed; deny writes nothing."""
     asyncio.run(_live_permission())
 
 
@@ -364,7 +350,6 @@ async def _live_interrupt() -> None:
 
 
 def s_live_interrupt() -> None:
-    """[stub:slow]: an interrupt ends the turn within 2 s, and the session goes on with the same agent."""
     asyncio.run(_live_interrupt())
 
 
@@ -391,7 +376,6 @@ async def _live_stuck() -> None:
 
 
 def s_live_stuck() -> None:
-    """[stub:stuck]: session/cancel is ignored, so the runner kills and respawns the agent; the session goes on."""
     asyncio.run(_live_stuck())
 
 
@@ -417,7 +401,6 @@ async def _live_steer() -> None:
 
 
 def s_live_steer() -> None:
-    """[stub:steer]: a steer sent while the turn runs reaches the agent and lands in that turn's commit."""
     asyncio.run(_live_steer())
 
 
@@ -448,7 +431,6 @@ async def _live_settings() -> None:
 
 
 def s_live_settings() -> None:
-    """configure mode plan: applied by the agent, and a turn in plan mode changes no file."""
     asyncio.run(_live_settings())
 
 
@@ -495,7 +477,6 @@ async def _live_driver() -> None:
 
 
 def s_live_driver() -> None:
-    """One driver: a watcher's command is refused, take_control moves the lease and evicts the old terminal controller."""
     asyncio.run(_live_driver())
 
 
@@ -535,7 +516,6 @@ async def _live_cp_restart() -> None:
 
 
 def s_live_cp_restart() -> None:
-    """dispatch-api restarts while a prompt waits: the runner's link reconnects, and the later answer still lands."""
     asyncio.run(_live_cp_restart())
 
 
@@ -565,12 +545,10 @@ async def _live_lost() -> None:
 
 
 def s_live_lost() -> None:
-    """The sandbox is deleted while a prompt waits: the prompt expires and attempt 2 re-runs the turn."""
     asyncio.run(_live_lost())
 
 
 def s_live_batch() -> None:
-    """Batch is the live path in auto: [stub:ask] is allowed by policy, so no permission_request row is ever written."""
     tid = post_live(live_task("live-batch", "[stub:ask] write the module", interactive=False))
     v = wait_tasks([tid], 300)[tid]
     check(v["state"] == "succeeded", "live batch: a batch [stub:ask] task succeeds", (v["state"], v["reason"]))
@@ -595,7 +573,6 @@ async def _live_timeout() -> None:
 
 
 def s_live_timeout() -> None:
-    """permission_timeout_s=30 and nobody answers: the runner denies it by itself and the turn ends."""
     asyncio.run(_live_timeout())
 
 
@@ -630,12 +607,10 @@ async def _live_leaks() -> None:
 
 
 def s_live_leaks() -> None:
-    """[stub:secret] splits a Claude-shaped token across two chunks: no lane, report or patch carries it."""
     asyncio.run(_live_leaks())
 
 
 async def aidlc_cli(*args: str, who: str = "alice") -> asyncio.subprocess.Process:
-    """The local `aidlc` client as a person runs it, against the kind API."""
     return await asyncio.create_subprocess_exec(
         sys.executable, "-m", "aidlc.client.cli", *args, "--server", API, "--token", TOKEN, "--actor", who,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -643,7 +618,6 @@ async def aidlc_cli(*args: str, who: str = "alice") -> asyncio.subprocess.Proces
 
 
 class Plain:
-    """`aidlc attach --plain`: lines to its stdin, its stdout collected with arrival times."""
 
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc, self.out = proc, ""
@@ -693,12 +667,10 @@ async def _live_local_client() -> None:
 
 
 def s_live_local_client() -> None:
-    """aidlc attach --plain drives a [stub:ask] turn: the prompt shows, a keypress answers it, the file lands."""
     asyncio.run(_live_local_client())
 
 
 class AcpEditor:
-    """A small ACP client driving `aidlc acp` over its stdio, as Zed would."""
 
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc = proc
@@ -784,13 +756,10 @@ async def _live_acp_bridge() -> None:
 
 
 def s_live_acp_bridge() -> None:
-    """aidlc acp under a small ACP client: initialize, session/load replays, a prompt streams, a permission round trip."""
     asyncio.run(_live_acp_bridge())
 
 
 def s_agents() -> None:
-    """The real Claude Code, Copilot and Codex ACP agents in the sandbox, against the gateway's canned answers: a
-    batch turn runs in mode auto and streams; an interactive turn in mode ask round-trips a permission request."""
     agents = ("claude_code", "copilot", "codex")
     r = post_run([task(f"real-{a.replace('_', '-')}", "Reply with one short sentence.", agent=a) for a in agents])
     check(r.status_code == 201, "agents: claude_code, copilot and codex accepted", r.text[:300])
@@ -807,11 +776,9 @@ def s_agents() -> None:
         check(counts.get("session.settings", "0") != "0", f"agents: {key} ran as a live ACP agent", counts)
         check(counts.get("agent.text", "0") != "0", f"agents: {key} streamed agent.text", counts)
 
-    git = asyncio.Lock()  # turn_commit port-forwards on one fixed local port
+    git = asyncio.Lock()
 
     async def asks(agent: str) -> None:
-        """Mode ask: the canned model calls the agent's shell tool, the agent asks, alice allows, the command's file
-        lands in the turn's commit, and the agent's text streams."""
         body = live_task(f"ask-{agent.replace('_', '-')}", "[canned:shell] Write canned.txt.", mode="ask")
         body["agent"], body["verify_commands"] = {"kind": agent}, []
         tid = await asyncio.to_thread(post_live, body)

@@ -1,8 +1,3 @@
-"""The live session's pure rules: what a person's command writes (plan_command and its Effects), what a batch of
-runner events stores and projects (ingest_rows and its RowEffects), and the derived fates of requests and steers.
-No I/O, no SQL: dispatch/live_store.py applies them. The task's lifecycle (decide) and the desired state handed to
-the runner (directives_for) stay in domain.py, whose turn rules they share.
-"""
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -52,9 +47,6 @@ from aidlc.live_protocol import (
 )
 
 def request_fate(req: PermissionRequestRow, answer: PermissionAnswerRow | None, attempt_live: bool) -> RequestFate:
-    """pending -> answered -> resolved, and pending or answered -> expired. Derived, never written: `expired` means
-    its attempt ended with the request open, so the agent that asked is gone and nothing can answer it. If the
-    re-run asks again, that is a new request with a new id."""
     if req.resolved_at is not None:
         return "resolved"
     if not attempt_live:
@@ -66,7 +58,6 @@ SteerFate = Literal["pending", "delivered", "missed"]
 
 
 def steer_fate(steer: SteerRow, runs: Iterable[TurnRunRow]) -> SteerFate:
-    """missed = its turn finished before the agent heard it. The client offers to send it as the next turn."""
     if steer.delivered_at is not None:
         return "delivered"
     return "missed" if any(r.turn_no == steer.turn_no and finishes(r) for r in runs) else "pending"
@@ -74,27 +65,22 @@ def steer_fate(steer: SteerRow, runs: Iterable[TurnRunRow]) -> SteerFate:
 
 def needs_of(requests: Iterable[PermissionRequestRow], answers: Iterable[PermissionAnswerRow],
              live_attempt: int | None) -> Literal["answer"] | None:
-    """The task view's `needs`: the agent waits on a person, so a task list can show it with no live socket."""
     by_request = {a.request_id: a for a in answers}
     fates = (request_fate(r, by_request.get(r.request_id), r.attempt_no == live_attempt) for r in requests)
     return "answer" if "pending" in fates else None
 
 
 def allow_rule_for(req: PermissionRequestRow) -> AllowRule | None:
-    """What an "allow always" answer to this request remembers. None = the runner named no rule for it."""
     if req.tool_kind is None or req.rule_prefix is None:
         return None
     return AllowRule(tool_kind=req.tool_kind, title_prefix=req.rule_prefix)
 
 
 def terminal_control_allowed(driver: DriverLease | None, actor: Actor, now: datetime) -> bool:
-    """Control of the shared terminal follows the driver: dispatch-attach asks this at redeem. Viewers are never
-    affected."""
     return driver is None or driver.until <= now or driver.actor == actor.id
 
 
 def acts_for(cmd: Command) -> tuple[Act, ...]:
-    """What `authorize` must allow for a command. Every command but release drives the agent."""
     match cmd:
         case Send(dispatch="interrupt") | InterruptTurn():
             return (Act.DRIVE, Act.INTERRUPT)
@@ -110,14 +96,8 @@ def acts_for(cmd: Command) -> tuple[Act, ...]:
             return ()
 
 
-# What a command writes. The store applies them in order, in the transaction that inserts the receipt.
-
-
 @dataclass(frozen=True)
 class SetLease:
-    """Take or renew the driver lease. changed_hands: the lease was free, lapsed or someone else's as of the plan's
-    `now`, so the store NOTIFYs driver_lease and every watcher's UI hears of it."""
-
     actor: str
     until: datetime
     changed_hands: bool
@@ -142,8 +122,6 @@ class InsertSteer:
 
 @dataclass(frozen=True)
 class MarkInterrupt:
-    """Set turn.interrupt_requested_at once."""
-
     turn_no: int
 
 
@@ -164,8 +142,6 @@ class InsertAllowRule:
 
 @dataclass(frozen=True)
 class SetSettings:
-    """task.settings and settings_rev, compare-and-set on rev - 1."""
-
     settings: LiveSettings
     rev: int
 
@@ -175,29 +151,21 @@ Effect = SetLease | DropLease | InsertTurn | InsertSteer | MarkInterrupt | Inser
 
 @dataclass(frozen=True)
 class CommandContext:
-    """What plan_command reads, under the task row lock, so two commands never plan against the same state."""
-
     spec: TaskSpec
     phase: TaskPhase
     cancel_requested: bool
     close_requested: bool
-    closing: bool  # the live attempt has a close reason
+    closing: bool
     settings: LiveSettings
     settings_rev: int
     lease: DriverLease | None
-    live_attempt: int | None  # the attempt without an outcome
-    running_turn: int | None  # the live attempt's outstanding turn
-    requests: tuple[PermissionRequestRow, ...] = ()  # at least the live attempt's, and the one an answer names
-    answers: tuple[PermissionAnswerRow, ...] = ()  # for those requests
+    live_attempt: int | None
+    running_turn: int | None
+    requests: tuple[PermissionRequestRow, ...] = ()
+    answers: tuple[PermissionAnswerRow, ...] = ()
 
 
 def plan_command(ctx: CommandContext, actor: Actor, cmd: Command, now: datetime) -> tuple[Effect, ...] | Denied:
-    """What a person's command writes, or why it is refused, the way `decide` says what the reconciler does.
-
-    Owner rules first, then the driver lease: a free or expired lease goes to the sender, the holder renews it, and
-    anyone else is not_driver unless they take control (TAKEOVER). A refused command writes nothing, the lease
-    included. Release drops the lease if the sender holds it, and is otherwise a no-op.
-    """
     for act in acts_for(cmd):
         if (denied := authorize(ctx.spec, actor, act)) is not None:
             return denied
@@ -295,20 +263,13 @@ def _plan_answer(ctx: CommandContext, cmd: AnswerRequest) -> tuple[Effect, ...] 
     return tuple(effects)
 
 
-# What ingest writes beside the event rows, in the same transaction, so the projection never drifts from the log.
-
-
 @dataclass(frozen=True)
 class OpenRequest:
-    """INSERT .. ON CONFLICT DO NOTHING."""
-
     row: PermissionRequestRow
 
 
 @dataclass(frozen=True)
 class ResolveRequest:
-    """UPDATE .. WHERE resolved_at IS NULL."""
-
     request_id: str
     resolved_at: datetime
     resolution: RequestResolved
@@ -316,8 +277,6 @@ class ResolveRequest:
 
 @dataclass(frozen=True)
 class SteerDelivered:
-    """UPDATE .. WHERE delivered_attempt IS NULL OR delivered_attempt < attempt_no."""
-
     steer_id: str
     attempt_no: int
     at: datetime
@@ -325,8 +284,6 @@ class SteerDelivered:
 
 @dataclass(frozen=True)
 class SettingsApplied:
-    """attempt.settings_applied_rev = GREATEST(settings_applied_rev, rev)."""
-
     rev: int
 
 
@@ -335,8 +292,6 @@ RowEffect = OpenRequest | ResolveRequest | SteerDelivered | SettingsApplied
 
 @dataclass(frozen=True)
 class EventRow:
-    """One event row as ingest stores it, with the rows it projects into, written in the same transaction."""
-
     seq: int
     ts: datetime
     type: str
@@ -346,17 +301,11 @@ class EventRow:
 
 
 def refused_row(seq: int, type_: str, turn_no: int | None, reason: str, now: datetime) -> EventRow:
-    """What ingest stores at the seq of an event it refuses: a runner.error naming the seq and why, so the loss is
-    in the log, and a resend of the same event is deduped against it."""
     data = {"source": "ingest", "seq": seq, "type": type_, "reason": f"refused event {seq} ({type_}): {reason}"[:500]}
     return EventRow(seq, now, "runner.error", turn_no, data)
 
 
 def ingest_rows(attempt_no: int, events: Sequence[RunnerEvent], now: datetime) -> list[EventRow]:
-    """A batch of runner events as rows, judged one event at a time: a bad event (a ts without a UTC offset, a live
-    payload that does not parse, one past EVENTS_PER_BATCH_MAX) becomes a refused_row and the rest are stored.
-    Every effect is a conditional write, so a replayed batch changes nothing. Times are ingest's clock (`now`), the
-    clock the turn_run rows use."""
     rows = []
     for i, e in enumerate(events):
         if i >= EVENTS_PER_BATCH_MAX:

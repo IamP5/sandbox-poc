@@ -1,5 +1,3 @@
-"""The live runner: the ACP driver against the real stub agent, the permission broker, streaming redaction, and the
-daemon over the link against an in-process fake ingest."""
 import asyncio
 import json
 import os
@@ -86,7 +84,6 @@ def sh(*args: str, cwd: Path | None = None) -> str:
 
 
 class FakeGateway:
-    """llm-gateway's canned /v1/messages."""
 
     def __init__(self) -> None:
         class Handler(BaseHTTPRequestHandler):
@@ -132,11 +129,7 @@ def git_url(tmp_path: Path) -> str:
     return f"file://{root}"
 
 
-# --------------------------------------------------------------------------- the driver against stub_acp
-
-
 class Host:
-    """The runner's side of the driver: collects updates and answers what the agent asks."""
 
     def __init__(self, answer: Callable[[AgentRequest], Reply] = lambda r: Reply("selected", "allow")) -> None:
         self.updates: list = []
@@ -343,9 +336,6 @@ def test_driver_tells_every_change_to_a_tool_call_not_only_its_status(tmp_path):
     assert calls[1].content[0].new_text == "x = 1\n", "the diff reaches the log before the tool completes"
 
 
-# --------------------------------------------------------------------------- the dialect table
-
-
 def test_dialects_cover_every_agent_and_map_exactly_their_modes():
     assert set(DIALECTS) == set(AgentKind) == set(LIVE_CAPS)
     for kind, d in DIALECTS.items():
@@ -366,9 +356,6 @@ def test_the_grant_reaches_a_live_agent_only_as_its_gateway_key_and_the_link_key
 def test_the_runner_reads_the_link_key_from_its_start_env():
     env = {"INGEST_URL": "http://i", "GATEWAY_URL": "http://g", "GIT_URL": "http://git", LINK_KEY_ENV: LINK_KEY}
     assert Config.from_env(env).link_key == LINK_KEY
-
-
-# --------------------------------------------------------------------------- the permission broker
 
 
 def req(tool_kind: str | None = "edit", kind: str = "permission", title: str = "Write src/a.py",
@@ -509,9 +496,6 @@ def test_one_pause_rule_on_the_runners_seconds_and_the_control_planes_datetimes(
     assert paused(times, at(started), at(now)) == want
 
 
-# --------------------------------------------------------------------------- streaming redaction
-
-
 def learned() -> Redactor:
     r = Redactor()
     r.learn({"env:KEY": "stub-key-VALUE-0123456789"})
@@ -558,9 +542,6 @@ def test_ordinary_text_is_never_held_back():
     assert stream.push(" More.") == (12, " More.")
 
 
-# --------------------------------------------------------------------------- deltas and the link
-
-
 def test_a_long_delta_splits_with_advancing_offsets():
     text = "".join(chr(65 + i % 26) for i in range(DELTA_MAX_CHARS * 2 + 10))
     frames = split_delta(4, "m:1", "text", 100, text)
@@ -576,8 +557,6 @@ def test_link_url_follows_the_ingest_scheme():
 
 
 class FakeLinkServer:
-    """Ingest's side of the link. `script(self)` is the desired DirectiveSet (or GONE); it is pushed after each
-    Hello and whenever it changes, the way directives_for's set is."""
 
     def __init__(self, script: Callable | None = None, ack: bool = True) -> None:
         self.script = script or (lambda f: None)
@@ -586,11 +565,11 @@ class FakeLinkServer:
         self.deltas: list[Delta] = []
         self.hellos: list[Hello] = []
         self.states: list[LinkState] = []
-        self.sent_events: list[int] = []  # every seq received, with repeats
+        self.sent_events: list[int] = []
         self.connects = 0
         self.bad_auth = 0
         self.link_keys: list[str | None] = []
-        self.refuse: int | None = None  # HTTP status for the next upgrade
+        self.refuse: int | None = None
         self.conn: ServerConnection | None = None
         self.pushed: DirectiveSet | None = None
         self.turns: dict[int, TurnReport] = {}
@@ -690,7 +669,6 @@ async def test_link_resends_every_unacked_event_after_a_reconnect():
 
 
 async def test_link_flush_returns_when_the_ack_lands():
-    """A turn's report waits for this flush, and the next turn waits for the report."""
     fake = FakeLinkServer()
     link = a_link(await fake.start())
     link.start()
@@ -777,7 +755,7 @@ async def test_link_ends_infra_when_its_writer_crashes_instead_of_going_quiet():
     link.start()
     try:
         await wait_until(lambda: fake.hellos)
-        link.emit("runner.error", {"detail": object()})  # an event no JSON can carry
+        link.emit("runner.error", {"detail": object()})
         with pytest.raises(IngestFailed, match="link failed"):
             await asyncio.wait_for(link.next_set(), 2)
     finally:
@@ -801,9 +779,6 @@ async def test_link_ends_gone_when_the_attempt_is_not_live(end):
     assert link.gone.is_set()
 
 
-# --------------------------------------------------------------------------- the daemon, live
-
-
 def dset(turn=None, *, rev: int = 1, mode: str = "auto", model: str | None = None, answers=(), steers=(),
          rules=()) -> DirectiveSet:
     return DirectiveSet(settings=ApplySettings(rev=rev, settings=LiveSettings(mode=mode, model=model)), rules=rules,
@@ -815,7 +790,6 @@ def run(n: int, instruction: str = "Implement Unit 'orders'.", timeout_s: int = 
 
 
 def turns(*instructions: str, mode: str = "auto", timeout_s: int = 60) -> Callable:
-    """Run each instruction as the next turn once the previous one is reported, then close."""
     def script(f: FakeLinkServer) -> DirectiveSet:
         for n, instruction in enumerate(instructions, 1):
             if n not in f.turns:
@@ -825,7 +799,6 @@ def turns(*instructions: str, mode: str = "auto", timeout_s: int = 60) -> Callab
 
 
 class LiveHarness:
-    """The daemon against FakeLinkServer for the link and a threaded HTTP server for /input and the reports."""
 
     def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable, mode: str = "auto",
                  verify: tuple[str, ...] = (VERIFY,), permission_timeout_s: int | None = None) -> None:
@@ -848,7 +821,6 @@ class LiveHarness:
                 self.wfile.write(data)
 
             def refused(self) -> bool:
-                """Ingest refuses a call without the runner's link key, as the real one does."""
                 if self.headers.get("Authorization") == f"Bearer {GRANT}" and self.headers.get(LINK_KEY_HEADER) == LINK_KEY:
                     return False
                 fake.link.bad_auth += 1
@@ -902,7 +874,6 @@ class LiveHarness:
         return "\n".join(parts + ([self.final.model_dump_json()] if self.final else []))
 
     def texts(self, turn_no: int) -> dict[str, str]:
-        """Each stream's durable text, by offset, checked gapless."""
         out: dict[str, str] = {}
         for e in self.link.of("agent.text", turn_no) + self.link.of("agent.thought", turn_no):
             assert e.data["offset"] == len(out.get(e.data["stream"], "")), "durable chunks are gapless"
@@ -934,7 +905,6 @@ async def test_live_batch_runs_turns_on_one_agent_and_never_asks(tmp_path, git_u
 
 
 def answering(decision: str, mode: str = "ask", **kw) -> Callable:
-    """One turn; once the agent asks, a person answers it, and keeps answering in every later set."""
     def script(f: FakeLinkServer) -> DirectiveSet:
         if 1 in f.turns:
             return dset(Close(reason="user"), mode=mode)
@@ -1003,10 +973,9 @@ async def test_live_waiting_on_a_person_does_not_count_against_the_turn(tmp_path
 
     asked: dict[int, float] = {}
     h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask")
-    # LivePolicy allows no request timeout under 30 s; this one outlives the turn's own 2 s.
     monkeypatch.setattr(daemon_mod, "PermissionBroker", lambda n, mode, emit, _t: PermissionBroker(n, mode, emit, 6))
 
-    async def nudge():  # the fake only recomputes on a frame, so keep it looking while nobody answers
+    async def nudge():
         while 1 not in h.link.turns:
             await asyncio.sleep(0.2)
             if h.link.conn is not None:
@@ -1063,7 +1032,6 @@ async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, gatew
             return dset(Close(reason="user"))
         delivered = any(e.data.get("steer_id") for e in f.of("user.message"))
         started = bool(f.of("turn.started"))
-        # A steer stays in the set until ingest records it delivered; resent sets must not deliver it twice.
         return dset(run(1, "Wait [stub:steer]"), steers=(steer,) if started and not delivered else (),
                     rules=(AllowRule(tool_kind="read", title_prefix=f"r{len(f.events)}"),) if started else ())
 
@@ -1076,7 +1044,6 @@ async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, gatew
 
 
 class SessionLink:
-    """What a LiveSession tells the link, kept in order."""
 
     def __init__(self) -> None:
         self.events: list[tuple[str, dict, int | None]] = []
@@ -1095,8 +1062,6 @@ class SessionLink:
 
 
 class FakeAgent:
-    """An AcpDriver whose turn is running. Its first steer is held until `release` is set; each configure takes the
-    next of `answers`: "ok", "hang" (never answers) or "timeout" (the driver's RPC timeout fired)."""
 
     def __init__(self, *answers: str) -> None:
         self.alive = True
@@ -1147,7 +1112,7 @@ async def test_two_steers_in_quick_succession_both_reach_the_agent(tmp_path):
     try:
         await session.apply(dset(steers=(first,)))
         await wait_until(lambda: agent.steered == ["steer 1"], 2)
-        await session.apply(dset(steers=(first, second)))  # lands while the first is being handed over
+        await session.apply(dset(steers=(first, second)))
         agent.release.set()
         await wait_until(lambda: len(session.link.of("user.message")) == 2, 2)
     finally:
@@ -1234,7 +1199,7 @@ async def test_live_a_resent_set_runs_nothing_twice(tmp_path, git_url, gateway, 
             return dset(Close(reason="user"))
         if f.of("turn.finished") and pushes["n"] < 3:
             pushes["n"] += 1
-            f.pushed = None  # push the same set again
+            f.pushed = None
         return first
 
     h = LiveHarness(tmp_path, git_url, gateway, script)

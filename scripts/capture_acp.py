@@ -1,10 +1,3 @@
-"""Capture a live agent's real ACP answers, launched exactly as its Dialect launches it, for the contract fixtures.
-
-Runs inside the agent image next to a canned llm-gateway (scripts/capture_acp.sh sets both up). Writes
-<out>/<kind>.json: the initialize and session/new answers, and, with --prompt, every message of one prompt turn
-with the permission requests answered by --answer (and --steer sent while the first one waits). With --model,
-the model is switched after that turn and one more turn runs on it.
-"""
 from __future__ import annotations
 
 import argparse

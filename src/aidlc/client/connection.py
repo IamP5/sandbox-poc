@@ -1,9 +1,3 @@
-"""One task's aidlc.session.v1 socket, kept open: reconnect with the cursor, and commands that survive a drop.
-
-The token rides the upgrade (a non-browser client needs no ticket). On every connect the client subscribes after
-its transcript's cursor, so a reconnect replays only what it missed. A command keeps its id until its Receipt
-arrives and is resent on the next connection; the server answers a resent id with the same Receipt.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -38,12 +32,12 @@ FATAL_CLOSE = {CLOSE_BAD_FRAME: "refused the protocol", CLOSE_BAD_CREDENTIAL: "r
 
 
 class ClientError(Exception):
-    """The server will not take this client back by retrying: a bad token, a task it may not read, no such task."""
+    ...
 
 
 @dataclass(frozen=True)
 class Connected:
-    again: bool  # a reconnect, not the first connect
+    again: bool
 
 
 @dataclass(frozen=True)
@@ -65,7 +59,6 @@ class LiveClient:
         self._stopping = False
 
     async def run(self) -> None:
-        """Connect, and reconnect on a drop, until stop(). Raises ClientError when retrying cannot help."""
         attempt = 0
         while not self._stopping:
             try:
@@ -115,7 +108,6 @@ class LiveClient:
                 self.events.put_nowait(change)
 
     async def command(self, cmd: Command) -> Receipt:
-        """Send once, resend on every reconnect until receipted."""
         frame = CommandFrame(id=uuid.uuid4().hex, cmd=cmd)
         future: asyncio.Future[Receipt] = asyncio.get_running_loop().create_future()
         self._unreceipted[frame.id] = (frame, future)

@@ -1,23 +1,3 @@
-"""The link: the live runner's one WebSocket to ingest, dialed out with the grant and the link key on the upgrade.
-
-Up: Hello on every connect, LinkState on change and as the heartbeat, Events (the durable lane) and Delta
-(ephemeral). Down:
-Directives (the attempt's whole desired state) and Ack. GET /input and the report PUTs stay plain HTTP.
-
-  durable   Every event gets the next gapless seq and stays buffered until an Ack covers it. After a reconnect
-            the runner resends every unacked event; ingest dedupes on (task, attempt, seq). request.*, turn.*,
-            user.message, session.settings and agent.restarted go at once, the rest within EVENT_WINDOW_S.
-  delta     Coalesced for DELTA_WINDOW_S, split at DELTA_MAX_CHARS with advancing offsets, never resent, and
-            dropped while the link is down: the durable chunk covering the same offsets follows.
-  liveness  Ingest marks the runner seen on each frame it receives, so a link with nothing else to send sends its
-            LinkState, changed or not, once HEARTBEAT_S passed since its last frame. The WebSocket ping every
-            PING_INTERVAL_S stays, for the connection itself.
-  ends      HTTP 410 at the upgrade, or close code LINK_GONE: the attempt is not live, so stop without a
-            FinalReport (Gone). LINK_SUPERSEDED: a newer link holds the attempt, which no reconnect of ours can
-            win, so it is Gone too, unless the close reason is "reconnect". 401 or another 4xx at the upgrade:
-            IngestFailed. Anything else reconnects with backoff, and ingest_retry_s without a connection is
-            IngestUnreachable.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -58,7 +38,7 @@ EVENT_WINDOW_S = 0.25
 DELTA_WINDOW_S = 0.05
 PING_INTERVAL_S = 10.0
 HEARTBEAT_S = 10.0
-LINK_BUFFER_EVENTS = 20_000  # unacked durable events kept across a reconnect; beyond it the attempt fails infra
+LINK_BUFFER_EVENTS = 20_000
 RECONNECT_REASON = "reconnect"
 URGENT: frozenset[str] = frozenset({"user.message", "session.settings", "agent.restarted"})
 INGEST_FRAME: TypeAdapter[IngestFrame] = TypeAdapter(IngestFrame)
@@ -86,33 +66,30 @@ class Link:
         self.url = link_url(ingest_url, task_id, attempt_no)
         self.retry_s = retry_s
         self.gone = asyncio.Event()
-        self.ended: Exception | None = None  # Gone, IngestFailed or IngestUnreachable once the link gave up
+        self.ended: Exception | None = None
         self._headers = {GRANT_HEADER: f"Bearer {grant}", LINK_KEY_HEADER: link_key}
-        self._scrub = scrub  # the redactor: no credential value the runner knows leaves in an event
+        self._scrub = scrub
         self._seq = 0
         self._unacked: list[RunnerEvent] = []
-        self._sent = -1  # the highest seq sent on the current connection
-        self._deltas: list[list] = []  # [turn_no, stream, kind, offset, text], merged while contiguous
+        self._sent = -1
+        self._deltas: list[list] = []
         self._state: tuple[int | None, bool, bool | None] = (None, False, None)
         self._state_sent = self._state
-        self._sent_at = 0.0  # loop time of the last frame on the current connection
+        self._sent_at = 0.0
         self._ws: ClientConnection | None = None
         self._kick = asyncio.Event()
         self._timer: asyncio.TimerHandle | None = None
         self._set: DirectiveSet | None = None
         self._set_ready = asyncio.Event()
         self._ended = asyncio.Event()
-        self._drained = asyncio.Event()  # set while every emitted event is acknowledged
+        self._drained = asyncio.Event()
         self._drained.set()
         self._task: asyncio.Task[None] | None = None
-
-    # ------------------------------------------------------------------ what the session calls
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
 
     def emit(self, type: EventType, data: dict | None = None, turn_no: int | None = None) -> None:
-        """Durable. Never waits on the network."""
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         self._unacked.append(RunnerEvent(seq=self._seq, ts=ts, type=type, turn_no=turn_no,
                                          data=_clip(self._scrub(data or {}))))
@@ -123,7 +100,6 @@ class Link:
         self._soon(0 if urgent(type) else EVENT_WINDOW_S)
 
     def delta(self, turn_no: int, stream: str, kind: DeltaKind, offset: int, text: str) -> None:
-        """Ephemeral. Dropped while the link is down."""
         if self._ws is None or not text:
             return
         last = self._deltas[-1] if self._deltas else None
@@ -139,8 +115,6 @@ class Link:
             self._soon(0)
 
     async def next_set(self) -> DirectiveSet:
-        """The newest DirectiveSet not yet taken. Each is the whole desired state, so an older one never matters
-        once a newer one came. Raises the link's end (Gone, IngestFailed) once it gave up."""
         while not self._set_ready.is_set():
             if self._ended.is_set():
                 raise self.ended or IngestFailed("link closed")
@@ -155,7 +129,6 @@ class Link:
         return self._set
 
     async def flush(self, within_s: float) -> None:
-        """Wait until ingest acknowledged every event, giving up after `within_s`."""
         self._soon(0)
         waits = [asyncio.ensure_future(self._drained.wait()), asyncio.ensure_future(self._ended.wait())]
         try:
@@ -178,8 +151,6 @@ class Link:
         if self._task:
             self._task.cancel()
 
-    # ------------------------------------------------------------------ the connection
-
     def _soon(self, delay: float) -> None:
         if delay <= 0:
             self._kick.set()
@@ -197,7 +168,7 @@ class Link:
     async def _run(self) -> None:
         try:
             await self._dial()
-        except Exception as exc:  # the session waits on the link's end, so even a bug here must end it
+        except Exception as exc:
             log.exception("link failed")
             self._finish(IngestFailed(f"link failed: {type(exc).__name__}: {exc}"[:500]))
 
@@ -235,13 +206,12 @@ class Link:
             delay = min(delay * 2, 5.0)
 
     async def _serve(self, ws: ClientConnection) -> tuple[int | None, str]:
-        """One connection: the writer and the reader until either ends. A crash in either is raised, not lost."""
         current, ready, signed_in = self._state
         tasks: list[asyncio.Task] = []
         try:
             await ws.send(Hello(current=current, ready=ready, signed_in=signed_in).model_dump_json())
             self._ws, self._sent, self._state_sent = ws, -1, (current, ready, signed_in)
-            self._kick.set()  # resend every unacked event
+            self._kick.set()
             tasks = [asyncio.create_task(self._write(ws)), asyncio.create_task(self._read(ws))]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except ConnectionClosed:
@@ -263,7 +233,7 @@ class Link:
 
     async def _write(self, ws: ClientConnection) -> None:
         loop = asyncio.get_running_loop()
-        self._sent_at = loop.time()  # the Hello
+        self._sent_at = loop.time()
         while True:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._kick.wait(), max(0.0, self._sent_at + HEARTBEAT_S - loop.time()))

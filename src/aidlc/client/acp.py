@@ -1,20 +1,3 @@
-"""`aidlc acp <task>`: an ACP v1 agent on stdio for Zed and other ACP editors, bridged to aidlc.session.v1.
-
-The editor spawns it as a custom agent. One ACP session is one AIDLC task. Toward the editor:
-
-  initialize                 loadSession; the editor's fs and terminal are never called (the files live in the pod)
-  session/new                attach from now: the task named on the command line or in _meta.aidlc.task_id, or a
-                             new interactive task (--repo, --agent) created by the first prompt
-  session/load               replay the task's durable log as session/update, then answer
-  session/prompt             send a turn; answers with its stopReason once that turn finishes
-  session/cancel             interrupt the prompt's turn
-  _session/steering          steer the running turn
-  session/set_mode, session/set_config_option   configure mode or model
-  the agent's prompts        session/request_permission to the editor; its choice goes back as an answer
-
-The socket reconnects with its cursor, so the editor never sees a second replay, and a permission request it is
-showing stays open across the drop.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -67,8 +50,6 @@ class AcpError(Exception):
 
 
 class Peer:
-    """Newline-delimited JSON-RPC 2.0 over stdio, both directions."""
-
     def __init__(self, reader: asyncio.StreamReader, write: Callable[[bytes], None],
                  on_request: Callable[[str, dict], Awaitable[Any]], on_notify: Callable[[str, dict], Awaitable[None]]) -> None:
         self.reader, self.write = reader, write
@@ -121,7 +102,7 @@ class Peer:
             self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}})
         except ValidationError as exc:
             self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": INVALID_PARAMS, "message": str(exc)[:300]}})
-        except Exception as exc:  # one bad call must not take the bridge down
+        except Exception as exc:
             log.exception("%s failed", method)
             self.send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"}})
 
@@ -167,9 +148,9 @@ class Bridge:
         self.client: LiveClient | None = None
         self.session_id: str | None = None
         self.work: list[asyncio.Task] = []
-        self.history = False  # forward the first catch-up (session/load), or start from now (session/new)
+        self.history = False
         self.synced = asyncio.Event()
-        self.ready = asyncio.Event()  # the session/new or session/load answer is out; prompts may go to the editor
+        self.ready = asyncio.Event()
         self.failed: str | None = None
         self.asked: set[str] = set()
         self.announced: set[str] = set()
@@ -178,7 +159,6 @@ class Bridge:
         self.ended: dict[int, str] = {}
         self.prompt_turn: int | None = None
 
-    # ------------------------------------------------------------------ editor -> bridge
 
     async def on_request(self, method: str, params: dict) -> Any:
         match method:
@@ -256,7 +236,6 @@ class Bridge:
                 self.prompt_turn = None
 
     async def _create(self, text: str) -> int:
-        """The first prompt of a new session starts the task; its text is turn 1."""
         assert self.new_task is not None
         body = {"labels": {"client": "aidlc-acp"}, "tasks": [{
             "key": f"acp-{uuid.uuid4().hex[:8]}", "repo": {"name": self.new_task.repo, "base_ref": self.new_task.base_ref},
@@ -273,7 +252,6 @@ class Bridge:
         await self._say(f"Started AIDLC task {task_id}. `aidlc attach {task_id}` follows it in a terminal.\n\n")
         return 1
 
-    # ------------------------------------------------------------------ the session socket
 
     async def _attach(self, task_id: str, history: bool) -> None:
         await self._detach()
@@ -288,7 +266,6 @@ class Bridge:
         if not done.done():
             done.cancel()
             raise AcpError(REFUSED, self.failed or "the session socket closed before it caught up")
-        # Runs after the caller's answer is written: Peer sends the result before this task yields again.
         asyncio.get_running_loop().call_soon(self.ready.set)
 
     async def _detach(self) -> None:
@@ -350,7 +327,7 @@ class Bridge:
                 return [{"sessionUpdate": "plan", "entries": [e.model_dump() for e in change.plan.entries]}]
             case UserText():
                 if change.turn_no in self.mine and change.message.source == "turn":
-                    return []  # the editor shows its own prompt already
+                    return []
                 return [{"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": change.message.text}}]
             case Settings() if change.applied.applied:
                 return [{"sessionUpdate": "current_mode_update", "currentModeId": change.applied.settings.mode}]
@@ -366,7 +343,6 @@ class Bridge:
         return {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
 
     async def _ask(self, request: RequestView) -> None:
-        """One session/request_permission per request, whatever the reconnects: the editor's dialog stays open."""
         await self.ready.wait()
         client = self.client
         if client is None or request.request_id in self.asked:
@@ -388,12 +364,11 @@ class Bridge:
             return
         outcome = (result or {}).get("outcome") or {}
         if outcome.get("outcome") != "selected" or client is not self.client:
-            return  # cancelled: the turn's end resolves the request
+            return
         receipt = await client.command(AnswerRequest(request_id=request.request_id, option_id=str(outcome.get("optionId"))))
         if not receipt.ok and receipt.error != "already_answered":
             await self._say(f"\n\n[aidlc: the answer was refused: {receipt.error} {receipt.detail}]\n\n")
 
-    # ------------------------------------------------------------------ helpers
 
     async def _command(self, cmd):
         if self.client is None:

@@ -122,7 +122,6 @@ class Redactor:
         return tuple(self._values)
 
     def text(self, s: str) -> str:
-        """What may leave the pod: no credential value, and nothing Postgres cannot store."""
         s = UNSTORABLE.sub("\ufffd", s)
         for value in self._values:
             s = s.replace(value, REDACTED)

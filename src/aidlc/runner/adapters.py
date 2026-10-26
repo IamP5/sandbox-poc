@@ -97,7 +97,6 @@ class AgentInfra(Exception):
 
 
 async def wait_for_gateway(gateway: str, wait_s: float) -> None:
-    """Any HTTP answer counts as reachable; only connection errors for wait_s are infra."""
     loop = asyncio.get_running_loop()
     give_up, delay = loop.time() + wait_s, 0.25
     async with httpx.AsyncClient(timeout=10) as http:
@@ -457,7 +456,6 @@ KIRO_SESSION_KEYS = ("session_id", "sessionId", "conversation_id", "conversation
 
 
 async def fetch_kiro_key(gateway: str, grant: str, wait_s: float) -> str:
-    """The company's Kiro key, which the gateway hands only to an opted-in Kiro attempt's grant."""
     url = f"{gateway}/v1/vendor-credentials/kiro"
     headers = {"Authorization": f"Bearer {grant}"}
     loop = asyncio.get_running_loop()
