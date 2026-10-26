@@ -283,7 +283,7 @@ For comparison, a follow-up through the old long poll measured 0.34 s from POST 
 5. **Kiro is unverified.** No turn has run against a real Kiro account, so its modes, prompts and errors are untested. It stays `experimental`, with conservative caps (`auto`, `ask`, no steer, no model switch).
 6. **Subscription Claude stays turn by turn.** A live session on a person's own Claude plan needs either a stream-json translator over the CLI or a change in Anthropic's terms. Until then it has no streaming deltas, prompts or steering.
 7. **The Agent SDK and claude.ai login.** Anthropic's Agent SDK terms bar third-party products from offering claude.ai login. The live path hides the method (`--hide-claude-auth`), and `LIVE_CAPS` keeps subscription Claude off the live path. Legal should confirm that gateway-mode use of `claude-agent-acp` is inside the terms.
-8. **Question answers are stored unredacted.** A person types them, and they go to the agent and into `permission_answer.answer_values` as typed. Should we store only their shape?
+8. **Question answers are stored unredacted.** A person types them, and they go to the agent and into `permission_answer.unredacted_values` as typed. Should we store only their shape?
 9. **Delta fan-out at scale.** At what session count does NOTIFY for deltas need its own fan-out? Multi-replica dispatch-api was not tested on kind.
 10. **Local clients need a person's own credential.** `aidlc login` saves a tenant token and a name, which only kind trusts as `X-Actor`. Production needs the OIDC device flow, the same open question as [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) question 1.
 

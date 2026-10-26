@@ -131,7 +131,7 @@ class InsertAnswer:
     request_id: str
     decision: Decision
     option_id: str | None
-    values: dict | None
+    unredacted_values: dict | None
     reason: str
 
 

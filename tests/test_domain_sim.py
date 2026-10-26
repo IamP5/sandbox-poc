@@ -442,7 +442,7 @@ class World:
                 case InsertAnswer(attempt_no, rid, decision, option_id, values, reason):
                     assert all(x.request_id != rid for x in self.answers), "two answers to one request"
                     self.answers.append(PermissionAnswerRow(attempt_no=attempt_no, request_id=rid, answer_id=f"c{self.commands}",
-                                                            decision=decision, option_id=option_id, values=values,
+                                                            decision=decision, option_id=option_id, unredacted_values=values,
                                                             reason=reason, actor=actor.id, created_at=self.now))
                 case InsertAllowRule(rule) if rule not in self.rules:
                     self.rules.append(rule)

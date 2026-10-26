@@ -362,10 +362,10 @@ async def _apply(conn: asyncpg.Connection, task_id: str, command_id: str, actor:
         case InsertAnswer():
             await conn.execute(
                 """INSERT INTO permission_answer (task_id, request_id, attempt_no, answer_id, decision, option_id,
-                     answer_values, reason, actor)
+                     unredacted_values, reason, actor)
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)""",
                 task_id, effect.request_id, effect.attempt_no, command_id, effect.decision, effect.option_id,
-                effect.values, effect.reason, actor,
+                effect.unredacted_values, effect.reason, actor,
             )
         case InsertAllowRule(rule=rule):
             await conn.execute(

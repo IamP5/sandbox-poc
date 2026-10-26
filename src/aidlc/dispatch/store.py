@@ -351,7 +351,7 @@ def _request_row(row: asyncpg.Record) -> PermissionRequestRow:
 def _answer_row(row: asyncpg.Record) -> PermissionAnswerRow:
     return PermissionAnswerRow(
         attempt_no=row["attempt_no"], request_id=row["request_id"], answer_id=row["answer_id"], decision=row["decision"],
-        option_id=row["option_id"], values=row["answer_values"], reason=row["reason"], actor=row["actor"],
+        option_id=row["option_id"], unredacted_values=row["unredacted_values"], reason=row["reason"], actor=row["actor"],
         created_at=row["created_at"],
     )
 

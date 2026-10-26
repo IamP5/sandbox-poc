@@ -368,7 +368,7 @@ class PermissionAnswerRow(BaseModel):
     answer_id: str
     decision: Decision
     option_id: str | None = None
-    values: dict | None = None
+    unredacted_values: dict | None = None
     reason: str = ""
     actor: str
     created_at: datetime
@@ -982,7 +982,7 @@ def directives_for(view: AttemptView, current: int | None, *, now: datetime) -> 
     open_ids = {r.request_id for r in view.requests if r.attempt_no == n and r.resolved_at is None}
     answers = tuple(
         Answer(answer_id=a.answer_id, request_id=a.request_id, decision=a.decision, option_id=a.option_id,
-               values=a.values, reason=a.reason, actor=a.actor)
+               values=a.unredacted_values, reason=a.reason, actor=a.actor)
         for a in view.answers if a.attempt_no == n and a.request_id in open_ids
     )
     steers = tuple(

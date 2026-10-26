@@ -176,7 +176,7 @@ CREATE TABLE permission_answer (
   answer_id  text NOT NULL,
   decision   text NOT NULL CHECK (decision IN ('allow_once', 'allow_always', 'deny', 'answer')),
   option_id  text,
-  answer_values jsonb,
+  unredacted_values jsonb,
   reason     text NOT NULL DEFAULT '',
   actor      text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
