@@ -103,7 +103,7 @@ class Link:
         self._task = asyncio.create_task(self._run())
 
     def emit(self, type: EventType, data: dict | None = None, turn_no: int | None = None) -> None:
-        """Durable. Never waits on the network, like EventSink.emit."""
+        """Durable. Never waits on the network."""
         ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         self._unacked.append(RunnerEvent(seq=self._seq, ts=ts, type=type, turn_no=turn_no,
                                          data=_clip(self._scrub(data or {}))))

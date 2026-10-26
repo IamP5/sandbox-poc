@@ -21,7 +21,6 @@ from aidlc.contracts import (
     ApplySettings,
     Close,
     DigestStatus,
-    Directive,
     DirectiveSet,
     ExitCode,
     FinalReport,
@@ -57,7 +56,7 @@ from .acp import (
 from .adapters import AgentInfra, TurnContext, TurnOutcome, adapter_class, prompt_text
 from .dialects import DIALECTS, Dialect, SessionContext
 from .driver import drive, killpg
-from .events import EventSink, Gone, Ingest, IngestFailed
+from .events import Gone, Ingest, IngestFailed
 from .link import Link
 from .permissions import AgentRequest, PermissionBroker, Reply, denied, paused_s
 from .seat import CREDENTIAL_DIRS, Redactor, Seat, SeatClient, SeatUnavailable
@@ -160,12 +159,13 @@ class Running:
 
 
 class Session:
-    """One attempt: the clone, the inbox loop, at most one running turn, and the final report."""
+    """One attempt: the clone, the directive loop over the link, at most one running turn, and the final report.
+    The turn-by-turn CLI path runs each turn as one CLI process; LiveSession runs one ACP agent for all of them."""
 
-    def __init__(self, cfg: Config, ingest: Ingest, sink: EventSink | Link, redactor: Redactor) -> None:
+    def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
         self.cfg = cfg
         self.ingest = ingest
-        self.sink = sink
+        self.link = link
         self.redactor = redactor
         self.inp: RunnerInput | None = None
         self.seat: Seat | None = None  # subscription only
@@ -221,7 +221,7 @@ class Session:
                 code, out = await run_cmd(["sh", "-c", cmd], self.cfg.workspace, self.cfg.base_env(), VERIFY_TIMEOUT_S)
             except TimeoutError:
                 code, out = -1, f"timed out after {VERIFY_TIMEOUT_S}s"
-            self.sink.emit("verify.finished", {"command": cmd, "exit_code": code, "output_tail": out[-2000:]}, turn_no)
+            self.link.emit("verify.finished", {"command": cmd, "exit_code": code, "output_tail": out[-2000:]}, turn_no)
             if code != 0:
                 return False
         return True
@@ -231,7 +231,7 @@ class Session:
     async def run_turn(self, turn: RunTurn, stop: asyncio.Event) -> TurnReport:
         assert self.inp
         n = turn.turn_no
-        self.sink.emit("turn.started", {"instruction": turn.instruction, "resume": self.session_ref is not None}, n)
+        self.link.emit("turn.started", {"instruction": turn.instruction, "resume": self.session_ref is not None}, n)
         ctx = TurnContext(
             inp=self.inp, turn=turn, workspace=self.cfg.workspace, home=self.cfg.home, grant=self.cfg.grant,
             gateway_url=self.cfg.gateway_url, resume_ref=self.session_ref, egress_proxy_url=self.cfg.egress_proxy_url,
@@ -239,7 +239,7 @@ class Session:
             seat_env=self.seat.env() if self.seat else {},
         )
         adapter = adapter_class(self.inp.agent.kind)(ctx)
-        outcome = await drive(adapter, lambda type_, data: self.sink.emit(type_, data, n), turn.timeout_s, stop)
+        outcome = await drive(adapter, lambda type_, data: self.link.emit(type_, data, n), turn.timeout_s, stop)
         return await self.finish_turn(n, outcome)
 
     async def finish_turn(self, n: int, outcome: TurnOutcome, verify: bool = True) -> TurnReport:
@@ -269,9 +269,9 @@ class Session:
             agent_session_ref=outcome.session_ref, num_turns=outcome.num_turns, cost_usd=outcome.cost_usd,
             blocker=blocker.model_copy(update={"detail": redact(blocker.detail)[:500]}) if blocker else None,
         )
-        self.sink.emit("turn.finished", {"status": status, "reason": reason, "files_changed": report.files_changed,
+        self.link.emit("turn.finished", {"status": status, "reason": reason, "files_changed": report.files_changed,
                                          "verification_passed": verified}, n)
-        await self.sink.flush(5)
+        await self.link.flush(5)
         await self.ingest.put_turn_report(report)
         if status != "blocked":  # ingest hands a blocked turn out again once its blocker clears
             self.reported.add(n)
@@ -303,15 +303,20 @@ class Session:
         stop = asyncio.Event()
         self.running = Running(turn, stop, asyncio.create_task(self.run_turn(turn, stop)))
 
-    async def apply(self, directive: Directive) -> int | None:
-        """Act on one directive. Returns the exit code when the session is over."""
-        running = self.running
+    def state(self) -> None:
+        """What ingest hears on the link: the turn running now, ready, and signed_in on a subscription."""
+        self.link.set_state(self.running.turn.turn_no if self.running else None, True, self.signed_in())
+
+    async def apply(self, dset: DirectiveSet) -> int | None:
+        """The turn-by-turn CLI path acts on the set's turn slot only. Returns the exit code when the session is over."""
+        running, directive = self.running, dset.turn
         assert self.inp
         if isinstance(directive, RunTurn) and self.inp.purpose is Purpose.ENROLL:
             log.warning("ignoring run for turn %s: an enrollment takes no turns", directive.turn_no)
         elif isinstance(directive, RunTurn):
             if running is None and directive.turn_no not in self.reported:
                 self.start(directive)
+                self.state()
             elif running and running.turn.turn_no != directive.turn_no:
                 log.warning("ignoring run for turn %s while turn %s runs", directive.turn_no, running.turn.turn_no)
         elif isinstance(directive, Interrupt):
@@ -322,114 +327,13 @@ class Session:
                 running.stop.set()
                 await running.task
                 self.running = None
+            await self.shutdown()
             return await self.final(ExitCode.OK, "closed", directive.reason)
         return None
 
     async def serve(self) -> int:
+        """Apply each DirectiveSet ingest pushes, and tell it the state whenever the turn or the sign-in changes."""
         assert self.inp
-        watcher = asyncio.ensure_future(self.watch()) if self.seat else None
-        changed: asyncio.Future | None = None
-        try:
-            while True:
-                if self.running and self.running.task.done():
-                    report = self.running.task.result()
-                    self.running = None
-                    if report.status == "infra":
-                        return await self.final(ExitCode.INFRA, "infra", f"turn {report.turn_no}: {report.reason}")
-                if self.inp.purpose is Purpose.ENROLL and self.signed_in():
-                    # The broker holds the capture. Tell ingest, which records it as the enrollment's success, then end.
-                    await self.ingest.poll(0, ready=True, signed_in=True)
-                    return await self.final(ExitCode.OK, "closed", "enrolled")
-                current = self.running.turn.turn_no if self.running else 0
-                if self.seat:
-                    self.seat.changed.clear()
-                    changed = asyncio.ensure_future(self.seat.changed.wait())
-                poll = asyncio.ensure_future(self.ingest.poll(current, ready=True, signed_in=self.signed_in()))
-                waits: set[asyncio.Future] = {poll, *([self.running.task] if self.running else []),
-                                              *([changed, watcher] if changed and watcher else [])}
-                done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                if watcher in done:
-                    watcher.result()  # raises Gone when the broker says this attempt is over
-                if changed and not changed.done():
-                    changed.cancel()
-                if poll not in done:  # the turn ended or signed_in flipped: re-poll at once
-                    poll.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Gone, IngestFailed):
-                        await poll
-                    continue
-                if (code := await self.apply(poll.result())) is not None:
-                    return code
-        finally:
-            for fut in (watcher, changed):
-                if fut and not fut.done():
-                    fut.cancel()
-            if self.running and not self.running.task.done():
-                self.running.task.cancel()
-                with contextlib.suppress(BaseException):
-                    await self.running.task
-
-    async def final(self, exit_code: ExitCode, status: DigestStatus, reason: str) -> int:
-        if self.seat:
-            with contextlib.suppress(TimeoutError, Gone):
-                await asyncio.wait_for(self.seat_tick(), FINAL_SYNC_S)
-        try:
-            patch = await self.snapshot()
-        except InfraError as exc:
-            patch, reason = None, f"{reason}; snapshot failed: {exc}"
-        patch, reason, _ = clip_patch(patch, reason, "infra")
-        patch, reason, _ = self.withhold_secrets(patch, reason, "infra")
-        reason = self.redactor.text(reason)
-        digest = OutcomeDigest(exit_code=exit_code, status=status, reason=reason[: OutcomeDigest.MAX_REASON])
-        self.sink.emit("runner.finished", {"digest": digest.model_dump(mode="json")})
-        await self.sink.close(30)
-        await self.ingest.put_final_report(FinalReport(
-            base_sha=self.base_sha, patch=(patch.text or None) if patch else None,
-            files_changed=patch.files_changed if patch else 0, digest=digest,
-        ))
-        return int(exit_code)
-
-
-class LiveSession(Session):
-    """One live attempt: the link instead of the long poll, and one ACP agent process for every turn.
-
-    Each DirectiveSet is applied in field order, and every item is a no-op once applied: settings by rev, rules
-    as a set, answers by request_id, steers by steer_id, the turn slot by turn_no.
-    """
-
-    def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
-        super().__init__(cfg, ingest, link, redactor)
-        self.link = link
-        self.driver: AcpDriver | None = None
-        self.broker: PermissionBroker | None = None
-        self.streams = TextStreams(redactor, link.emit, link.delta)
-        self.settings: ApplySettings | None = None  # the newest desired settings
-        self.applied_rev: int | None = None  # the rev the agent runs with
-        self.stashed: dict[str, Steer] = {}  # accepted, not yet handed to the agent
-        self.steered: set[str] = set()
-        self.steer_wake = asyncio.Event()
-        self.interrupted: set[int] = set()
-        self.briefs: list[TurnBrief] = []  # this attempt's finished turns, for an agent that lost its session
-        self.cold = False  # the agent's session was lost: the next prompt carries the briefs
-        self.prompted = False  # the agent's current session has run a turn
-        self.turn_no: int | None = None
-        self.turn_started = 0.0
-        self.turn_timeout_s = 0
-        self.cost_usd: float | None = None
-
-    @property
-    def dialect(self) -> Dialect:
-        assert self.inp
-        return DIALECTS[self.inp.agent.kind]
-
-    def state(self) -> None:
-        self.link.set_state(self.running.turn.turn_no if self.running else None, True, self.signed_in())
-
-    # ------------------------------------------------------------------ the directive loop
-
-    async def serve(self) -> int:
-        assert self.inp and self.inp.live
-        self.broker = PermissionBroker(self.inp.attempt_no, self.inp.live.mode or "auto", self.link.emit,
-                                       self.inp.live.permission_timeout_s)
         self.state()
         watcher = asyncio.ensure_future(self.watch()) if self.seat else None
         changed: asyncio.Future | None = None
@@ -441,8 +345,11 @@ class LiveSession(Session):
                     self.state()
                     if report.status == "infra":
                         return await self.final(ExitCode.INFRA, "infra", f"turn {report.turn_no}: {report.reason}")
-                    if self.settings is not None and self.applied_rev != self.settings.rev:
-                        await self.configure()  # refused while the turn ran
+                    await self.between_turns()
+                if self.inp.purpose is Purpose.ENROLL and self.signed_in():
+                    # The broker holds the capture. Tell ingest, which records it as the enrollment's success, then end.
+                    self.state()
+                    return await self.final(ExitCode.OK, "closed", "enrolled")
                 if self.seat:
                     self.seat.changed.clear()
                     changed = asyncio.ensure_future(self.seat.changed.wait())
@@ -471,8 +378,79 @@ class LiveSession(Session):
                 self.running.task.cancel()
                 with contextlib.suppress(BaseException):
                     await self.running.task
-            if self.driver is not None:
-                await self.driver.close()
+            await self.shutdown()
+
+    async def between_turns(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        pass
+
+    async def final(self, exit_code: ExitCode, status: DigestStatus, reason: str) -> int:
+        if self.seat:
+            with contextlib.suppress(TimeoutError, Gone):
+                await asyncio.wait_for(self.seat_tick(), FINAL_SYNC_S)
+        try:
+            patch = await self.snapshot()
+        except InfraError as exc:
+            patch, reason = None, f"{reason}; snapshot failed: {exc}"
+        patch, reason, _ = clip_patch(patch, reason, "infra")
+        patch, reason, _ = self.withhold_secrets(patch, reason, "infra")
+        reason = self.redactor.text(reason)
+        digest = OutcomeDigest(exit_code=exit_code, status=status, reason=reason[: OutcomeDigest.MAX_REASON])
+        self.link.emit("runner.finished", {"digest": digest.model_dump(mode="json")})
+        await self.link.close(30)
+        await self.ingest.put_final_report(FinalReport(
+            base_sha=self.base_sha, patch=(patch.text or None) if patch else None,
+            files_changed=patch.files_changed if patch else 0, digest=digest,
+        ))
+        return int(exit_code)
+
+
+class LiveSession(Session):
+    """One live attempt: the link instead of the long poll, and one ACP agent process for every turn.
+
+    Each DirectiveSet is applied in field order, and every item is a no-op once applied: settings by rev, rules
+    as a set, answers by request_id, steers by steer_id, the turn slot by turn_no.
+    """
+
+    def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
+        super().__init__(cfg, ingest, link, redactor)
+        self.driver: AcpDriver | None = None
+        self.broker: PermissionBroker | None = None
+        self.streams = TextStreams(redactor, link.emit, link.delta)
+        self.settings: ApplySettings | None = None  # the newest desired settings
+        self.applied_rev: int | None = None  # the rev the agent runs with
+        self.stashed: dict[str, Steer] = {}  # accepted, not yet handed to the agent
+        self.steered: set[str] = set()
+        self.steer_wake = asyncio.Event()
+        self.interrupted: set[int] = set()
+        self.briefs: list[TurnBrief] = []  # this attempt's finished turns, for an agent that lost its session
+        self.cold = False  # the agent's session was lost: the next prompt carries the briefs
+        self.prompted = False  # the agent's current session has run a turn
+        self.turn_no: int | None = None
+        self.turn_started = 0.0
+        self.turn_timeout_s = 0
+        self.cost_usd: float | None = None
+
+    @property
+    def dialect(self) -> Dialect:
+        assert self.inp
+        return DIALECTS[self.inp.agent.kind]
+
+    async def serve(self) -> int:
+        assert self.inp and self.inp.live
+        self.broker = PermissionBroker(self.inp.attempt_no, self.inp.live.mode or "auto", self.link.emit,
+                                       self.inp.live.permission_timeout_s)
+        return await super().serve()
+
+    async def between_turns(self) -> None:
+        if self.settings is not None and self.applied_rev != self.settings.rev and self.driver is not None:
+            await self.configure()  # refused while the turn ran
+
+    async def shutdown(self) -> None:
+        if self.driver is not None:
+            await self.driver.close()
 
     async def apply(self, dset: DirectiveSet) -> int | None:
         assert self.broker
@@ -501,8 +479,7 @@ class LiveSession(Session):
                 running.stop.set()
                 await running.task
                 self.running = None
-            if self.driver is not None:
-                await self.driver.close()
+            await self.shutdown()
             return await self.final(ExitCode.OK, "closed", turn.reason)
         return None
 
@@ -528,7 +505,7 @@ class LiveSession(Session):
 
     def report_settings(self, want: ApplySettings, applied: Applied) -> None:
         self.applied_rev = want.rev
-        self.sink.emit("session.settings", SessionSettingsApplied(
+        self.link.emit("session.settings", SessionSettingsApplied(
             rev=want.rev, settings=want.settings, applied=applied.applied, reason=applied.reason,
             available_modes=applied.available_modes, available_models=applied.available_models).model_dump(mode="json"))
 
@@ -552,14 +529,14 @@ class LiveSession(Session):
                 self.streams.text(n or 0, kind, text, message_id)
             case ToolUpdate(call=call):
                 self.streams.break_block()
-                self.sink.emit("agent.tool_call", call.model_dump(mode="json"), n)
+                self.link.emit("agent.tool_call", call.model_dump(mode="json"), n)
             case PlanUpdate(plan=plan):
-                self.sink.emit("agent.plan", plan.model_dump(mode="json"), n)
+                self.link.emit("agent.plan", plan.model_dump(mode="json"), n)
             case UsageUpdate(data=data):
                 cost = data.get("cost")
                 if isinstance(cost, dict) and isinstance(cost.get("amount"), int | float):
                     self.cost_usd = float(cost["amount"])
-                self.sink.emit("agent.usage", data, n)
+                self.link.emit("agent.usage", data, n)
 
     # ------------------------------------------------------------------ one turn
 
@@ -592,7 +569,7 @@ class LiveSession(Session):
         reloaded = await self.driver.restart()
         self.cold = self.cold or not reloaded
         self.prompted = self.prompted and reloaded
-        self.sink.emit("agent.restarted", AgentRestarted(reason=reason, reloaded=reloaded).model_dump(), self.turn_no)
+        self.link.emit("agent.restarted", AgentRestarted(reason=reason, reloaded=reloaded).model_dump(), self.turn_no)
 
     async def run_turn(self, turn: RunTurn, stop: asyncio.Event) -> TurnReport:
         assert self.inp and self.broker
@@ -605,8 +582,8 @@ class LiveSession(Session):
             return await self.finish_turn(n, TurnOutcome("infra", f"the agent did not start: {exc}"[:2000]))
         history = turn.history or (tuple(self.briefs) if self.cold else ())
         self.cold = False
-        self.sink.emit("user.message", UserMessage(source="turn", actor="", text=turn.instruction).model_dump(), n)
-        self.sink.emit("turn.started", {"instruction": turn.instruction, "resume": self.prompted}, n)
+        self.link.emit("user.message", UserMessage(source="turn", actor="", text=turn.instruction).model_dump(), n)
+        self.link.emit("turn.started", {"instruction": turn.instruction, "resume": self.prompted}, n)
         self.turn_no, self.turn_started, self.turn_timeout_s = n, asyncio.get_running_loop().time(), turn.timeout_s
         prompt = asyncio.ensure_future(driver.prompt(prompt_text(turn.instruction, history), n))
         pump = asyncio.ensure_future(self.pump_steers(n))
@@ -704,7 +681,7 @@ class LiveSession(Session):
                 del self.stashed[steer.steer_id]
                 self.steered.add(steer.steer_id)
                 if await self.driver.steer(steer.text):
-                    self.sink.emit("user.message", UserMessage(source="steer", steer_id=steer.steer_id,
+                    self.link.emit("user.message", UserMessage(source="steer", steer_id=steer.steer_id,
                                                                actor=steer.actor, text=steer.text).model_dump(), n)
             self.steer_wake.clear()
             await self.steer_wake.wait()
@@ -717,8 +694,7 @@ def clip_patch(patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Pa
     return patch, reason, status
 
 
-def open_seat(cfg: Config, inp: RunnerInput, http: httpx.AsyncClient, redactor: Redactor, sink: EventSink | Link
-              ) -> Seat | None:
+def open_seat(cfg: Config, inp: RunnerInput, http: httpx.AsyncClient, redactor: Redactor, link: Link) -> Seat | None:
     """The attempt's seat, or None in gateway mode. A stored credential needs the broker; an unstored one must not
     have it (its pool has no route there anyway)."""
     sub = inp.agent.subscription
@@ -729,7 +705,7 @@ def open_seat(cfg: Config, inp: RunnerInput, http: httpx.AsyncClient, redactor: 
         if not cfg.broker_url:
             raise SeatUnavailable("BROKER_URL is not set for a stored subscription")
         client = SeatClient(http, cfg.broker_url, cfg.grant, cfg.ingest_retry_s)
-    return Seat(sub, inp.purpose, cfg.home, client, redactor, lambda data: sink.emit("runner.error", data))
+    return Seat(sub, inp.purpose, cfg.home, client, redactor, lambda data: link.emit("runner.error", data))
 
 
 def write_task_files(workspace: Path, inp: RunnerInput) -> None:
@@ -768,22 +744,16 @@ async def attempt(cfg: Config) -> int:
             httpx.AsyncClient(timeout=30, trust_env=False, verify=cfg.broker_ca or True) as broker_http:
         ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.ingest_retry_s)
         redactor = Redactor()
-        sink: EventSink | Link | None = None
+        link: Link | None = None
         try:
             inp = await ingest.get_input()
-            session: Session
-            if inp.live is None:
-                sink = EventSink(ingest, redactor.scrub)
-                session = Session(cfg, ingest, sink, redactor)
-            else:
-                sink = Link(cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, redactor.scrub,
-                            cfg.ingest_retry_s)
-                session = LiveSession(cfg, ingest, sink, redactor)
-            sink.start()
+            link = Link(cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, redactor.scrub, cfg.ingest_retry_s)
+            link.start()
+            session = Session(cfg, ingest, link, redactor) if inp.live is None else LiveSession(cfg, ingest, link, redactor)
             session.inp = inp
-            sink.emit("runner.started", {"pid": os.getpid(), "agent": grant.agent.value})
+            link.emit("runner.started", {"pid": os.getpid(), "agent": grant.agent.value})
             try:
-                session.seat = open_seat(cfg, inp, broker_http, redactor, sink)
+                session.seat = open_seat(cfg, inp, broker_http, redactor, link)
                 if inp.repo is not None:
                     await session.clone(inp)
                 if session.seat:
@@ -791,7 +761,7 @@ async def attempt(cfg: Config) -> int:
             except (InfraError, SeatUnavailable) as exc:
                 return await session.final(ExitCode.INFRA, "infra", str(exc))
             if inp.repo is not None:
-                sink.emit("repo.cloned", {"repo": inp.repo.name, "base_ref": inp.repo.base_ref,
+                link.emit("repo.cloned", {"repo": inp.repo.name, "base_ref": inp.repo.base_ref,
                                           "base_sha": session.base_sha})
             return await session.serve()
         except Gone:
@@ -801,8 +771,8 @@ async def attempt(cfg: Config) -> int:
             log.error("%s", exc)
             return int(ExitCode.INFRA)
         finally:
-            if sink is not None:
-                sink.abort()
+            if link is not None:
+                link.abort()
 
 
 async def daemon(cfg: Config) -> int:

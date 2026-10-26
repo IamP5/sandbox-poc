@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -12,11 +13,32 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import pytest
+import uvicorn
+from fastapi import Body, FastAPI, Header, WebSocket, WebSocketDisconnect
+from pydantic import TypeAdapter
 
-from aidlc.contracts import SUBSCRIPTIONS, AgentKind, FinalReport, Purpose, RunnerEvent, RunnerInput, TurnReport
+from aidlc.contracts import (
+    LINK_GONE,
+    SUBSCRIPTIONS,
+    Ack,
+    AgentKind,
+    ApplySettings,
+    DirectiveSet,
+    Directives,
+    Events,
+    FinalReport,
+    Hello,
+    LinkState,
+    LiveSettings,
+    Purpose,
+    RunnerEvent,
+    RunnerFrame,
+    RunnerInput,
+    TurnDirective,
+    TurnReport,
+)
 from aidlc.grant import AttemptGrant, new_keypair, sign
 from aidlc.runner import daemon as daemon_mod
 from aidlc.runner.daemon import SECRET_IN_PATCH, Config, daemon
@@ -30,6 +52,8 @@ GRANT = sign(AttemptGrant(task_id=TASK_ID, attempt_no=1, sandbox_id="sb-1", tena
 BASE = f"/internal/v1/attempts/{TASK_ID}/1"
 WAIT = {"kind": "wait"}
 GONE = object()
+TURN = TypeAdapter(TurnDirective)
+RUNNER_FRAME = TypeAdapter(RunnerFrame)
 
 
 def run(n: int, instruction: str = "Implement Unit 'orders'.", timeout_s: int = 60) -> dict:
@@ -54,8 +78,13 @@ class Server:
         self.server.shutdown()
 
 
-class FakeIngest(Server):
-    """Ingest as the control plane drives it: `script(self, current)` picks each poll's directive."""
+class FakeIngest:
+    """Ingest as the control plane drives it, over the link. Once the runner says it is ready, `script(self, current)`
+    picks the turn slot of the DirectiveSet on every frame and every TICK_S, the way each long poll used to; each
+    evaluation is a poll in `polls` and `signed`. The set is pushed when it changes, and after each Hello or
+    LinkState. /input and the report PUTs are plain HTTP on the same port."""
+
+    TICK_S = 0.05
 
     def __init__(self, inp: dict, script: Callable, trail: list | None = None) -> None:
         self.inp = inp
@@ -69,66 +98,99 @@ class FakeIngest(Server):
         self.final: FinalReport | None = None
         self.bad_auth = 0
         self.workspace: Path | None = None
+        self.state: tuple[int | None, bool, bool | None] = (None, False, None)
         fake = self
+        app = FastAPI()
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
+        def seen(authorization: str | None) -> None:
+            fake.requests += 1
+            if authorization != f"Bearer {GRANT}":
+                fake.bad_auth += 1
 
-            def _reply(self, code: int, body: object = None) -> None:
-                data = json.dumps(body).encode() if body is not None else b""
-                self.send_response(code)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+        @app.get(f"{BASE}/input")
+        def get_input(authorization: str | None = Header(None)) -> dict:
+            seen(authorization)
+            return fake.inp
 
-            def _route(self) -> str:
-                fake.requests += 1
-                if self.headers.get("authorization") != f"Bearer {GRANT}":
-                    fake.bad_auth += 1
-                path = urlparse(self.path).path
-                assert path.startswith(BASE), path
-                return path.removeprefix(BASE)
+        @app.put(f"{BASE}/report")
+        def put_final(body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
+            seen(authorization)
+            assert fake.final is None, "FinalReport is sent once"
+            fake.final = FinalReport.model_validate(body)
+            return {}
 
-            def _body(self) -> dict:
-                return json.loads(self.rfile.read(int(self.headers["content-length"])))
+        @app.put(BASE + "/turns/{turn_no}/report")
+        def put_turn(turn_no: int, body: dict = Body(...), authorization: str | None = Header(None)) -> dict:
+            seen(authorization)
+            report = TurnReport.model_validate(body)
+            assert report.turn_no == turn_no
+            fake.turns[turn_no] = report
+            return {}
 
-            def do_GET(self):
-                path = self._route()
-                if path == "/input":
-                    return self._reply(200, fake.inp)
-                assert path == "/inbox", path
-                q = parse_qs(urlparse(self.path).query)
-                current, ready = int(q["current"][0]), int(q["ready"][0])
-                fake.polls.append((current, ready))
-                fake.signed.append(int(q["signed_in"][0]) if "signed_in" in q else None)
-                fake.trail.append(("poll", fake.signed[-1]))
-                directive = fake.script(fake, current)
-                if directive is GONE:
-                    return self._reply(410)
-                if directive == WAIT:
-                    time.sleep(0.05)
-                self._reply(200, directive)
+        @app.websocket(f"{BASE}/link")
+        async def link(ws: WebSocket) -> None:
+            seen(ws.headers.get("authorization"))
+            await ws.accept()
+            await fake.serve(ws)
 
-            def do_POST(self):
-                assert self._route() == "/events"
-                for e in self._body()["events"]:
-                    fake.events[e["seq"]] = RunnerEvent.model_validate(e)
-                self._reply(200, {})
+        class Quiet(uvicorn.Server):
+            @contextlib.contextmanager
+            def capture_signals(self):  # a server thread cannot install signal handlers
+                yield
 
-            def do_PUT(self):
-                path, body = self._route(), self._body()
-                if path == "/report":
-                    assert fake.final is None, "FinalReport is sent once"
-                    fake.final = FinalReport.model_validate(body)
-                else:
-                    report = TurnReport.model_validate(body)
-                    assert path == f"/turns/{report.turn_no}/report"
-                    fake.turns[report.turn_no] = report
-                self._reply(200, {})
+        self.server = Quiet(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off"))
+        threading.Thread(target=self.server.run, daemon=True).start()
+        while not self.server.started:
+            time.sleep(0.01)
+        self.url = f"http://127.0.0.1:{self.server.servers[0].sockets[0].getsockname()[1]}"
 
-        super().__init__(Handler)
+    def stop(self) -> None:
+        self.server.should_exit = True
+
+    async def serve(self, ws: WebSocket) -> None:
+        pushed: DirectiveSet | None = None
+
+        async def push(always: bool) -> bool:
+            nonlocal pushed
+            current, ready, signed_in = self.state
+            if not ready:
+                return True
+            self.polls.append((current or 0, 1))
+            self.signed.append(None if signed_in is None else int(signed_in))
+            self.trail.append(("poll", self.signed[-1]))
+            directive = self.script(self, current or 0)
+            if directive is GONE:
+                await ws.close(LINK_GONE)
+                return False
+            turn = None if directive == WAIT else TURN.validate_python(directive)
+            dset = DirectiveSet(settings=ApplySettings(rev=0, settings=LiveSettings(mode="auto")), turn=turn)
+            if always or dset != pushed:
+                await ws.send_text(Directives(set=dset).model_dump_json())
+                pushed = dset
+            return True
+
+        frames = asyncio.ensure_future(ws.receive_text())
+        try:
+            while True:
+                done, _ = await asyncio.wait({frames}, timeout=self.TICK_S)
+                if not done:
+                    if not await push(always=False):
+                        return
+                    continue
+                frame = RUNNER_FRAME.validate_json(frames.result())
+                frames = asyncio.ensure_future(ws.receive_text())
+                if isinstance(frame, Hello | LinkState):
+                    self.state = (frame.current, frame.ready, frame.signed_in)
+                    if not await push(always=True):
+                        return
+                elif isinstance(frame, Events):
+                    for e in frame.events:
+                        self.events.setdefault(e.seq, e)
+                    await ws.send_text(Ack(upto_seq=max(e.seq for e in frame.events)).model_dump_json())
+        except WebSocketDisconnect:
+            return
+        finally:
+            frames.cancel()
 
     def types(self, turn_no: int | None = None) -> list[str]:
         return [e.type for s, e in sorted(self.events.items()) if turn_no is None or e.turn_no == turn_no]
@@ -249,7 +311,7 @@ def test_two_turns_resume_and_close_with_terminal_edits(tmp_path, git_url, gatew
     assert "tests/test_aidlc_01jbx3orders_t2.py" in t2.patch and t2.files_changed == 4
     assert ".aidlc" not in t2.patch and "__pycache__" not in t2.patch
     assert gateway.calls - calls == 2
-    assert (1, 1) in ing.polls, "polling continued while turn 1 ran"
+    assert (1, 1) in ing.polls, "the link reported turn 1 while it ran"
     assert ing.final.digest.status == "closed" and ing.final.digest.exit_code == 0
     assert "NOTES.md" in ing.final.patch and ing.final.files_changed == 5
     assert ing.final.base_sha == t1.base_sha
