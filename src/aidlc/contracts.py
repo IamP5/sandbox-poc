@@ -1,14 +1,14 @@
 """The contract between the control plane and the sandbox runner, and the agent registry both read.
 
-The runner is a per-attempt daemon. The reconciler starts it once through execd with the grant in that
-command's env. From then on it holds one outbound WebSocket to ingest (the link): a whole DirectiveSet comes
+The runner is a per-attempt daemon. The reconciler starts it once through execd with the grant and the link key in
+that command's env. From then on it holds one outbound WebSocket to ingest (the link): a whole DirectiveSet comes
 down, events and deltas go up, and it PUTs one TurnReport per turn and one FinalReport before it exits. Nothing calls into the sandbox per turn, and nothing is mounted
 into it: pool sandboxes take no per-request volumes.
 
 The live agent's own protocol, ACP over stdio, never leaves the pod: the runner normalizes it into the
 event payloads here.
 
-Runner env: AIDLC_GRANT, INGEST_URL, GATEWAY_URL, GIT_URL (read-only clone).
+Runner env: AIDLC_GRANT, AIDLC_LINK_KEY, INGEST_URL, GATEWAY_URL, GIT_URL (read-only clone).
 The sandbox never pushes. The control plane publishes each checkpoint as a commit on aidlc/<task_id>.
 """
 from __future__ import annotations
@@ -26,6 +26,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 GRANT_ENV = "AIDLC_GRANT"
 GRANT_HEADER = "Authorization"  # value: "Bearer <grant>"
+# Per attempt, beside the grant. Only the runner holds it: the agent child, which holds the grant as its API key,
+# never sees it, so the agent cannot open or supersede the link.
+LINK_KEY_ENV = "AIDLC_LINK_KEY"
+LINK_KEY_HEADER = "X-AIDLC-Link-Key"
 
 
 class ExitCode(IntEnum):
@@ -848,7 +852,8 @@ class DirectiveSet(BaseModel):
 
 
 # --------------------------------------------------------------------------- the link (runner <-> ingest WS)
-# The runner dials one WebSocket to ingest with "Authorization: Bearer <grant>" on the upgrade. 401 = bad grant.
+# The runner dials one WebSocket to ingest with "Authorization: Bearer <grant>" and LINK_KEY_HEADER on the upgrade.
+# 401 = a bad grant or link key.
 # 410 at the upgrade, or LINK_GONE later, = the attempt is no longer the task's live one: exit 0 without a
 # FinalReport, as today. GET /input and the report PUTs stay plain HTTP.
 

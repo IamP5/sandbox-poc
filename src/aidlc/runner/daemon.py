@@ -17,6 +17,7 @@ import httpx
 
 from aidlc.contracts import (
     GRANT_ENV,
+    LINK_KEY_ENV,
     AgentRestarted,
     ApplySettings,
     Close,
@@ -94,6 +95,7 @@ class Config:
     broker_url: str | None = None  # credential-broker; set only in pools whose profile stores the credential
     broker_ca: str | None = None  # the broker's TLS CA bundle; None = system roots
     seat_tick_s: float = 5
+    link_key: str = ""  # the link's own credential; never in an agent child's env
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -114,6 +116,7 @@ class Config:
             broker_url=env.get("BROKER_URL") or None,
             broker_ca=env.get("BROKER_CA_FILE") or None,
             seat_tick_s=float(env.get("AIDLC_SEAT_TICK_S", "5")),
+            link_key=env.get(LINK_KEY_ENV, ""),
         )
 
     def base_env(self) -> dict[str, str]:
@@ -749,7 +752,8 @@ async def attempt(cfg: Config) -> int:
         link: Link | None = None
         try:
             inp = await ingest.get_input()
-            link = Link(cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, redactor.scrub, cfg.ingest_retry_s)
+            link = Link(cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, redactor.scrub, cfg.ingest_retry_s,
+                        link_key=cfg.link_key)
             link.start()
             session = Session(cfg, ingest, link, redactor) if inp.live is None else LiveSession(cfg, ingest, link, redactor)
             session.inp = inp

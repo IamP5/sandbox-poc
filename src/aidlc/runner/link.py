@@ -1,4 +1,4 @@
-"""The link: the live runner's one WebSocket to ingest, dialed out with the grant on the upgrade.
+"""The link: the live runner's one WebSocket to ingest, dialed out with the grant and the link key on the upgrade.
 
 Up: Hello on every connect, LinkState on change, Events (the durable lane) and Delta (ephemeral). Down:
 Directives (the attempt's whole desired state) and Ack. GET /input and the report PUTs stay plain HTTP.
@@ -31,6 +31,7 @@ from aidlc.contracts import (
     DELTA_MAX_CHARS,
     GRANT_HEADER,
     LINK_GONE,
+    LINK_KEY_HEADER,
     LINK_PATH,
     LINK_SUPERSEDED,
     Ack,
@@ -76,12 +77,12 @@ def urgent(type_: EventType) -> bool:
 
 class Link:
     def __init__(self, ingest_url: str, task_id: str, attempt_no: int, grant: str, scrub: Callable[[object], object],
-                 retry_s: float = 300) -> None:
+                 retry_s: float = 300, link_key: str = "") -> None:
         self.url = link_url(ingest_url, task_id, attempt_no)
         self.retry_s = retry_s
         self.gone = asyncio.Event()
         self.ended: Exception | None = None  # Gone, IngestFailed or IngestUnreachable once the link gave up
-        self._headers = {GRANT_HEADER: f"Bearer {grant}"}
+        self._headers = {GRANT_HEADER: f"Bearer {grant}", **({LINK_KEY_HEADER: link_key} if link_key else {})}
         self._scrub = scrub  # the redactor: no credential value the runner knows leaves in an event
         self._seq = 0
         self._unacked: list[RunnerEvent] = []

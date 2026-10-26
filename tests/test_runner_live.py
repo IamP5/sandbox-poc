@@ -24,6 +24,8 @@ from websockets.http11 import Response
 from aidlc.contracts import (
     DELTA_MAX_CHARS,
     LINK_GONE,
+    LINK_KEY_ENV,
+    LINK_KEY_HEADER,
     LIVE_CAPS,
     AgentKind,
     AllowRule,
@@ -66,6 +68,7 @@ GRANT = sign(AttemptGrant(task_id=TASK_ID, attempt_no=1, sandbox_id="sb-1", tena
 BASE = f"/internal/v1/attempts/{TASK_ID}/1"
 VERIFY = f"{sys.executable} -m pytest -q -p no:cacheprovider tests"
 STUB_SECRET = "sk-ant-oat01-STUBSECRETSTUBSECRET2"
+LINK_KEY = "link-key-0123456789abcdef"
 GONE = object()
 RUNNER_FRAME = TypeAdapter(RunnerFrame)
 OPTIONS = (RequestOption(option_id="allow", kind="allow_once", label="Allow"),
@@ -313,13 +316,19 @@ def test_dialects_cover_every_agent_and_map_exactly_their_modes():
 
 
 @pytest.mark.parametrize("kind", list(AgentKind))
-def test_the_grant_reaches_a_live_agent_only_as_its_gateway_key(kind, tmp_path):
+def test_the_grant_reaches_a_live_agent_only_as_its_gateway_key_and_the_link_key_never(kind, tmp_path, monkeypatch):
+    monkeypatch.setenv(LINK_KEY_ENV, LINK_KEY)
     inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": kind})
     ctx = SessionContext(inp=inp, workspace=tmp_path, home=tmp_path, grant=GRANT, gateway_url="http://gw")
     env = DIALECTS[kind].env(ctx)
-    assert "AIDLC_GRANT" not in env
+    assert "AIDLC_GRANT" not in env and LINK_KEY_ENV not in env and LINK_KEY not in env.values()
     assert {k for k, v in env.items() if v == GRANT} <= {"ANTHROPIC_AUTH_TOKEN", "GW_TOKEN",
                                                          "COPILOT_PROVIDER_BEARER_TOKEN"}
+
+
+def test_the_runner_reads_the_link_key_from_its_start_env():
+    env = {"INGEST_URL": "http://i", "GATEWAY_URL": "http://g", "GIT_URL": "http://git", LINK_KEY_ENV: LINK_KEY}
+    assert Config.from_env(env).link_key == LINK_KEY
 
 
 # --------------------------------------------------------------------------- the permission broker
@@ -513,6 +522,7 @@ class FakeLinkServer:
         self.sent_events: list[int] = []  # every seq received, with repeats
         self.connects = 0
         self.bad_auth = 0
+        self.link_keys: list[str | None] = []
         self.refuse: int | None = None  # HTTP status for the next upgrade
         self.conn: ServerConnection | None = None
         self.pushed: DirectiveSet | None = None
@@ -531,6 +541,7 @@ class FakeLinkServer:
     def check(self, conn: ServerConnection, request) -> Response | None:
         if request.headers.get("Authorization") != f"Bearer {GRANT}":
             self.bad_auth += 1
+        self.link_keys.append(request.headers.get(LINK_KEY_HEADER))
         if self.refuse is not None:
             return Response(self.refuse, "refused", Headers(), b"")
         return None
@@ -728,7 +739,7 @@ class LiveHarness:
             grant=GRANT, ingest_url=f"http://127.0.0.1:{self.http.server_port}", gateway_url=gateway.url,
             git_url=git_url, egress_proxy_url=None, home=tmp_path / "home", workspace=tmp_path / "repo",
             runner_dir=tmp_path / "runner", path=os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5,
-            ingest_retry_s=3)
+            ingest_retry_s=3, link_key=LINK_KEY)
 
     async def run(self, monkeypatch, timeout: float = 90) -> int:
         url = await self.link.start()
@@ -780,6 +791,7 @@ async def test_live_batch_runs_turns_on_one_agent_and_never_asks(tmp_path, git_u
         assert all(text[d.offset:d.offset + len(d.text)] == d.text for d in deltas), "both lanes agree"
     assert [e.data["status"] for e in f.of("agent.tool_call", 1)] == ["pending", "in_progress", "completed"]
     assert f.hellos[0].ready is False and f.states[0].ready is True and f.bad_auth == 0
+    assert f.link_keys and set(f.link_keys) == {LINK_KEY}, "every upgrade carries the link key"
 
 
 def answering(decision: str, mode: str = "ask", **kw) -> Callable:
