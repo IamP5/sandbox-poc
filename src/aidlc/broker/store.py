@@ -12,10 +12,10 @@ from dataclasses import dataclass
 
 import asyncpg
 
-from aidlc.broker.sealing import Sealed, seat_context
+from aidlc.broker.sealing import Sealed
 from aidlc.contracts import SUBSCRIPTIONS, AgentKind, AuthMode
 from aidlc.dispatch.domain import SeatKey
-from aidlc.dispatch.store import ticket_sha256
+from aidlc.dispatch.store import take_seat_lock, ticket_sha256
 from aidlc.grant import AttemptGrant
 from aidlc.seats import GrantFacts, Holder, Seat, SeatState, SeatStatus, Step, TenantSubscription
 
@@ -52,8 +52,14 @@ class Tx:
         return GrantFacts(key=SeatKey(grant.tenant, grant.owner, grant.agent), task_id=grant.task_id,
                           attempt_no=grant.attempt_no, purpose=grant.purpose, live_and_bound=live)
 
+    async def attempt_seat(self, grant: AttemptGrant) -> tuple[GrantFacts, Seat, Sealed | None]:
+        """The grant's seat locked, then its attempt read under that lock. A revoke takes the same lock before it
+        cancels the attempt, so no call that reads the attempt live writes after the revoke."""
+        seat, sealed = await self.lock_seat(SeatKey(grant.tenant, grant.owner, grant.agent))
+        return await self.facts(grant), seat, sealed
+
     async def lock_seat(self, key: SeatKey) -> tuple[Seat, Sealed | None]:
-        await self.conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", seat_context(key).decode())
+        await take_seat_lock(self.conn, key)
         row = await self.conn.fetchrow(
             """SELECT state, generation, kek_id, wrapped_dek, nonce, sealed FROM seat_credential
                WHERE tenant_id = $1 AND owner = $2 AND agent = $3 FOR UPDATE""",

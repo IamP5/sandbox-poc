@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
 import time
+from contextlib import asynccontextmanager
 
 import asyncpg
 import httpx
@@ -354,6 +356,47 @@ async def test_checkout_after_revoke_is_409_and_a_new_enrollment_reconnects(brok
     await enrolled(broker, api, rec, AUTH_V2)
     row = await seat_row(admin)
     assert (row["state"], row["generation"]) == ("connected", 3)
+
+
+class PausedStore(BrokerStore):
+    """A revoke lands right after the broker read the attempt's liveness: the read waits for it, up to a moment."""
+
+    def __init__(self, pool, read: asyncio.Event, revoked: asyncio.Event) -> None:
+        super().__init__(pool)
+        self.read, self.revoked = read, revoked
+
+    @asynccontextmanager
+    async def tx(self):
+        async with super().tx() as tx:
+            real = tx.facts
+
+            async def facts(grant):
+                got = await real(grant)
+                self.read.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.revoked.wait(), 0.5)
+                return got
+
+            tx.facts = facts
+            yield tx
+
+
+async def test_a_revoke_wins_over_an_enrollment_check_in_that_read_its_attempt_first(broker_pool, keys, api, rec, admin):
+    e = await attempt(api, rec, purpose=Purpose.ENROLL)
+    read, revoked = asyncio.Event(), asyncio.Event()
+
+    async def revoke() -> None:
+        await read.wait()
+        await api.revoke_seat(CODEX, OWNER)
+        revoked.set()
+
+    app = build_broker_app(PausedStore(broker_pool, read, revoked), keys, PUBLIC)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://broker") as client:
+        await asyncio.gather(
+            client.post("/v1/seat/checkin", headers=e.headers(), json={"base_generation": 0, "material": codex(AUTH_V1)}),
+            revoke())
+    row = await seat_row(admin)
+    assert row is None or (row["state"], row["sealed"]) == ("revoked", None), "nothing connected outlives the revoke"
 
 
 # --------------------------------------------------------------------------- deposit

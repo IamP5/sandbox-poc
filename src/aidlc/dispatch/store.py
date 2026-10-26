@@ -23,6 +23,7 @@ from typing import Any
 
 import asyncpg
 
+from aidlc.broker.sealing import seat_context
 from aidlc.contracts import SUBSCRIPTIONS, AgentKind, Blocker, Directive, FinalReport, RunnerInput, TurnReport, Wait
 from aidlc.dispatch.domain import (
     AttemptRef,
@@ -255,6 +256,12 @@ def _task_record(row: asyncpg.Record) -> TaskRecord:
 
 def ticket_sha256(ticket: str) -> str:
     return hashlib.sha256(ticket.encode()).hexdigest()
+
+
+async def take_seat_lock(conn: asyncpg.Connection, seat: SeatKey) -> None:
+    """The seat's transaction lock. Every credential write takes it first (the broker's calls and revoke), so they
+    run one at a time even before the seat has a row."""
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", seat_context(seat).decode())
 
 
 def _spec(raw: dict) -> TaskSpec:
@@ -526,10 +533,11 @@ class ApiStore:
         return ticket
 
     async def revoke_seat(self, seat: SeatKey, actor: str) -> Revoked:
-        """One transaction: shred the stored credential (state revoked, generation bumped so no earlier check-in can
-        write it back), hard-cancel the owner's live tasks of that agent, and record who asked. A graceful close would
+        """One transaction under the broker's seat lock: shred the stored credential (state revoked, generation bumped
+        so no earlier check-in can write it back), hard-cancel the owner's live tasks of that agent, and record who asked. A graceful close would
         let a final check-in race the shred. Running it again shreds nothing and cancels nothing new."""
         async with self.pool.acquire() as conn, conn.transaction():
+            await take_seat_lock(conn, seat)
             generation = await conn.fetchval(
                 """UPDATE seat_credential SET state = 'revoked', generation = generation + 1,
                      sealed = NULL, wrapped_dek = NULL, nonce = NULL, kek_id = NULL

@@ -153,8 +153,7 @@ def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: by
         """Material for a work attempt; an enrollment learns only the generation it will check in against."""
         grant = grant_of(request)
         async with store.tx() as tx:
-            g = await tx.facts(grant)
-            seat, sealed = await tx.lock_seat(g.key)
+            g, seat, sealed = await tx.attempt_seat(grant)
             step = checkout(g, seat)
             if isinstance(step, str):
                 return await deny(tx, g, "checkout", step, seat.generation)
@@ -177,8 +176,7 @@ def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: by
         grant = grant_of(request)
         body = await _parse(request, CheckinBody)
         async with store.tx() as tx:
-            g = await tx.facts(grant)
-            seat, sealed = await tx.lock_seat(g.key)
+            g, seat, sealed = await tx.attempt_seat(grant)
             if body is None or not material_ok(g.key.agent, body.material):
                 return await deny(tx, g, "checkin", "bad_request" if body is None else "bad_material", seat.generation)
             stored = None
@@ -212,8 +210,7 @@ def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: by
         grant = grant_of(request)
         body = await _parse(request, ExpiredBody)
         async with store.tx() as tx:
-            g = await tx.facts(grant)
-            seat, _ = await tx.lock_seat(g.key)
+            g, seat, _ = await tx.attempt_seat(grant)
             if body is None:
                 return await deny(tx, g, "expired", "bad_request", seat.generation)
             step = expire(g, seat, body.generation)
