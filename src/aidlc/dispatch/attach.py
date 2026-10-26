@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -108,6 +108,15 @@ class Evictions:
 async def driver_changed(store: AttachStore, evictions: Evictions, task_id: str) -> None:
     lease, now = await store.driver_lease(task_id), datetime.now(UTC)
     evictions.evict_controllers(task_id, lambda actor: terminal_control_allowed(lease, Actor(actor), now))
+
+
+@contextlib.asynccontextmanager
+async def watch_then_check_driver(store: AttachStore, evictions: Evictions, task_id: str, conn_id: str,
+                                  controller: str | None) -> AsyncIterator[tuple[asyncio.Event, bool]]:
+    with evictions.watch(task_id, conn_id, controller) as evicted:
+        drives = controller is not None and terminal_control_allowed(
+            await store.driver_lease(task_id), Actor(controller), datetime.now(UTC))
+        yield evicted, drives
 
 
 def listen_handlers(store: AttachStore, evictions: Evictions) -> tuple[Callable[[str, str], None], Callable[[], None]]:
@@ -197,14 +206,14 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
             await audit("denied", {"why": denied.code})
             await ws.close(4403, denied.why[:120])
             return
-        with deps.evictions.watch(ticket.task_id, conn_id, ticket.actor if control else None) as evicted:
+        if control and not await store.tenant_allows_control(ticket.tenant_id):
+            await audit("denied", {"why": "tenant is view-only"})
+            await ws.close(4403, "view only")
+            return
+        controller = ticket.actor if control else None
+        async with watch_then_check_driver(store, deps.evictions, ticket.task_id, conn_id, controller) as (evicted, drives):
             if control:
-                if not await store.tenant_allows_control(ticket.tenant_id):
-                    await audit("denied", {"why": "tenant is view-only"})
-                    await ws.close(4403, "view only")
-                    return
-                if not terminal_control_allowed(await store.driver_lease(ticket.task_id), Actor(ticket.actor),
-                                                datetime.now(UTC)):
+                if not drives:
                     await audit("denied", {"why": "not_driver"})
                     await ws.close(4403, "another person drives this session")
                     return
