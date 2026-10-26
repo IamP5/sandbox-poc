@@ -123,6 +123,13 @@ schema_hash=$(shasum -a 256 db/schema.sql | cut -c1-16)
 kubectl -n aidlc-system patch deploy postgres --type merge >/dev/null \
   -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"aidlc.io/schema-hash\":\"$schema_hash\"}}}}}"
 kubectl -n aidlc-system rollout status deploy/postgres --timeout=180s >/dev/null
+# Warm sandboxes keep the image they started with, so a rebuilt agent image changes the pool template;
+# OpenSandbox then replaces the idle sandboxes and leaves claimed ones alone.
+agent_image=$(docker image inspect aidlc/agent-sandbox:dev -f '{{.Id}}' | cut -c8-23)
+for p in $(kubectl -n aidlc-os-sandboxes get pools -o name); do
+  kubectl -n aidlc-os-sandboxes patch "$p" --type merge >/dev/null \
+    -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"aidlc.io/agent-image\":\"$agent_image\"}}}}}"
+done
 kubectl -n aidlc-system rollout restart deploy/dispatch-api deploy/dispatch-reconciler deploy/dispatch-attach deploy/egress-proxy \
   deploy/credential-broker >/dev/null
 kubectl -n aidlc-system rollout status deploy/git-server deploy/dispatch-api deploy/dispatch-reconciler \
