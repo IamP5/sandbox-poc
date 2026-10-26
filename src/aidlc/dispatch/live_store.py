@@ -207,19 +207,22 @@ class LiveStore(ApiStore):
         return row["link_epoch"]
 
     async def record_link(self, task_id: str, attempt_no: int, ready: bool, signed_in: bool | None) -> None:
-        row = await self.pool.fetchrow(
-            """UPDATE attempt SET runner_seen_at = now(),
-                 runner_ready_at = CASE WHEN $3 AND runner_ready_at IS NULL THEN now() ELSE runner_ready_at END,
-                 signed_in_changed_at = CASE WHEN $4::bool IS DISTINCT FROM signed_in AND $4::bool IS NOT NULL
-                                             THEN now() ELSE signed_in_changed_at END,
+        changed = await self.pool.fetchval(
+            """WITH prior AS (
+                 SELECT $3 AND runner_ready_at IS NULL AS became_ready,
+                        $4::bool IS DISTINCT FROM signed_in AND $4::bool IS NOT NULL AS sign_in_flipped
+                 FROM attempt WHERE task_id = $1 AND attempt_no = $2 FOR UPDATE)
+               UPDATE attempt SET runner_seen_at = now(),
+                 runner_ready_at = CASE WHEN became_ready THEN now() ELSE runner_ready_at END,
+                 signed_in_changed_at = CASE WHEN sign_in_flipped THEN now() ELSE signed_in_changed_at END,
                  signed_in = coalesce($4::bool, signed_in)
-               WHERE task_id = $1 AND attempt_no = $2
-               RETURNING runner_seen_at, runner_ready_at, signed_in_changed_at""",
+               FROM prior WHERE task_id = $1 AND attempt_no = $2
+               RETURNING became_ready OR sign_in_flipped AS changed""",
             task_id, attempt_no, ready, signed_in,
         )
-        if row is None:
+        if changed is None:
             raise UnknownTask(task_id)
-        if row["runner_seen_at"] in (row["runner_ready_at"], row["signed_in_changed_at"]):
+        if changed:
             await self.pool.execute("SELECT pg_notify('task_changed', $1)", task_id)
 
     async def touch_link(self, task_id: str, attempt_no: int) -> None:
