@@ -723,6 +723,21 @@ async def test_link_drops_deltas_while_down_and_coalesces_them_while_up():
     assert [(d.offset, d.text) for d in fake.deltas] == [(4, "abcdef")]
 
 
+async def test_an_idle_link_sends_its_state_as_a_heartbeat(monkeypatch):
+    monkeypatch.setattr(link_mod, "HEARTBEAT_S", 0.2)
+    fake = FakeLinkServer()
+    link = a_link(await fake.start())
+    link.start()
+    try:
+        await wait_until(lambda: fake.hellos)
+        await asyncio.sleep(0.75)
+    finally:
+        link.abort()
+        await fake.stop()
+    assert len(fake.states) >= 3 and {(s.current, s.ready) for s in fake.states} == {(None, False)}, \
+        "unchanged, and sent anyway"
+
+
 async def test_link_merges_deltas_only_within_one_turn_stream_and_kind():
     fake = FakeLinkServer()
     link = a_link(await fake.start())

@@ -1,6 +1,7 @@
 """The link: the live runner's one WebSocket to ingest, dialed out with the grant and the link key on the upgrade.
 
-Up: Hello on every connect, LinkState on change, Events (the durable lane) and Delta (ephemeral). Down:
+Up: Hello on every connect, LinkState on change and as the heartbeat, Events (the durable lane) and Delta
+(ephemeral). Down:
 Directives (the attempt's whole desired state) and Ack. GET /input and the report PUTs stay plain HTTP.
 
   durable   Every event gets the next gapless seq and stays buffered until an Ack covers it. After a reconnect
@@ -8,7 +9,9 @@ Directives (the attempt's whole desired state) and Ack. GET /input and the repor
             user.message, session.settings and agent.restarted go at once, the rest within EVENT_WINDOW_S.
   delta     Coalesced for DELTA_WINDOW_S, split at DELTA_MAX_CHARS with advancing offsets, never resent, and
             dropped while the link is down: the durable chunk covering the same offsets follows.
-  liveness  A WebSocket ping every PING_INTERVAL_S is the heartbeat.
+  liveness  Ingest marks the runner seen on each frame it receives, so a link with nothing else to send sends its
+            LinkState, changed or not, once HEARTBEAT_S passed since its last frame. The WebSocket ping every
+            PING_INTERVAL_S stays, for the connection itself.
   ends      HTTP 410 at the upgrade, or close code LINK_GONE: the attempt is not live, so stop without a
             FinalReport (Gone). LINK_SUPERSEDED: a newer link holds the attempt, which no reconnect of ours can
             win, so it is Gone too, unless the close reason is "reconnect". 401 or another 4xx at the upgrade:
@@ -53,6 +56,7 @@ log = logging.getLogger("aidlc.runner")
 EVENT_WINDOW_S = 0.25
 DELTA_WINDOW_S = 0.05
 PING_INTERVAL_S = 10.0
+HEARTBEAT_S = 10.0
 LINK_BUFFER_EVENTS = 20_000  # unacked durable events kept across a reconnect; beyond it the attempt fails infra
 RECONNECT_REASON = "reconnect"
 URGENT: frozenset[str] = frozenset({"user.message", "session.settings", "agent.restarted"})
@@ -90,6 +94,7 @@ class Link:
         self._deltas: list[list] = []  # [turn_no, stream, kind, offset, text], merged while contiguous
         self._state: tuple[int | None, bool, bool | None] = (None, False, None)
         self._state_sent = self._state
+        self._sent_at = 0.0  # loop time of the last frame on the current connection
         self._ws: ClientConnection | None = None
         self._kick = asyncio.Event()
         self._timer: asyncio.TimerHandle | None = None
@@ -256,25 +261,32 @@ class Link:
             self._receive(raw)
 
     async def _write(self, ws: ClientConnection) -> None:
+        loop = asyncio.get_running_loop()
+        self._sent_at = loop.time()  # the Hello
         while True:
-            await self._kick.wait()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._kick.wait(), max(0.0, self._sent_at + HEARTBEAT_S - loop.time()))
             self._kick.clear()
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
-            if self._state != self._state_sent:
+            if self._state != self._state_sent or loop.time() >= self._sent_at + HEARTBEAT_S:
                 state = self._state
-                await ws.send(LinkState(current=state[0], ready=state[1], signed_in=state[2]).model_dump_json())
+                await self._send(ws, LinkState(current=state[0], ready=state[1], signed_in=state[2]))
                 self._state_sent = state
             unsent = [e for e in self._unacked if e.seq > self._sent]
             for i in range(0, len(unsent), MAX_BATCH):
                 batch = unsent[i:i + MAX_BATCH]
-                await ws.send(Events(events=tuple(batch)).model_dump_json())
+                await self._send(ws, Events(events=tuple(batch)))
                 self._sent = batch[-1].seq
             deltas, self._deltas = self._deltas, []
             for d in deltas:
                 for frame in split_delta(*d):
-                    await ws.send(frame.model_dump_json())
+                    await self._send(ws, frame)
+
+    async def _send(self, ws: ClientConnection, frame: LinkState | Events | Delta) -> None:
+        await ws.send(frame.model_dump_json())
+        self._sent_at = asyncio.get_running_loop().time()
 
     def _receive(self, raw: str | bytes) -> None:
         try:

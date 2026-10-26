@@ -896,7 +896,8 @@ class Hello(BaseModel):
 
 
 class LinkState(BaseModel):
-    """Sent on change. The WS ping is the heartbeat (runner_seen_at)."""
+    """Sent on change, and as the heartbeat: whenever HEARTBEAT_S (10 s) passed since the runner's last frame,
+    changed or not, so an idle runner still moves runner_seen_at, which only an inbound frame moves."""
 
     type: Literal["state"] = "state"
     current: int | None
