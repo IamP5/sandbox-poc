@@ -1,0 +1,377 @@
+{
+ "argv": [
+  "node",
+  "/opt/aidlc/copilot-acp/index.js"
+ ],
+ "env_keys": [
+  "COPILOT_AUTO_UPDATE",
+  "COPILOT_CLI_PATH",
+  "COPILOT_HOME",
+  "COPILOT_MODEL",
+  "COPILOT_OFFLINE",
+  "COPILOT_PROVIDER_BASE_URL",
+  "COPILOT_PROVIDER_BEARER_TOKEN",
+  "COPILOT_PROVIDER_TYPE",
+  "HOME",
+  "LANG",
+  "PATH"
+ ],
+ "initialize": {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+   "_meta": {
+    "steering": {
+     "supported": true
+    }
+   },
+   "agentCapabilities": {
+    "loadSession": false,
+    "promptCapabilities": {
+     "audio": false,
+     "embeddedContext": false,
+     "image": false
+    }
+   },
+   "agentInfo": {
+    "name": "aidlc-copilot-acp",
+    "version": "1.0.0"
+   },
+   "authMethods": [],
+   "protocolVersion": 1
+  }
+ },
+ "kind": "copilot",
+ "messages": [
+  {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": {
+    "_meta": {
+     "steering": {
+      "supported": true
+     }
+    },
+    "agentCapabilities": {
+     "loadSession": false,
+     "promptCapabilities": {
+      "audio": false,
+      "embeddedContext": false,
+      "image": false
+     }
+    },
+    "agentInfo": {
+     "name": "aidlc-copilot-acp",
+     "version": "1.0.0"
+    },
+    "authMethods": [],
+    "protocolVersion": 1
+   }
+  },
+  {
+   "id": 2,
+   "jsonrpc": "2.0",
+   "result": {
+    "modes": {
+     "availableModes": [
+      {
+       "id": "auto",
+       "name": "Auto"
+      },
+      {
+       "id": "ask",
+       "name": "Ask"
+      }
+     ],
+     "currentModeId": "ask"
+    },
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f"
+   }
+  },
+  {
+   "id": 3,
+   "jsonrpc": "2.0",
+   "result": {}
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "_meta": {
+      "copilot": {
+       "cacheReadTokens": 0,
+       "cost": 0,
+       "inputTokens": 10,
+       "model": "claude-sonnet-5-5",
+       "outputTokens": 12
+      }
+     },
+     "sessionUpdate": "usage_update",
+     "size": 128000,
+     "used": 12962
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "kind": "execute",
+     "rawInput": {
+      "command": "echo canned > canned.txt",
+      "description": "canned"
+     },
+     "sessionUpdate": "tool_call",
+     "status": "in_progress",
+     "title": "Running command",
+     "toolCallId": "toolu_stub_a0502451766042539fb9"
+    }
+   }
+  },
+  {
+   "id": 0,
+   "jsonrpc": "2.0",
+   "method": "session/request_permission",
+   "params": {
+    "options": [
+     {
+      "kind": "allow_once",
+      "name": "Allow",
+      "optionId": "allow_once"
+     },
+     {
+      "kind": "reject_once",
+      "name": "Reject",
+      "optionId": "reject_once"
+     }
+    ],
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "toolCall": {
+     "kind": "execute",
+     "rawInput": {
+      "command": "echo canned > canned.txt"
+     },
+     "status": "pending",
+     "title": "echo canned > canned.txt",
+     "toolCallId": "toolu_stub_a0502451766042539fb9"
+    }
+   }
+  },
+  {
+   "id": 5,
+   "jsonrpc": "2.0",
+   "result": {}
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "content": [
+      {
+       "content": {
+        "text": "<command with shellId: 0 moved to background by the user. You will be automatically notified when it completes. The user has already seen a UI confirmation \u2014 do NOT respond to them about this and do NOT call any more tools for this command. Wait for the user's next instruction.>",
+        "type": "text"
+       },
+       "type": "content"
+      }
+     ],
+     "sessionUpdate": "tool_call_update",
+     "status": "completed",
+     "toolCallId": "toolu_stub_a0502451766042539fb9"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "kind": "other",
+     "rawInput": {
+      "delay": 0,
+      "shellId": "0"
+     },
+     "sessionUpdate": "tool_call",
+     "status": "in_progress",
+     "title": "read_bash",
+     "toolCallId": "3000a113-9ca0-48e6-882c-f2898f35bb41"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "content": [
+      {
+       "content": {
+        "text": "\n<shellId: 0 completed with exit code 0>",
+        "type": "text"
+       },
+       "type": "content"
+      }
+     ],
+     "sessionUpdate": "tool_call_update",
+     "status": "completed",
+     "toolCallId": "3000a113-9ca0-48e6-882c-f2898f35bb41"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "content": {
+      "text": "Stub reply from aidlc llm-gateway (no provider key configured).",
+      "type": "text"
+     },
+     "messageId": "b86687c8-2555-4e26-a494-9b3d2ae489d8",
+     "sessionUpdate": "agent_message_chunk"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "_meta": {
+      "copilot": {
+       "cacheReadTokens": 0,
+       "cost": 0,
+       "inputTokens": 10,
+       "model": "claude-sonnet-5-5",
+       "outputTokens": 12
+      }
+     },
+     "sessionUpdate": "usage_update",
+     "size": 128000,
+     "used": 13066
+    }
+   }
+  },
+  {
+   "id": 4,
+   "jsonrpc": "2.0",
+   "result": {
+    "stopReason": "end_turn"
+   }
+  },
+  {
+   "id": 6,
+   "jsonrpc": "2.0",
+   "result": {
+    "configOptions": []
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "content": {
+      "text": "Stub reply from aidlc llm-gateway (no provider key configured).",
+      "type": "text"
+     },
+     "messageId": "ed9510f2-b32b-4a23-86fa-50142a81e30d",
+     "sessionUpdate": "agent_message_chunk"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f",
+    "update": {
+     "_meta": {
+      "copilot": {
+       "cacheReadTokens": 0,
+       "cost": 0,
+       "inputTokens": 10,
+       "model": "claude-opus-5-5",
+       "outputTokens": 12
+      }
+     },
+     "sessionUpdate": "usage_update",
+     "size": 128000,
+     "used": 13334
+    }
+   }
+  },
+  {
+   "id": 7,
+   "jsonrpc": "2.0",
+   "result": {
+    "stopReason": "end_turn"
+   }
+  }
+ ],
+ "model_prompt_from": 14,
+ "prompt": {
+  "id": 4,
+  "jsonrpc": "2.0",
+  "result": {
+   "stopReason": "end_turn"
+  }
+ },
+ "prompt_after_model": {
+  "id": 7,
+  "jsonrpc": "2.0",
+  "result": {
+   "stopReason": "end_turn"
+  }
+ },
+ "returncode": 0,
+ "session_new": {
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+   "modes": {
+    "availableModes": [
+     {
+      "id": "auto",
+      "name": "Auto"
+     },
+     {
+      "id": "ask",
+      "name": "Ask"
+     }
+    ],
+    "currentModeId": "ask"
+   },
+   "sessionId": "24f34494-8c1d-4a92-ae61-4738e6c51c9f"
+  }
+ },
+ "set_mode": {
+  "id": 3,
+  "jsonrpc": "2.0",
+  "result": {}
+ },
+ "set_model": {
+  "id": 6,
+  "jsonrpc": "2.0",
+  "result": {
+   "configOptions": []
+  }
+ },
+ "stderr_tail": "",
+ "steer": {
+  "id": 5,
+  "jsonrpc": "2.0",
+  "result": {}
+ }
+}

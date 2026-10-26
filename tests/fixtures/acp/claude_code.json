@@ -1,0 +1,1885 @@
+{
+ "argv": [
+  "claude-agent-acp",
+  "--hide-claude-auth"
+ ],
+ "env_keys": [
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_MODEL",
+  "CLAUDE_AGENT_ACP_PROTOCOL",
+  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+  "CLAUDE_CODE_EXECUTABLE",
+  "HOME",
+  "IS_SANDBOX",
+  "LANG",
+  "PATH"
+ ],
+ "initialize": {
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+   "_meta": {
+    "steering": {
+     "supported": true
+    }
+   },
+   "agentCapabilities": {
+    "_meta": {
+     "authStatus": {},
+     "claudeCode": {
+      "promptQueueing": true
+     }
+    },
+    "auth": {
+     "logout": {}
+    },
+    "loadSession": true,
+    "mcpCapabilities": {
+     "http": true,
+     "sse": true
+    },
+    "promptCapabilities": {
+     "embeddedContext": true,
+     "image": true
+    },
+    "providers": {},
+    "sessionCapabilities": {
+     "additionalDirectories": {},
+     "close": {},
+     "delete": {},
+     "fork": {},
+     "list": {},
+     "resume": {},
+     "systemPrompt": {
+      "mode": {
+       "override": {}
+      }
+     }
+    }
+   },
+   "agentInfo": {
+    "name": "@agentclientprotocol/claude-agent-acp",
+    "title": "Claude Agent",
+    "version": "0.95.0"
+   },
+   "authMethods": [],
+   "protocolVersion": 1
+  }
+ },
+ "kind": "claude_code",
+ "messages": [
+  {
+   "id": 1,
+   "jsonrpc": "2.0",
+   "result": {
+    "_meta": {
+     "steering": {
+      "supported": true
+     }
+    },
+    "agentCapabilities": {
+     "_meta": {
+      "authStatus": {},
+      "claudeCode": {
+       "promptQueueing": true
+      }
+     },
+     "auth": {
+      "logout": {}
+     },
+     "loadSession": true,
+     "mcpCapabilities": {
+      "http": true,
+      "sse": true
+     },
+     "promptCapabilities": {
+      "embeddedContext": true,
+      "image": true
+     },
+     "providers": {},
+     "sessionCapabilities": {
+      "additionalDirectories": {},
+      "close": {},
+      "delete": {},
+      "fork": {},
+      "list": {},
+      "resume": {},
+      "systemPrompt": {
+       "mode": {
+        "override": {}
+       }
+      }
+     }
+    },
+    "agentInfo": {
+     "name": "@agentclientprotocol/claude-agent-acp",
+     "title": "Claude Agent",
+     "version": "0.95.0"
+    },
+    "authMethods": [],
+    "protocolVersion": 1
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "_auth/status_update",
+   "params": {
+    "authStatus": {
+     "kind": "none",
+     "label": "Not logged in"
+    }
+   }
+  },
+  {
+   "id": 2,
+   "jsonrpc": "2.0",
+   "result": {
+    "configOptions": [
+     {
+      "category": "mode",
+      "currentValue": "default",
+      "description": "Session permission mode",
+      "id": "mode",
+      "name": "Mode",
+      "options": [
+       {
+        "description": "Always ask before making changes",
+        "name": "Manual",
+        "value": "default"
+       },
+       {
+        "description": "Automatically accept all file edits",
+        "name": "Accept edits",
+        "value": "acceptEdits"
+       },
+       {
+        "description": "Create a plan before making changes",
+        "name": "Plan",
+        "value": "plan"
+       },
+       {
+        "description": "Claude handles permission decisions",
+        "name": "Auto",
+        "value": "auto"
+       },
+       {
+        "description": "Accepts all permissions",
+        "name": "Bypass permissions",
+        "value": "bypassPermissions"
+       }
+      ],
+      "type": "select"
+     },
+     {
+      "category": "model",
+      "currentValue": "sonnet",
+      "description": "AI model to use",
+      "id": "model",
+      "name": "Model",
+      "options": [
+       {
+        "description": "Opus",
+        "name": "Default (recommended)",
+        "value": "default"
+       },
+       {
+        "description": "Opus 5.5 \u00b7 Best for everyday, complex tasks \u00b7 $4/$20 per Mtok",
+        "name": "Opus 5.5",
+        "value": "opus"
+       },
+       {
+        "description": "Fable 5.1 \u00b7 Most capable for your hardest and longest-running tasks \u00b7 $10/$50 per Mtok",
+        "name": "Fable 5.1",
+        "value": "fable"
+       },
+       {
+        "description": "Sonnet 5.5 \u00b7 Efficient for routine tasks \u00b7 $2/$10 per Mtok",
+        "name": "Sonnet 5.5",
+        "value": "sonnet"
+       },
+       {
+        "description": "Haiku 5.5 \u00b7 Fastest for quick answers \u00b7 $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+        "name": "Haiku 5.5",
+        "value": "haiku"
+       }
+      ],
+      "type": "select"
+     },
+     {
+      "category": "thought_level",
+      "currentValue": "default",
+      "description": "Available effort levels for this model",
+      "id": "effort",
+      "name": "Effort",
+      "options": [
+       {
+        "name": "Default",
+        "value": "default"
+       },
+       {
+        "name": "Low",
+        "value": "low"
+       },
+       {
+        "name": "Medium",
+        "value": "medium"
+       },
+       {
+        "name": "High",
+        "value": "high"
+       },
+       {
+        "name": "Xhigh",
+        "value": "xhigh"
+       },
+       {
+        "name": "Max",
+        "value": "max"
+       }
+      ],
+      "type": "select"
+     }
+    ],
+    "modes": {
+     "availableModes": [
+      {
+       "description": "Always ask before making changes",
+       "id": "default",
+       "name": "Manual"
+      },
+      {
+       "description": "Automatically accept all file edits",
+       "id": "acceptEdits",
+       "name": "Accept edits"
+      },
+      {
+       "description": "Create a plan before making changes",
+       "id": "plan",
+       "name": "Plan"
+      },
+      {
+       "description": "Claude handles permission decisions",
+       "id": "auto",
+       "name": "Auto"
+      },
+      {
+       "description": "Accepts all permissions",
+       "id": "bypassPermissions",
+       "name": "Bypass permissions"
+      }
+     ],
+     "currentModeId": "default"
+    },
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90"
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "availableCommands": [
+      {
+       "description": "Deep research harness \u2014 fan-out web searches, fetch sources, adversarially verify claims, synthesize a cited report. (dynamic workflow)",
+       "input": null,
+       "name": "deep-research"
+      },
+      {
+       "description": "Use this skill whenever you are about to create ANY chart, graph, plot, dashboard, or data visualization, in ANY output medium \u2014 an HTML or React artifact, inline SVG, plotting code in any library (matplotlib, plotly, d3, Recharts, \u2026), an image/PNG you will render and upload, or a chart shared into Slack. Read it BEFORE writing the first line of chart code, choosing chart colors, building a stat tile / meter / KPI row, or laying out a dashboard. When the destination is a first-party document connector (host-designated, never self-described) that renders live charts, hand it the rows (inline, or as an uploaded data file the chart cites) rather than a rendered PNG/SVG \u2014 a picture of a chart loses hover, data inspection and per-value comments. Produces visualizations that read as one system \u2014 elegant, accessible, consistent in light and dark \u2014 using a brand-neutral placeholder palette you swap for your own. Teaches a design-system-agnostic method: a form heuristic, a color formula with a runnable validator, mark specs, and interaction rules. A validated default palette is documented in `references/palette.md` \u2014 swap that file's values for your brand's. Triggers on: \"chart\", \"graph\", \"plot\", \"data viz\", \"visualization\", \"dashboard\", \"analytics\", \"visualize data\", \"categorical colors\", \"sequential / diverging palette\", \"stat tile\", \"sparkline\", \"heatmap\", \"legend\", \"axis\", \"tooltip\", \"chart colors\", \"color by series\".",
+       "input": null,
+       "name": "dataviz"
+      },
+      {
+       "description": "Use this skill to configure the Claude Code harness via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not Claude, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: \"allow npm commands\", \"add bq permission to global settings\", \"move permission to user settings\", \"set DEBUG=true\", \"when claude stops show X\". For simple settings like theme/model, suggest the /config command.",
+       "input": null,
+       "name": "update-config"
+      },
+      {
+       "description": "Verify that a code change actually does what it's supposed to by exercising it end-to-end and observing behavior \u2014 drive the affected flow, not just tests or typecheck. Run before committing nontrivial changes; bootstraps this repo's project verify skill if none exists yet. Don't invoke it on a diff that only touches tests, docs, or other code with no runtime surface to drive (a change to product source always has one) \u2014 there's nothing to observe.",
+       "input": null,
+       "name": "verify"
+      },
+      {
+       "description": "Enable debug logging for this session and help diagnose issues",
+       "input": {
+        "hint": "[issue description]"
+       },
+       "name": "debug"
+      },
+      {
+       "description": "Review the current diff, or a PR number/branch/path target, for correctness bugs (plus reuse/simplification/efficiency cleanups where the model's review recipe covers them) at the given effort level (low|medium|high|xhigh|max: from few high-confidence findings up to many, some of them uncertain); with no level given, it reuses the level you typed last. Pass --comment to post findings as inline PR comments, or --fix to apply the findings to the working tree after the review. Pass --max-findings <n> to report up to n findings, or --max-findings all for every finding. The choice stays until you pass --max-findings default.",
+       "input": {
+        "hint": "[low|medium|high|xhigh|max] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]"
+       },
+       "name": "code-review"
+      },
+      {
+       "description": "Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only \u2014 it does not hunt for bugs; use /code-review for that.",
+       "input": {
+        "hint": "[<target>]"
+       },
+       "name": "simplify"
+      },
+      {
+       "description": "Research and plan a large-scale change, then execute it in parallel across 5\u201330 isolated worktree agents that each open a PR.",
+       "input": {
+        "hint": "<instruction>"
+       },
+       "name": "batch"
+      },
+      {
+       "description": "Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts.",
+       "input": null,
+       "name": "fewer-permission-prompts"
+      },
+      {
+       "description": "Health-check the user's Claude Code setup and fix issues: diagnose installation health \u2014 what the `claude doctor` terminal diagnostics cover \u2014 from local data (duplicate or leftover installs, PATH, unparseable settings files, broken or colliding agent definitions, skills whose frontmatter fails to parse); find unused skills, MCP servers, and plugins versus their context cost and disable dead weight; deduplicate local CLAUDE.md files against checked-in ones; trim checked-in CLAUDE.md files by cutting content a session could derive from the codebase (directory layouts, tech-stack lists, architecture overviews) while keeping gotchas, rationale, and non-standard conventions; migrate always-loaded CLAUDE.md guidance into lazy skills and nested CLAUDE.md files; flag slow hooks and context-heavy extensions; check the installed version is current; make auto mode the default permission mode; and pre-approve frequently denied read-only commands. Use when the user asks for a doctor run, checkup, audit, tune-up, or cleanup of their Claude Code setup or configuration.",
+       "input": {
+        "hint": "[prompt-audit [<path>]]"
+       },
+       "name": "doctor"
+      },
+      {
+       "description": "Run a prompt or slash command on a recurring interval (e.g. /loop 5m /foo). Omit the interval to let the model self-pace.",
+       "input": {
+        "hint": "[interval] [prompt]"
+       },
+       "name": "loop"
+      },
+      {
+       "description": "Reference for the Claude API / Anthropic SDK \u2014 model ids, pricing, params, streaming, tool use, MCP, agents, caching, token counting, model migration.\nTRIGGER \u2014 read BEFORE opening the target file; don't skip because it \"looks like a one-liner\" \u2014 whenever: the prompt names Claude/Anthropic in any form (Claude, Anthropic, Fable, Opus, Sonnet, Haiku, `anthropic`, `@anthropic-ai`, `claude-*`, `us.anthropic.*`, `[1m]`); the user asks about an LLM (pricing/model choice/limits/caching) \u2014 never answer from memory; OR the task is LLM-shaped with provider unstated (agent/MCP/tool-definition/multi-agent/RAG/LLM-judge/computer-use; generate/summarize/extract/classify/rewrite/converse over NL; debugging refusals/cutoffs/streaming/tool-calls/tokens).\nSKIP only when another provider is being worked on (overrides all triggers): OpenAI/GPT/Gemini/Llama/Mistral/Cohere/Ollama named in the query; OR `grep -rE 'openai|langchain_openai|google.generativeai|genai|mistralai|cohere|ollama'` over the project hits (run this grep FIRST if no provider named \u2014 don't Read the file).",
+       "input": null,
+       "name": "claude-api"
+      },
+      {
+       "description": "Reference for writing a Workflow tool script (script API and gotchas, resume, quality patterns, worked examples). Load before authoring a script for a workflow the user already opted into; it does not itself authorize running one.",
+       "input": null,
+       "name": "workflow-authoring"
+      },
+      {
+       "description": "Launch and drive this project's app to see a change working. Use when asked to run, start, or screenshot the app, or to confirm a change works in the real app (not just tests). First looks for a project skill that already covers launching the app; otherwise falls back to built-in patterns per project type (CLI, server, TUI, Electron, browser-driven, library).",
+       "input": null,
+       "name": "run"
+      },
+      {
+       "description": "Author or improve the run-<unit> skill - a per-project skill that tells agents how to build, launch, and drive this project's app. Use when the user asks to set up the project, get it running, write run instructions, or verify build/run steps work from a clean environment.",
+       "input": null,
+       "name": "run-skill-generator"
+      },
+      {
+       "description": "Make a mod: a change to Claude's own interface or behaviour, such as a panel or pane that stays beside the chat and updates, a band, status line, toast, slash command, or hook on tool calls. Use to make, change or debug a mod or its hooks module.",
+       "input": null,
+       "name": "plugin-authoring"
+      },
+      {
+       "description": "(removed) Ask Claude to create/manage subagents, or edit .claude/agents/",
+       "input": null,
+       "name": "agents"
+      },
+      {
+       "description": "Teach auto mode about your environment, plus optional rule tweaks",
+       "input": {
+        "hint": "[--request-id <uuid>] (--wizard posture=\u2026 scope=\u2026 depth=\u2026 --propose | --expect-sha256 <64-hex> --apply-file <path>)"
+       },
+       "name": "auto-mode-setup"
+      },
+      {
+       "description": "Configure the auto-compact window size",
+       "input": {
+        "hint": "[auto|<tokens>]"
+       },
+       "name": "autocompact"
+      },
+      {
+       "description": "Set the prompt bar color for this session",
+       "input": {
+        "hint": "[red|blue|green|yellow|purple|orange|pink|cyan|default]"
+       },
+       "name": "color"
+      },
+      {
+       "description": "Free up context by summarizing the conversation so far",
+       "input": {
+        "hint": "<optional custom summarization instructions>"
+       },
+       "name": "compact"
+      },
+      {
+       "description": "Set a setting by key",
+       "input": {
+        "hint": "key=value"
+       },
+       "name": "config"
+      },
+      {
+       "description": "List output styles or switch to one",
+       "input": {
+        "hint": "[style]"
+       },
+       "name": "output-style"
+      },
+      {
+       "description": "Show current context usage",
+       "input": null,
+       "name": "context"
+      },
+      {
+       "description": "Set effort level for model usage",
+       "input": {
+        "hint": "<low|medium|high|xhigh|max|auto|ultracode [on|off]>"
+       },
+       "name": "effort"
+      },
+      {
+       "description": "Toggle fast mode (Opus 5.5)",
+       "input": {
+        "hint": "[on|off]"
+       },
+       "name": "fast"
+      },
+      {
+       "description": "Toggle focus view: just your prompt, summary, and response",
+       "input": {
+        "hint": "[on|off]"
+       },
+       "name": "focus"
+      },
+      {
+       "description": "Dump the JS heap to the Desktop; on Linux with no Desktop folder, the home directory",
+       "input": null,
+       "name": "heapdump"
+      },
+      {
+       "description": "Initialize a new CLAUDE.md file with codebase documentation",
+       "input": null,
+       "name": "init"
+      },
+      {
+       "description": "Set the AI model for Claude Code",
+       "input": {
+        "hint": "<model>"
+       },
+       "name": "model"
+      },
+      {
+       "description": "Run the workflow script delivered in this session environment (server-launched sessions only)",
+       "input": null,
+       "name": "__remote-workflow"
+      },
+      {
+       "description": "Execute a server-launched workflow handoff (workflow_launch event sessions only)",
+       "input": null,
+       "name": "workflow-launch-exec"
+      },
+      {
+       "description": "Activate pending plugin changes in the current session",
+       "input": {
+        "hint": "[--force]"
+       },
+       "name": "reload-plugins"
+      },
+      {
+       "description": "Pick up skills added or changed on disk during this session",
+       "input": null,
+       "name": "reload-skills"
+      },
+      {
+       "description": "Rename the current conversation",
+       "input": {
+        "hint": "[name]"
+       },
+       "name": "rename"
+      },
+      {
+       "description": "Complete a security review of the pending changes on the current branch",
+       "input": null,
+       "name": "security-review"
+      },
+      {
+       "description": "Show session cost, plan usage, and what's contributing to your limits",
+       "input": null,
+       "name": "usage"
+      },
+      {
+       "description": "Generate a report analyzing your Claude Code sessions",
+       "input": null,
+       "name": "insights"
+      },
+      {
+       "description": "Generate a one-line session recap now",
+       "input": null,
+       "name": "recap"
+      },
+      {
+       "description": "Set a goal \u2014 keep working until the condition is met",
+       "input": null,
+       "name": "goal"
+      },
+      {
+       "description": "List subagents, teammates, and other Claude sessions you can message",
+       "input": null,
+       "name": "list-agents"
+      },
+      {
+       "description": "Help teammates ramp on Claude Code with a guide from your usage",
+       "input": null,
+       "name": "team-onboarding"
+      },
+      {
+       "description": "Show the MCP servers and their status, or reconnect, enable, or disable a server",
+       "input": {
+        "hint": "[reconnect|enable|disable [<server>|all]]"
+       },
+       "name": "mcp"
+      },
+      {
+       "description": "Continue this session from claude.ai/code or the Claude mobile app; `off` disconnects",
+       "input": {
+        "hint": "[session name | off]"
+       },
+       "name": "remote-control"
+      }
+     ],
+     "sessionUpdate": "available_commands_update"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "configOptions": [
+      {
+       "category": "mode",
+       "currentValue": "default",
+       "description": "Session permission mode",
+       "id": "mode",
+       "name": "Mode",
+       "options": [
+        {
+         "description": "Always ask before making changes",
+         "name": "Manual",
+         "value": "default"
+        },
+        {
+         "description": "Automatically accept all file edits",
+         "name": "Accept edits",
+         "value": "acceptEdits"
+        },
+        {
+         "description": "Create a plan before making changes",
+         "name": "Plan",
+         "value": "plan"
+        },
+        {
+         "description": "Claude handles permission decisions",
+         "name": "Auto",
+         "value": "auto"
+        },
+        {
+         "description": "Accepts all permissions",
+         "name": "Bypass permissions",
+         "value": "bypassPermissions"
+        }
+       ],
+       "type": "select"
+      },
+      {
+       "category": "model",
+       "currentValue": "sonnet",
+       "description": "AI model to use",
+       "id": "model",
+       "name": "Model",
+       "options": [
+        {
+         "description": "Opus",
+         "name": "Default (recommended)",
+         "value": "default"
+        },
+        {
+         "description": "Opus 5.5 \u00b7 Best for everyday, complex tasks \u00b7 $4/$20 per Mtok",
+         "name": "Opus 5.5",
+         "value": "opus"
+        },
+        {
+         "description": "Fable 5.1 \u00b7 Most capable for your hardest and longest-running tasks \u00b7 $10/$50 per Mtok",
+         "name": "Fable 5.1",
+         "value": "fable"
+        },
+        {
+         "description": "Sonnet 5.5 \u00b7 Efficient for routine tasks \u00b7 $2/$10 per Mtok",
+         "name": "Sonnet 5.5",
+         "value": "sonnet"
+        },
+        {
+         "description": "Haiku 5.5 \u00b7 Fastest for quick answers \u00b7 $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+         "name": "Haiku 5.5",
+         "value": "haiku"
+        }
+       ],
+       "type": "select"
+      },
+      {
+       "category": "thought_level",
+       "currentValue": "default",
+       "description": "Available effort levels for this model",
+       "id": "effort",
+       "name": "Effort",
+       "options": [
+        {
+         "name": "Default",
+         "value": "default"
+        },
+        {
+         "name": "Low",
+         "value": "low"
+        },
+        {
+         "name": "Medium",
+         "value": "medium"
+        },
+        {
+         "name": "High",
+         "value": "high"
+        },
+        {
+         "name": "Xhigh",
+         "value": "xhigh"
+        },
+        {
+         "name": "Max",
+         "value": "max"
+        }
+       ],
+       "type": "select"
+      }
+     ],
+     "sessionUpdate": "config_option_update"
+    }
+   }
+  },
+  {
+   "id": 3,
+   "jsonrpc": "2.0",
+   "result": {}
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "availableCommands": [
+      {
+       "description": "Deep research harness \u2014 fan-out web searches, fetch sources, adversarially verify claims, synthesize a cited report. (dynamic workflow)",
+       "input": null,
+       "name": "deep-research"
+      },
+      {
+       "description": "Use this skill whenever you are about to create ANY chart, graph, plot, dashboard, or data visualization, in ANY output medium \u2014 an HTML or React artifact, inline SVG, plotting code in any library (matplotlib, plotly, d3, Recharts, \u2026), an image/PNG you will render and upload, or a chart shared into Slack. Read it BEFORE writing the first line of chart code, choosing chart colors, building a stat tile / meter / KPI row, or laying out a dashboard. When the destination is a first-party document connector (host-designated, never self-described) that renders live charts, hand it the rows (inline, or as an uploaded data file the chart cites) rather than a rendered PNG/SVG \u2014 a picture of a chart loses hover, data inspection and per-value comments. Produces visualizations that read as one system \u2014 elegant, accessible, consistent in light and dark \u2014 using a brand-neutral placeholder palette you swap for your own. Teaches a design-system-agnostic method: a form heuristic, a color formula with a runnable validator, mark specs, and interaction rules. A validated default palette is documented in `references/palette.md` \u2014 swap that file's values for your brand's. Triggers on: \"chart\", \"graph\", \"plot\", \"data viz\", \"visualization\", \"dashboard\", \"analytics\", \"visualize data\", \"categorical colors\", \"sequential / diverging palette\", \"stat tile\", \"sparkline\", \"heatmap\", \"legend\", \"axis\", \"tooltip\", \"chart colors\", \"color by series\".",
+       "input": null,
+       "name": "dataviz"
+      },
+      {
+       "description": "Use this skill to configure the Claude Code harness via settings.json. Automated behaviors (\"from now on when X\", \"each time X\", \"whenever X\", \"before/after X\") require hooks configured in settings.json - the harness executes these, not Claude, so memory/preferences cannot fulfill them. Also use for: permissions (\"allow X\", \"add permission\", \"move permission to\"), env vars (\"set X=Y\"), hook troubleshooting, or any changes to settings.json/settings.local.json files. Examples: \"allow npm commands\", \"add bq permission to global settings\", \"move permission to user settings\", \"set DEBUG=true\", \"when claude stops show X\". For simple settings like theme/model, suggest the /config command.",
+       "input": null,
+       "name": "update-config"
+      },
+      {
+       "description": "Verify that a code change actually does what it's supposed to by exercising it end-to-end and observing behavior \u2014 drive the affected flow, not just tests or typecheck. Run before committing nontrivial changes; bootstraps this repo's project verify skill if none exists yet. Don't invoke it on a diff that only touches tests, docs, or other code with no runtime surface to drive (a change to product source always has one) \u2014 there's nothing to observe.",
+       "input": null,
+       "name": "verify"
+      },
+      {
+       "description": "Enable debug logging for this session and help diagnose issues",
+       "input": {
+        "hint": "[issue description]"
+       },
+       "name": "debug"
+      },
+      {
+       "description": "Review the current diff, or a PR number/branch/path target, for correctness bugs (plus reuse/simplification/efficiency cleanups where the model's review recipe covers them) at the given effort level (low|medium|high|xhigh|max: from few high-confidence findings up to many, some of them uncertain); with no level given, it reuses the level you typed last. Pass --comment to post findings as inline PR comments, or --fix to apply the findings to the working tree after the review. Pass --max-findings <n> to report up to n findings, or --max-findings all for every finding. The choice stays until you pass --max-findings default.",
+       "input": {
+        "hint": "[low|medium|high|xhigh|max] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]"
+       },
+       "name": "code-review"
+      },
+      {
+       "description": "Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only \u2014 it does not hunt for bugs; use /code-review for that.",
+       "input": {
+        "hint": "[<target>]"
+       },
+       "name": "simplify"
+      },
+      {
+       "description": "Research and plan a large-scale change, then execute it in parallel across 5\u201330 isolated worktree agents that each open a PR.",
+       "input": {
+        "hint": "<instruction>"
+       },
+       "name": "batch"
+      },
+      {
+       "description": "Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts.",
+       "input": null,
+       "name": "fewer-permission-prompts"
+      },
+      {
+       "description": "Run a prompt or slash command on a recurring interval (e.g. /loop 5m /foo). Omit the interval to let the model self-pace.",
+       "input": {
+        "hint": "[interval] [prompt]"
+       },
+       "name": "loop"
+      },
+      {
+       "description": "Reference for the Claude API / Anthropic SDK \u2014 model ids, pricing, params, streaming, tool use, MCP, agents, caching, token counting, model migration.\nTRIGGER \u2014 read BEFORE opening the target file; don't skip because it \"looks like a one-liner\" \u2014 whenever: the prompt names Claude/Anthropic in any form (Claude, Anthropic, Fable, Opus, Sonnet, Haiku, `anthropic`, `@anthropic-ai`, `claude-*`, `us.anthropic.*`, `[1m]`); the user asks about an LLM (pricing/model choice/limits/caching) \u2014 never answer from memory; OR the task is LLM-shaped with provider unstated (agent/MCP/tool-definition/multi-agent/RAG/LLM-judge/computer-use; generate/summarize/extract/classify/rewrite/converse over NL; debugging refusals/cutoffs/streaming/tool-calls/tokens).\nSKIP only when another provider is being worked on (overrides all triggers): OpenAI/GPT/Gemini/Llama/Mistral/Cohere/Ollama named in the query; OR `grep -rE 'openai|langchain_openai|google.generativeai|genai|mistralai|cohere|ollama'` over the project hits (run this grep FIRST if no provider named \u2014 don't Read the file).",
+       "input": null,
+       "name": "claude-api"
+      },
+      {
+       "description": "Reference for writing a Workflow tool script (script API and gotchas, resume, quality patterns, worked examples). Load before authoring a script for a workflow the user already opted into; it does not itself authorize running one.",
+       "input": null,
+       "name": "workflow-authoring"
+      },
+      {
+       "description": "Launch and drive this project's app to see a change working. Use when asked to run, start, or screenshot the app, or to confirm a change works in the real app (not just tests). First looks for a project skill that already covers launching the app; otherwise falls back to built-in patterns per project type (CLI, server, TUI, Electron, browser-driven, library).",
+       "input": null,
+       "name": "run"
+      },
+      {
+       "description": "Author or improve the run-<unit> skill - a per-project skill that tells agents how to build, launch, and drive this project's app. Use when the user asks to set up the project, get it running, write run instructions, or verify build/run steps work from a clean environment.",
+       "input": null,
+       "name": "run-skill-generator"
+      },
+      {
+       "description": "Make a mod: a change to Claude's own interface or behaviour, such as a panel or pane that stays beside the chat and updates, a band, status line, toast, slash command, or hook on tool calls. Use to make, change or debug a mod or its hooks module.",
+       "input": null,
+       "name": "plugin-authoring"
+      },
+      {
+       "description": "(removed) Ask Claude to create/manage subagents, or edit .claude/agents/",
+       "input": null,
+       "name": "agents"
+      },
+      {
+       "description": "Teach auto mode about your environment, plus optional rule tweaks",
+       "input": {
+        "hint": "[--request-id <uuid>] (--wizard posture=\u2026 scope=\u2026 depth=\u2026 --propose | --expect-sha256 <64-hex> --apply-file <path>)"
+       },
+       "name": "auto-mode-setup"
+      },
+      {
+       "description": "Configure the auto-compact window size",
+       "input": {
+        "hint": "[auto|<tokens>]"
+       },
+       "name": "autocompact"
+      },
+      {
+       "description": "Free up context by summarizing the conversation so far",
+       "input": {
+        "hint": "<optional custom summarization instructions>"
+       },
+       "name": "compact"
+      },
+      {
+       "description": "Set a setting by key",
+       "input": {
+        "hint": "key=value"
+       },
+       "name": "config"
+      },
+      {
+       "description": "List output styles or switch to one",
+       "input": {
+        "hint": "[style]"
+       },
+       "name": "output-style"
+      },
+      {
+       "description": "Show current context usage",
+       "input": null,
+       "name": "context"
+      },
+      {
+       "description": "Set effort level for model usage",
+       "input": {
+        "hint": "<low|medium|high|xhigh|max|auto|ultracode [on|off]>"
+       },
+       "name": "effort"
+      },
+      {
+       "description": "Toggle fast mode (Opus 5.5)",
+       "input": {
+        "hint": "[on|off]"
+       },
+       "name": "fast"
+      },
+      {
+       "description": "Dump the JS heap to the Desktop; on Linux with no Desktop folder, the home directory",
+       "input": null,
+       "name": "heapdump"
+      },
+      {
+       "description": "Initialize a new CLAUDE.md file with codebase documentation",
+       "input": null,
+       "name": "init"
+      },
+      {
+       "description": "Set the AI model for Claude Code",
+       "input": {
+        "hint": "<model>"
+       },
+       "name": "model"
+      },
+      {
+       "description": "Run the workflow script delivered in this session environment (server-launched sessions only)",
+       "input": null,
+       "name": "__remote-workflow"
+      },
+      {
+       "description": "Execute a server-launched workflow handoff (workflow_launch event sessions only)",
+       "input": null,
+       "name": "workflow-launch-exec"
+      },
+      {
+       "description": "Pick up skills added or changed on disk during this session",
+       "input": null,
+       "name": "reload-skills"
+      },
+      {
+       "description": "Rename the current conversation",
+       "input": {
+        "hint": "[name]"
+       },
+       "name": "rename"
+      },
+      {
+       "description": "Complete a security review of the pending changes on the current branch",
+       "input": null,
+       "name": "security-review"
+      },
+      {
+       "description": "Show session cost, plan usage, and what's contributing to your limits",
+       "input": null,
+       "name": "usage"
+      },
+      {
+       "description": "Generate a report analyzing your Claude Code sessions",
+       "input": null,
+       "name": "insights"
+      },
+      {
+       "description": "Generate a one-line session recap now",
+       "input": null,
+       "name": "recap"
+      },
+      {
+       "description": "Set a goal \u2014 keep working until the condition is met",
+       "input": null,
+       "name": "goal"
+      },
+      {
+       "description": "List subagents, teammates, and other Claude sessions you can message",
+       "input": null,
+       "name": "list-agents"
+      },
+      {
+       "description": "Help teammates ramp on Claude Code with a guide from your usage",
+       "input": null,
+       "name": "team-onboarding"
+      },
+      {
+       "description": "Show the MCP servers and their status, or reconnect, enable, or disable a server",
+       "input": {
+        "hint": "[reconnect|enable|disable [<server>|all]]"
+       },
+       "name": "mcp"
+      },
+      {
+       "description": "Continue this session from claude.ai/code or the Claude mobile app; `off` disconnects",
+       "input": {
+        "hint": "[session name | off]"
+       },
+       "name": "remote-control"
+      }
+     ],
+     "sessionUpdate": "available_commands_update"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 11
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "claudeCode": {
+       "toolName": "Bash"
+      }
+     },
+     "content": [],
+     "kind": "execute",
+     "name": "Bash",
+     "rawInput": {},
+     "sessionUpdate": "tool_call",
+     "status": "pending",
+     "title": "Terminal",
+     "toolCallId": "toolu_stub_0a365378b6e1405ca02f"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "claudeCode": {
+       "toolName": "Bash"
+      }
+     },
+     "rawInput": {
+      "command": "echo canned > canned.txt"
+     },
+     "sessionUpdate": "tool_call_update",
+     "title": "echo canned > canned.txt",
+     "toolCallId": "toolu_stub_0a365378b6e1405ca02f"
+    }
+   }
+  },
+  {
+   "id": 0,
+   "jsonrpc": "2.0",
+   "method": "session/request_permission",
+   "params": {
+    "options": [
+     {
+      "kind": "allow_once",
+      "name": "Yes",
+      "optionId": "allow-once"
+     },
+     {
+      "kind": "allow_always",
+      "name": "Yes, and allow access to ws/ and echo canned * commands",
+      "optionId": "allow-with-updates"
+     },
+     {
+      "kind": "reject_once",
+      "name": "No",
+      "optionId": "reject"
+     }
+    ],
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "toolCall": {
+     "content": [],
+     "kind": "execute",
+     "locations": [
+      {
+       "path": "/tmp/capture/ws/canned.txt"
+      }
+     ],
+     "name": "Bash",
+     "rawInput": {
+      "command": "echo canned > canned.txt"
+     },
+     "status": "pending",
+     "title": "echo canned > canned.txt",
+     "toolCallId": "toolu_stub_0a365378b6e1405ca02f"
+    }
+   }
+  },
+  {
+   "id": 5,
+   "jsonrpc": "2.0",
+   "result": {
+    "outcome": "injected"
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "claudeCode": {
+       "toolName": "Bash",
+       "toolResponse": {
+        "interrupted": false,
+        "isImage": false,
+        "noOutputExpected": false,
+        "stderr": "",
+        "stdout": ""
+       }
+      }
+     },
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "toolu_stub_0a365378b6e1405ca02f"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "claudeCode": {
+       "toolName": "Bash"
+      }
+     },
+     "rawOutput": "(Bash completed with no output)",
+     "sessionUpdate": "tool_call_update",
+     "status": "completed",
+     "toolCallId": "toolu_stub_0a365378b6e1405ca02f"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 11
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "content": {
+      "text": "Stub reply from aidlc llm-gateway (no provider key configured).",
+      "type": "text"
+     },
+     "messageId": "msg_stub_51465273b61a48078c661a9b",
+     "sessionUpdate": "agent_message_chunk"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5",
+      "_claude/origin": {
+       "kind": "human"
+      }
+     },
+     "cost": {
+      "amount": 0.00042,
+      "currency": "USD"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 11
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "content": {
+      "text": "Stub reply from aidlc llm-gateway (no provider key configured).",
+      "type": "text"
+     },
+     "messageId": "msg_stub_3dca5aa276de416883c7f2df",
+     "sessionUpdate": "agent_message_chunk"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-sonnet-5-5",
+      "_claude/origin": {
+       "kind": "human"
+      }
+     },
+     "cost": {
+      "amount": 0.0005600000000000001,
+      "currency": "USD"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "id": 4,
+   "jsonrpc": "2.0",
+   "result": {
+    "_meta": {
+     "quota": {
+      "model_usage": [
+       {
+        "model": "claude-sonnet-5-5",
+        "token_count": {
+         "cachedInputTokens": 0,
+         "cachedWriteTokens": 0,
+         "inputTokens": 40,
+         "outputTokens": 48,
+         "reasoningOutputTokens": 0,
+         "totalTokens": 88
+        }
+       }
+      ],
+      "token_count": {
+       "cachedInputTokens": 0,
+       "cachedWriteTokens": 0,
+       "inputTokens": 30,
+       "outputTokens": 36,
+       "reasoningOutputTokens": 0,
+       "totalTokens": 66
+      }
+     }
+    },
+    "stopReason": "end_turn",
+    "usage": {
+     "cachedReadTokens": 0,
+     "cachedWriteTokens": 0,
+     "inputTokens": 30,
+     "outputTokens": 36,
+     "totalTokens": 66
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "sessionUpdate": "session_info_update",
+     "title": "[canned:shell] Write canned.txt.",
+     "updatedAt": "2026-10-26T05:55:02.490Z"
+    }
+   }
+  },
+  {
+   "id": 6,
+   "jsonrpc": "2.0",
+   "result": {
+    "configOptions": [
+     {
+      "category": "mode",
+      "currentValue": "default",
+      "description": "Session permission mode",
+      "id": "mode",
+      "name": "Mode",
+      "options": [
+       {
+        "description": "Always ask before making changes",
+        "name": "Manual",
+        "value": "default"
+       },
+       {
+        "description": "Automatically accept all file edits",
+        "name": "Accept edits",
+        "value": "acceptEdits"
+       },
+       {
+        "description": "Create a plan before making changes",
+        "name": "Plan",
+        "value": "plan"
+       },
+       {
+        "description": "Claude handles permission decisions",
+        "name": "Auto",
+        "value": "auto"
+       },
+       {
+        "description": "Accepts all permissions",
+        "name": "Bypass permissions",
+        "value": "bypassPermissions"
+       }
+      ],
+      "type": "select"
+     },
+     {
+      "category": "model",
+      "currentValue": "opus",
+      "description": "AI model to use",
+      "id": "model",
+      "name": "Model",
+      "options": [
+       {
+        "description": "Opus",
+        "name": "Default (recommended)",
+        "value": "default"
+       },
+       {
+        "description": "Opus 5.5 \u00b7 Best for everyday, complex tasks \u00b7 $4/$20 per Mtok",
+        "name": "Opus 5.5",
+        "value": "opus"
+       },
+       {
+        "description": "Fable 5.1 \u00b7 Most capable for your hardest and longest-running tasks \u00b7 $10/$50 per Mtok",
+        "name": "Fable 5.1",
+        "value": "fable"
+       },
+       {
+        "description": "Sonnet 5.5 \u00b7 Efficient for routine tasks \u00b7 $2/$10 per Mtok",
+        "name": "Sonnet 5.5",
+        "value": "sonnet"
+       },
+       {
+        "description": "Haiku 5.5 \u00b7 Fastest for quick answers \u00b7 $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+        "name": "Haiku 5.5",
+        "value": "haiku"
+       }
+      ],
+      "type": "select"
+     },
+     {
+      "category": "thought_level",
+      "currentValue": "default",
+      "description": "Available effort levels for this model",
+      "id": "effort",
+      "name": "Effort",
+      "options": [
+       {
+        "name": "Default",
+        "value": "default"
+       },
+       {
+        "name": "Low",
+        "value": "low"
+       },
+       {
+        "name": "Medium",
+        "value": "medium"
+       },
+       {
+        "name": "High",
+        "value": "high"
+       },
+       {
+        "name": "Xhigh",
+        "value": "xhigh"
+       },
+       {
+        "name": "Max",
+        "value": "max"
+       }
+      ],
+      "type": "select"
+     },
+     {
+      "category": "model_config",
+      "currentValue": "off",
+      "description": "Faster responses on supported models",
+      "id": "fast",
+      "name": "Fast mode",
+      "options": [
+       {
+        "name": "On",
+        "value": "on"
+       },
+       {
+        "name": "Off",
+        "value": "off"
+       }
+      ],
+      "type": "select"
+     }
+    ]
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-opus-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 11
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "content": {
+      "text": "Stub reply from aidlc llm-gateway (no provider key configured).",
+      "type": "text"
+     },
+     "messageId": "msg_stub_1237b88bc84d477389a7471d",
+     "sessionUpdate": "agent_message_chunk"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-opus-5-5"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90",
+    "update": {
+     "_meta": {
+      "_claude/model": "claude-opus-5-5",
+      "_claude/origin": {
+       "kind": "human"
+      }
+     },
+     "cost": {
+      "amount": 0.0012600000000000003,
+      "currency": "USD"
+     },
+     "sessionUpdate": "usage_update",
+     "size": 1000000,
+     "used": 22
+    }
+   }
+  },
+  {
+   "id": 7,
+   "jsonrpc": "2.0",
+   "result": {
+    "_meta": {
+     "quota": {
+      "model_usage": [
+       {
+        "model": "claude-sonnet-5-5",
+        "token_count": {
+         "cachedInputTokens": 0,
+         "cachedWriteTokens": 0,
+         "inputTokens": 10,
+         "outputTokens": 12,
+         "reasoningOutputTokens": 0,
+         "totalTokens": 22
+        }
+       },
+       {
+        "model": "claude-opus-5-5",
+        "token_count": {
+         "cachedInputTokens": 0,
+         "cachedWriteTokens": 0,
+         "inputTokens": 20,
+         "outputTokens": 24,
+         "reasoningOutputTokens": 0,
+         "totalTokens": 44
+        }
+       }
+      ],
+      "token_count": {
+       "cachedInputTokens": 0,
+       "cachedWriteTokens": 0,
+       "inputTokens": 10,
+       "outputTokens": 12,
+       "reasoningOutputTokens": 0,
+       "totalTokens": 22
+      }
+     }
+    },
+    "stopReason": "end_turn",
+    "usage": {
+     "cachedReadTokens": 0,
+     "cachedWriteTokens": 0,
+     "inputTokens": 10,
+     "outputTokens": 12,
+     "totalTokens": 22
+    }
+   }
+  }
+ ],
+ "model_prompt_from": 26,
+ "prompt": {
+  "id": 4,
+  "jsonrpc": "2.0",
+  "result": {
+   "_meta": {
+    "quota": {
+     "model_usage": [
+      {
+       "model": "claude-sonnet-5-5",
+       "token_count": {
+        "cachedInputTokens": 0,
+        "cachedWriteTokens": 0,
+        "inputTokens": 40,
+        "outputTokens": 48,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 88
+       }
+      }
+     ],
+     "token_count": {
+      "cachedInputTokens": 0,
+      "cachedWriteTokens": 0,
+      "inputTokens": 30,
+      "outputTokens": 36,
+      "reasoningOutputTokens": 0,
+      "totalTokens": 66
+     }
+    }
+   },
+   "stopReason": "end_turn",
+   "usage": {
+    "cachedReadTokens": 0,
+    "cachedWriteTokens": 0,
+    "inputTokens": 30,
+    "outputTokens": 36,
+    "totalTokens": 66
+   }
+  }
+ },
+ "prompt_after_model": {
+  "id": 7,
+  "jsonrpc": "2.0",
+  "result": {
+   "_meta": {
+    "quota": {
+     "model_usage": [
+      {
+       "model": "claude-sonnet-5-5",
+       "token_count": {
+        "cachedInputTokens": 0,
+        "cachedWriteTokens": 0,
+        "inputTokens": 10,
+        "outputTokens": 12,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 22
+       }
+      },
+      {
+       "model": "claude-opus-5-5",
+       "token_count": {
+        "cachedInputTokens": 0,
+        "cachedWriteTokens": 0,
+        "inputTokens": 20,
+        "outputTokens": 24,
+        "reasoningOutputTokens": 0,
+        "totalTokens": 44
+       }
+      }
+     ],
+     "token_count": {
+      "cachedInputTokens": 0,
+      "cachedWriteTokens": 0,
+      "inputTokens": 10,
+      "outputTokens": 12,
+      "reasoningOutputTokens": 0,
+      "totalTokens": 22
+     }
+    }
+   },
+   "stopReason": "end_turn",
+   "usage": {
+    "cachedReadTokens": 0,
+    "cachedWriteTokens": 0,
+    "inputTokens": 10,
+    "outputTokens": 12,
+    "totalTokens": 22
+   }
+  }
+ },
+ "returncode": 0,
+ "session_new": {
+  "id": 2,
+  "jsonrpc": "2.0",
+  "result": {
+   "configOptions": [
+    {
+     "category": "mode",
+     "currentValue": "default",
+     "description": "Session permission mode",
+     "id": "mode",
+     "name": "Mode",
+     "options": [
+      {
+       "description": "Always ask before making changes",
+       "name": "Manual",
+       "value": "default"
+      },
+      {
+       "description": "Automatically accept all file edits",
+       "name": "Accept edits",
+       "value": "acceptEdits"
+      },
+      {
+       "description": "Create a plan before making changes",
+       "name": "Plan",
+       "value": "plan"
+      },
+      {
+       "description": "Claude handles permission decisions",
+       "name": "Auto",
+       "value": "auto"
+      },
+      {
+       "description": "Accepts all permissions",
+       "name": "Bypass permissions",
+       "value": "bypassPermissions"
+      }
+     ],
+     "type": "select"
+    },
+    {
+     "category": "model",
+     "currentValue": "sonnet",
+     "description": "AI model to use",
+     "id": "model",
+     "name": "Model",
+     "options": [
+      {
+       "description": "Opus",
+       "name": "Default (recommended)",
+       "value": "default"
+      },
+      {
+       "description": "Opus 5.5 \u00b7 Best for everyday, complex tasks \u00b7 $4/$20 per Mtok",
+       "name": "Opus 5.5",
+       "value": "opus"
+      },
+      {
+       "description": "Fable 5.1 \u00b7 Most capable for your hardest and longest-running tasks \u00b7 $10/$50 per Mtok",
+       "name": "Fable 5.1",
+       "value": "fable"
+      },
+      {
+       "description": "Sonnet 5.5 \u00b7 Efficient for routine tasks \u00b7 $2/$10 per Mtok",
+       "name": "Sonnet 5.5",
+       "value": "sonnet"
+      },
+      {
+       "description": "Haiku 5.5 \u00b7 Fastest for quick answers \u00b7 $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+       "name": "Haiku 5.5",
+       "value": "haiku"
+      }
+     ],
+     "type": "select"
+    },
+    {
+     "category": "thought_level",
+     "currentValue": "default",
+     "description": "Available effort levels for this model",
+     "id": "effort",
+     "name": "Effort",
+     "options": [
+      {
+       "name": "Default",
+       "value": "default"
+      },
+      {
+       "name": "Low",
+       "value": "low"
+      },
+      {
+       "name": "Medium",
+       "value": "medium"
+      },
+      {
+       "name": "High",
+       "value": "high"
+      },
+      {
+       "name": "Xhigh",
+       "value": "xhigh"
+      },
+      {
+       "name": "Max",
+       "value": "max"
+      }
+     ],
+     "type": "select"
+    }
+   ],
+   "modes": {
+    "availableModes": [
+     {
+      "description": "Always ask before making changes",
+      "id": "default",
+      "name": "Manual"
+     },
+     {
+      "description": "Automatically accept all file edits",
+      "id": "acceptEdits",
+      "name": "Accept edits"
+     },
+     {
+      "description": "Create a plan before making changes",
+      "id": "plan",
+      "name": "Plan"
+     },
+     {
+      "description": "Claude handles permission decisions",
+      "id": "auto",
+      "name": "Auto"
+     },
+     {
+      "description": "Accepts all permissions",
+      "id": "bypassPermissions",
+      "name": "Bypass permissions"
+     }
+    ],
+    "currentModeId": "default"
+   },
+   "sessionId": "471629f0-2bfa-472b-b907-f1e2b8d3cc90"
+  }
+ },
+ "set_mode": {
+  "id": 3,
+  "jsonrpc": "2.0",
+  "result": {}
+ },
+ "set_model": {
+  "id": 6,
+  "jsonrpc": "2.0",
+  "result": {
+   "configOptions": [
+    {
+     "category": "mode",
+     "currentValue": "default",
+     "description": "Session permission mode",
+     "id": "mode",
+     "name": "Mode",
+     "options": [
+      {
+       "description": "Always ask before making changes",
+       "name": "Manual",
+       "value": "default"
+      },
+      {
+       "description": "Automatically accept all file edits",
+       "name": "Accept edits",
+       "value": "acceptEdits"
+      },
+      {
+       "description": "Create a plan before making changes",
+       "name": "Plan",
+       "value": "plan"
+      },
+      {
+       "description": "Claude handles permission decisions",
+       "name": "Auto",
+       "value": "auto"
+      },
+      {
+       "description": "Accepts all permissions",
+       "name": "Bypass permissions",
+       "value": "bypassPermissions"
+      }
+     ],
+     "type": "select"
+    },
+    {
+     "category": "model",
+     "currentValue": "opus",
+     "description": "AI model to use",
+     "id": "model",
+     "name": "Model",
+     "options": [
+      {
+       "description": "Opus",
+       "name": "Default (recommended)",
+       "value": "default"
+      },
+      {
+       "description": "Opus 5.5 \u00b7 Best for everyday, complex tasks \u00b7 $4/$20 per Mtok",
+       "name": "Opus 5.5",
+       "value": "opus"
+      },
+      {
+       "description": "Fable 5.1 \u00b7 Most capable for your hardest and longest-running tasks \u00b7 $10/$50 per Mtok",
+       "name": "Fable 5.1",
+       "value": "fable"
+      },
+      {
+       "description": "Sonnet 5.5 \u00b7 Efficient for routine tasks \u00b7 $2/$10 per Mtok",
+       "name": "Sonnet 5.5",
+       "value": "sonnet"
+      },
+      {
+       "description": "Haiku 5.5 \u00b7 Fastest for quick answers \u00b7 $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)",
+       "name": "Haiku 5.5",
+       "value": "haiku"
+      }
+     ],
+     "type": "select"
+    },
+    {
+     "category": "thought_level",
+     "currentValue": "default",
+     "description": "Available effort levels for this model",
+     "id": "effort",
+     "name": "Effort",
+     "options": [
+      {
+       "name": "Default",
+       "value": "default"
+      },
+      {
+       "name": "Low",
+       "value": "low"
+      },
+      {
+       "name": "Medium",
+       "value": "medium"
+      },
+      {
+       "name": "High",
+       "value": "high"
+      },
+      {
+       "name": "Xhigh",
+       "value": "xhigh"
+      },
+      {
+       "name": "Max",
+       "value": "max"
+      }
+     ],
+     "type": "select"
+    },
+    {
+     "category": "model_config",
+     "currentValue": "off",
+     "description": "Faster responses on supported models",
+     "id": "fast",
+     "name": "Fast mode",
+     "options": [
+      {
+       "name": "On",
+       "value": "on"
+      },
+      {
+       "name": "Off",
+       "value": "off"
+      }
+     ],
+     "type": "select"
+    }
+   ]
+  }
+ },
+ "stderr_tail": "[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=validate-cwd durationMs=0 totalMs=0\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=settings durationMs=2 totalMs=2\n[session/query] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 resume=none apiType=native baseUrl=native\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=prepare-query durationMs=4 totalMs=6\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=sdk-initialize durationMs=418 totalMs=424\n[authStatus] session account carries no identity signal; keeping probe\n[session/models] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=set-model durationMs=3 model=sonnet outcome=success\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=models durationMs=4 totalMs=428\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=modes durationMs=0 totalMs=428\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=agents durationMs=0 totalMs=428\n[session/create] sessionId=471629f0-2bfa-472b-b907-f1e2b8d3cc90 phase=register durationMs=0 totalMs=429\n",
+ "steer": {
+  "id": 5,
+  "jsonrpc": "2.0",
+  "result": {
+   "outcome": "injected"
+  }
+ }
+}

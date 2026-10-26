@@ -310,7 +310,6 @@ def test_dialects_cover_every_agent_and_map_exactly_their_modes():
     assert set(DIALECTS) == set(AgentKind) == set(LIVE_CAPS)
     for kind, d in DIALECTS.items():
         assert set(d.native_mode) == set(LIVE_CAPS[kind].modes), kind
-    assert [k for k, d in DIALECTS.items() if d.verified] == [AgentKind.STUB]
 
 
 @pytest.mark.parametrize("kind", list(AgentKind))

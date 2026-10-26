@@ -365,17 +365,22 @@ _ALL_MODES: frozenset[Mode] = frozenset(MODES)
 LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
     AgentKind.STUB: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
                        reload=True, deny_reason="native", subscription=True),
-    # claude-agent-acp 0.95.x pinned to ACP v1. Gateway mode only: the Agent SDK's terms bar offering claude.ai login.
+    # The vendor rows match tests/fixtures/acp/<kind>.json, captured from the pinned builds (tests/test_dialects.py).
+    # claude-agent-acp 0.95.0 pinned to ACP v1. Gateway mode only: the Agent SDK's terms bar offering claude.ai login.
+    # questions and diffs are read from its source (AskUserQuestion as a form elicitation, Edit diffs), not observed.
     AgentKind.CLAUDE_CODE: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
                               reload=True, deny_reason="steer", subscription=False),
-    # codex-acp 2.2.x; its mode mapping is a nearest match until a contract test pins it.
+    # codex-acp 2.2.2. Its only reject option on an escalation or a file change is "cancel", which ends the turn, so
+    # a deny reason has no turn left to reach. questions and diffs are read from its source, not observed.
     AgentKind.CODEX: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
-                        reload=True, deny_reason="steer", subscription=True),
-    # our ACP shim over @github/copilot-sdk; `copilot --acp` auto-approves (#4537).
-    AgentKind.COPILOT: _L(modes=frozenset({"auto", "ask", "edits"}), steer=True, model_switch=True, questions=True,
-                          diffs=False, usage=True, reload=False, deny_reason="steer", subscription=True),
-    # kiro-cli acp, experimental: never run against a real account.
-    AgentKind.KIRO: _L(modes=frozenset({"auto", "ask"}), steer=True, model_switch=True, questions=False, diffs=False,
+                        reload=True, deny_reason="none", subscription=True),
+    # deploy/images/copilot-acp over @github/copilot-sdk 1.0.26; `copilot --acp` auto-approves (#4537). A reject
+    # carries the reason as the SDK's feedback, which reaches the model. No elicitation, no diffs, no session/load.
+    AgentKind.COPILOT: _L(modes=frozenset({"auto", "ask", "edits"}), steer=True, model_switch=True, questions=False,
+                          diffs=False, usage=True, reload=False, deny_reason="native", subscription=True),
+    # kiro-cli 2.34.0 acp, experimental: a turn needs a real key. initialize advertises session/load, and neither
+    # steering nor a model option.
+    AgentKind.KIRO: _L(modes=frozenset({"auto", "ask"}), steer=False, model_switch=False, questions=False, diffs=False,
                        usage=False, reload=True, deny_reason="none", subscription=True),
 })
 

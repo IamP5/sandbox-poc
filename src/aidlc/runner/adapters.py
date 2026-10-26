@@ -456,6 +456,30 @@ KIRO_TEXT_KEYS = ("text", "content", "message")
 KIRO_SESSION_KEYS = ("session_id", "sessionId", "conversation_id", "conversationId")
 
 
+async def fetch_kiro_key(gateway: str, grant: str, wait_s: float) -> str:
+    """The company's Kiro key, which the gateway hands only to an opted-in Kiro attempt's grant."""
+    url = f"{gateway}/v1/vendor-credentials/kiro"
+    headers = {"Authorization": f"Bearer {grant}"}
+    loop = asyncio.get_running_loop()
+    give_up, delay = loop.time() + min(wait_s, 60), 0.5
+    async with httpx.AsyncClient(timeout=15) as http:
+        while True:
+            try:
+                resp = await http.get(url, headers=headers)
+                if resp.status_code < 500:
+                    break
+            except httpx.HTTPError:
+                pass
+            if loop.time() + delay > give_up:
+                raise AgentInfra("kiro key unavailable: gateway unreachable")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5.0)
+    key = resp.json().get("api_key") if resp.status_code == 200 else None
+    if not isinstance(key, str) or not key:
+        raise AgentInfra(f"kiro key unavailable (HTTP {resp.status_code})")
+    return key
+
+
 class KiroCli(CliAdapter):
     """Experimental: the stream-json schema is undocumented, so the parser only picks up text and an id."""
 
@@ -469,26 +493,7 @@ class KiroCli(CliAdapter):
             if not self.ctx.seat_env.get("KIRO_API_KEY"):
                 raise AgentInfra("kiro key unavailable: nothing checked out")
             return
-        url = f"{self.ctx.gateway}/v1/vendor-credentials/kiro"
-        headers = {"Authorization": f"Bearer {self.ctx.grant}"}
-        loop = asyncio.get_running_loop()
-        give_up, delay = loop.time() + min(self.ctx.gateway_wait_s, 60), 0.5
-        async with httpx.AsyncClient(timeout=15) as http:
-            while True:
-                try:
-                    resp = await http.get(url, headers=headers)
-                    if resp.status_code < 500:
-                        break
-                except httpx.HTTPError:
-                    pass
-                if loop.time() + delay > give_up:
-                    raise AgentInfra("kiro key unavailable: gateway unreachable")
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 5.0)
-        key = resp.json().get("api_key") if resp.status_code == 200 else None
-        if not isinstance(key, str) or not key:
-            raise AgentInfra(f"kiro key unavailable (HTTP {resp.status_code})")
-        self.api_key = key
+        self.api_key = await fetch_kiro_key(self.ctx.gateway, self.ctx.grant, self.ctx.gateway_wait_s)
 
     def argv(self) -> list[str]:
         resume = ["--resume-id", self.ctx.resume_ref] if self.ctx.resume_ref else []

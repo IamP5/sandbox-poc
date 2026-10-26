@@ -212,8 +212,10 @@ class Rpc:
             self._on_notify(method, msg.get("params") or {})
         elif (future := self._calls.pop(mid, None)) is not None and not future.done():
             if (err := msg.get("error")) is not None:
-                code, message = int(err.get("code", -32603)), str(err.get("message", ""))
-                future.set_exception(RpcError(code, message, err.get("data")))
+                code, message, data = int(err.get("code", -32603)), str(err.get("message", "")), err.get("data")
+                if isinstance(data, str) and data:  # Kiro says "Internal error" and puts what failed in data
+                    message = f"{message}: {data}"
+                future.set_exception(RpcError(code, message, data))
             else:
                 future.set_result(msg.get("result"))
 
@@ -348,6 +350,8 @@ class AcpDriver:
                     await rpc.call("session/set_mode", {"sessionId": self.session_id, "modeId": native})
                 else:
                     await self._set_option(rpc, d.mode_config_id or "mode", native)
+                for option_id, value in d.mode_extras.get(settings.mode, {}).items():
+                    await self._set_option(rpc, option_id, value)
             except RpcError as exc:
                 if self.prompting.is_set():
                     raise
@@ -390,8 +394,9 @@ class AcpDriver:
         argv = self.dialect.argv(self.ctx)
         if shutil.which(argv[0], path=self.ctx.path) is None:
             raise AgentInfra(f"agent not found: {argv[0]}")
+        fetched = await self.dialect.prepare(self.ctx) if self.dialect.prepare else {}
         env = {"PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang, **self.dialect.env(self.ctx),
-               **self.ctx.seat_env}
+               **fetched, **self.ctx.seat_env}
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=self.ctx.workspace, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
