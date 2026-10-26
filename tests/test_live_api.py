@@ -38,7 +38,7 @@ from aidlc.contracts import LINK_GONE, LINK_PATH, LINK_SUPERSEDED, Delta, LinkSt
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed
-from aidlc.dispatch.domain import CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
+from aidlc.dispatch.domain import EVENTS_PER_BATCH_MAX, CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
 from aidlc.dispatch.store import ApiStore, AttachStore, Ticket
 from aidlc.live_protocol import PROTOCOL
 
@@ -195,16 +195,36 @@ async def test_applied_settings_are_projected_onto_the_attempt(link_url, api, re
     assert await admin.fetchval("SELECT settings_applied_rev FROM attempt") == 0
 
 
-async def test_a_batch_ingest_refuses_is_acked_and_dropped(link_url, api, rec, admin):
+async def test_a_bad_event_is_refused_alone_and_its_loss_is_in_the_log(link_url, api, rec, admin):
     task = await new_task(api)
     await bound(rec, task["id"])
     async with linked(link_url, task["id"]) as runner:
         await runner.directives()
         naive = event(0, "turn.started").model_copy(update={"ts": "2026-10-26T12:00:00"})
-        assert await runner.events(naive) == 0
-        assert await runner.events(event(1, "request.opened", kind="permission")) == 1
-        assert await runner.events(*(event(i, "agent.message") for i in range(2, 503))) == 502
-    assert await admin.fetchval("SELECT count(*) FROM event") == 0
+        assert await runner.events(naive, event(1, "agent.message", text="kept")) == 1
+        assert await runner.events(event(2, "request.opened", kind="permission")) == 2
+        assert await runner.events(*(event(i, "agent.message") for i in range(3, 3 + EVENTS_PER_BATCH_MAX + 1))) == 503
+    rows = await admin.fetch("SELECT seq, type, data FROM event ORDER BY seq")
+    assert len(rows) == 4 + EVENTS_PER_BATCH_MAX
+    refused = {r["seq"]: json.loads(r["data"]) for r in rows if r["type"] == "runner.error"}
+    assert sorted(refused) == [0, 2, 3 + EVENTS_PER_BATCH_MAX]
+    assert all(refused[seq]["seq"] == seq and f"refused event {seq}" in refused[seq]["reason"] for seq in refused)
+    assert [r["type"] for r in rows[:2]] == ["runner.error", "agent.message"]
+
+
+async def test_an_event_postgres_refuses_is_recorded_and_the_rest_of_its_batch_is_stored(link_url, api, rec, admin):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with linked(link_url, task["id"]) as runner:
+        await runner.directives()
+        batch = (event(0, "agent.message", text="before"), event(1, "agent.message", text="nul \u0000 here"),
+                 event(2, "agent.message", text="after"))
+        assert await runner.events(*batch) == 2
+        assert await runner.events(event(3, "agent.message", text="the link lives on")) == 3
+    rows = await admin.fetch("SELECT seq, type, data FROM event ORDER BY seq")
+    assert [(r["seq"], r["type"]) for r in rows] == [
+        (0, "agent.message"), (1, "runner.error"), (2, "agent.message"), (3, "agent.message")]
+    assert "postgres refused it" in json.loads(rows[1]["data"])["reason"]
 
 
 async def test_an_unparseable_frame_closes_the_link(link_url, api, rec):

@@ -17,7 +17,7 @@ from test_cp_pg import token_header
 from aidlc.contracts import LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
-from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
+from aidlc.dispatch.domain import AttemptRef, CloseReason, EventRow, Outcome, OutcomeKind, TaskPhase, TaskSpec
 from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
@@ -129,7 +129,7 @@ async def hand_out(store: ApiStore, task_id: str, attempt_no: int = 1, current: 
 
 
 async def append(store: ApiStore, task_id: str, *events: dict, attempt_no: int = 1) -> None:
-    rows = [(e["seq"], datetime.fromisoformat(e["ts"]), e["type"], e["turn_no"], e["data"]) for e in events]
+    rows = [EventRow(e["seq"], datetime.fromisoformat(e["ts"]), e["type"], e["turn_no"], e["data"]) for e in events]
     await store.append_events(task_id, attempt_no, rows)
 
 

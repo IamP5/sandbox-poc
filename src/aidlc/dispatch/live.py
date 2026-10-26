@@ -7,8 +7,9 @@ The runner dials one WebSocket per attempt (contracts.LINK_PATH) with its grant 
   ingest -> runner   Directives (the whole DirectiveSet) after Hello, after every LinkState, and whenever a row
                      behind it changes; Ack{upto_seq} after each Events batch is committed
 
-An Events batch is stored with append_events (deduped on (task, attempt, seq)) together with the rows it
-projects into (domain.ingest_effects). A Delta is never stored: it rides NOTIFY task_live to the client sockets
+An Events batch is judged one event at a time (domain.ingest_rows) and stored with append_events (deduped on (task,
+attempt, seq)) together with the rows it projects into. An event ingest or Postgres refuses is stored as a runner.error
+at its seq, so the loss is in the log, and the batch is acked: resending it would be refused again. A Delta is never stored: it rides NOTIFY task_live to the client sockets
 of every replica. A new link takes the attempt's next link_epoch; the older socket, on any replica, hears
 attempt_inbox, sees the epoch move on and closes LINK_SUPERSEDED. Every LINK_CHECK_S the link re-checks that the
 attempt is live (LINK_GONE otherwise). runner_seen_at moves only when the runner sent a frame since the last write: an
@@ -29,6 +30,7 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+import asyncpg
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter, ValidationError
 
@@ -44,7 +46,7 @@ from aidlc.contracts import (
     LinkState,
     RunnerFrame,
 )
-from aidlc.dispatch.domain import Actor, DriverLease, ingest_effects, request_fate, steer_fate
+from aidlc.dispatch.domain import Actor, DriverLease, ingest_rows, refused_row, request_fate, steer_fate
 from aidlc.dispatch.store import ApiStore, AttemptGone, EventRecord, LinkSuperseded, SessionRows, TaskRecord, UnknownTask
 from aidlc.live_protocol import (
     CLOSE_BAD_FRAME,
@@ -70,7 +72,6 @@ log = logging.getLogger(__name__)
 HELLO_TIMEOUT_S = 10.0
 LINK_CHECK_S = 10.0
 HEARTBEAT_WRITE_S = 20.0  # a frame since the last write moves runner_seen_at at most this often; stale after 60 s
-MAX_EVENTS_PER_BATCH = 500
 NOTIFY_MAX_BYTES = 7000  # Postgres caps a NOTIFY payload at 8000 bytes, the prefix included
 REPLAY_MAX = 10_000  # durable events a subscribe replays; further behind, the client gets the snapshot and lagged
 LEASE_RENEW_S = 10.0
@@ -138,22 +139,22 @@ class _Link:
             self.seen_written = now
 
     async def events(self, frame: Events) -> None:
-        """Store the batch, then Ack it. A batch ingest refuses is acked too, as the long poll's 4xx dropped it: the
-        runner would otherwise resend it on every reconnect."""
-        events = frame.events
-        upto = max(e.seq for e in events)
+        """Store the batch, then Ack it. When Postgres refuses the batch (a NUL in jsonb), store it one event at a
+        time so only the events it refuses become runner.error rows."""
+        now = datetime.now(UTC)
+        rows = ingest_rows(self.attempt_no, frame.events, now)
         try:
-            if len(events) > MAX_EVENTS_PER_BATCH:
-                raise ValueError(f"more than {MAX_EVENTS_PER_BATCH} events in one batch")
-            rows = [(e.seq, datetime.fromisoformat(e.ts), e.type, e.turn_no, e.data) for e in events]
-            if any(ts.tzinfo is None for _, ts, _, _, _ in rows):
-                raise ValueError("event ts needs a UTC offset")
-            effects = ingest_effects(self.attempt_no, events, datetime.now(UTC))
-        except ValueError as exc:
-            log.warning("task %s/%s: dropped events up to seq %d: %s", self.task_id, self.attempt_no, upto, exc)
-        else:
-            await self.store.append_events(self.task_id, self.attempt_no, rows, effects)
-        await self.ws.send_text(Ack(upto_seq=upto).model_dump_json())
+            await self.store.append_events(self.task_id, self.attempt_no, rows)
+        except asyncpg.DataError as exc:
+            log.warning("task %s/%s: postgres refused a batch (%s); storing it one event at a time", self.task_id,
+                        self.attempt_no, exc)
+            for row in rows:
+                try:
+                    await self.store.append_events(self.task_id, self.attempt_no, [row])
+                except asyncpg.DataError as exc:
+                    refused = refused_row(row.seq, row.type, row.turn_no, f"postgres refused it: {exc}", now)
+                    await self.store.append_events(self.task_id, self.attempt_no, [refused])
+        await self.ws.send_text(Ack(upto_seq=max(e.seq for e in frame.events)).model_dump_json())
 
     async def delta(self, frame: Delta) -> None:
         for payload in notify_payloads(frame):

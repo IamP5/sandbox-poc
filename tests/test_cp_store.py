@@ -30,6 +30,7 @@ from aidlc.dispatch.domain import (
     Actor,
     AttemptRef,
     CloseReason,
+    EventRow,
     Outcome,
     OutcomeKind,
     SandboxPhase,
@@ -709,8 +710,8 @@ async def test_head_sha_follows_published_checkpoints(api, rec):
 # --------------------------------------------------------------------------- ingest: events
 
 
-def ev(seq: int, type_: str = "agent.message", turn_no: int | None = 1, **data):
-    return (seq, datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seq), type_, turn_no, data or {"n": seq})
+def ev(seq: int, type_: str = "agent.message", turn_no: int | None = 1, **data) -> EventRow:
+    return EventRow(seq, datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seq), type_, turn_no, data or {"n": seq})
 
 
 async def test_events_are_idempotent_by_seq_and_carry_turn_no(api, rec):

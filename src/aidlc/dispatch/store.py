@@ -19,7 +19,7 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -51,6 +51,7 @@ from aidlc.dispatch.domain import (
     DriverLease,
     DropLease,
     Effect,
+    EventRow,
     InsertAllowRule,
     InsertAnswer,
     InsertSteer,
@@ -904,11 +905,10 @@ class ApiStore:
                 return
             await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
 
-    async def append_events(self, task_id: str, attempt_no: int, events: list[tuple[int, datetime, str, int | None, dict]],
-                            effects: Iterable[RowEffect] = ()) -> int:
-        """Insert (seq, ts, type, turn_no, data) rows, duplicates by seq ignored, and apply the rows they project
-        into (domain.ingest_effects) in the same transaction. Every effect is a conditional write, so a replayed
-        batch changes nothing. Returns how many events were new."""
+    async def append_events(self, task_id: str, attempt_no: int, events: Sequence[EventRow]) -> int:
+        """Insert the rows, duplicates by seq ignored, and apply the rows they project into (EventRow.effects) in
+        the same transaction. Every effect is a conditional write, so a replayed batch changes nothing. Returns how
+        many events were new."""
         async with self.pool.acquire() as conn, conn.transaction():
             run_id = await conn.fetchval("SELECT run_id FROM task WHERE id = $1", task_id)
             if run_id is None:
@@ -924,9 +924,10 @@ class ApiStore:
                    ORDER BY e.seq
                    ON CONFLICT (task_id, attempt_no, seq) DO NOTHING RETURNING id""",
                 task_id, attempt_no,
-                [e[0] for e in events], [e[1] for e in events], [e[2] for e in events], [e[3] for e in events], [e[4] for e in events],
+                [e.seq for e in events], [e.ts for e in events], [e.type for e in events], [e.turn_no for e in events],
+                [e.data for e in events],
             )
-            projected = [await _project(conn, task_id, attempt_no, effect) for effect in effects]
+            projected = [await _project(conn, task_id, attempt_no, effect) for e in events for effect in e.effects]
             if inserted:
                 await conn.execute("SELECT pg_notify('task_events', $1)", task_id)
             if any(projected):

@@ -84,7 +84,8 @@ from aidlc.dispatch.domain import (
     derive_run_state,
     directives_for,
     head_sha,
-    ingest_effects,
+    EVENTS_PER_BATCH_MAX,
+    ingest_rows,
     initial_settings,
     last_activity,
     live_policy,
@@ -589,15 +590,31 @@ def test_ingest_projects_requests_steers_and_settings_and_a_replay_is_the_same_p
         ev(5, "session.settings", {"rev": 2, "settings": {"mode": "plan"}, "applied": True}),
         ev(6, "session.settings", {"rev": 3, "settings": {"mode": "edits"}, "applied": False}),
     ]
-    effects = ingest_effects(1, events, T0)
+    rows = ingest_rows(1, events, T0)
+    assert [r.seq for r in rows] == list(range(7)) and all(r.type == e.type for r, e in zip(rows, events, strict=True))
+    effects = [effect for r in rows for effect in r.effects]
     assert [type(e) for e in effects] == [OpenRequest, ResolveRequest, SteerDelivered, SettingsApplied]
     opened = effects[0].row
     assert (opened.attempt_no, opened.turn_no, opened.opened_at, opened.deadline) == (1, 1, T0, T0 + timedelta(seconds=60))
     assert effects[1].resolution.answer_id == "cmd-1" and effects[2] == SteerDelivered("s-1", 1, T0)
     assert effects[3] == SettingsApplied(2)
-    assert ingest_effects(1, events, T0) == effects
-    with pytest.raises(ValueError):
-        ingest_effects(1, [ev(7, "request.opened", {"request_id": "r-2", "kind": "permission", "title": "x"}, turn_no=None)], T0)
+    assert ingest_rows(1, events, T0) == rows
+
+
+def test_ingest_refuses_a_bad_event_alone_and_records_why_at_its_seq():
+    def ev(seq: int, type_: str, data: dict, turn_no: int | None = 1, ts: str = "2026-10-25T12:00:00+00:00") -> RunnerEvent:
+        return RunnerEvent(seq=seq, ts=ts, type=type_, turn_no=turn_no, data=data)
+
+    good = ev(0, "agent.text", {"stream": "m:1", "offset": 0, "text": "hi"})
+    naive = ev(1, "turn.started", {}, ts="2026-10-25T12:00:00")
+    unparseable = ev(2, "request.opened", {"request_id": "r-2", "kind": "permission", "title": "x"}, turn_no=None)
+    rows = ingest_rows(1, [good, naive, unparseable], T0)
+    assert (rows[0].type, rows[0].data) == ("agent.text", good.data)
+    for row, seq, why in ((rows[1], 1, "UTC offset"), (rows[2], 2, "turn_no")):
+        assert (row.seq, row.type, row.ts, row.effects) == (seq, "runner.error", T0, ())
+        assert row.data["seq"] == seq and why in row.data["reason"]
+    many = ingest_rows(1, [ev(i, "agent.message", {"text": str(i)}) for i in range(EVENTS_PER_BATCH_MAX + 2)], T0)
+    assert [r.type for r in many].count("runner.error") == 2 and many[EVENTS_PER_BATCH_MAX].type == "runner.error"
 
 
 # --------------------------------------------------------------------------- live: commands

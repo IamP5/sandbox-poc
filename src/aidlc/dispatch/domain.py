@@ -38,7 +38,7 @@ point between two actions is a snapshot `decide` already handles, so running it 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -1416,34 +1416,71 @@ class SettingsApplied:
 RowEffect = OpenRequest | ResolveRequest | SteerDelivered | SettingsApplied
 
 
-def ingest_effects(attempt_no: int, events: Iterable[RunnerEvent], now: datetime) -> list[RowEffect]:
-    """The rows a batch of runner events projects into. Every effect is a conditional write, so a replayed batch
-    changes nothing. Times are ingest's clock (`now`), the clock the turn_run rows use. Raises ValueError on a
-    payload that does not parse: the boundary refuses the batch."""
-    out: list[RowEffect] = []
-    for e in events:
-        match e.type:
-            case "request.opened":
-                if e.turn_no is None:
-                    raise ValueError("request.opened needs a turn_no")
-                p = RequestOpened.model_validate(e.data)
-                deadline = now + timedelta(seconds=p.timeout_s) if p.timeout_s is not None else None
-                out.append(OpenRequest(PermissionRequestRow(
-                    attempt_no=attempt_no, request_id=p.request_id, kind=p.kind, turn_no=e.turn_no, title=p.title,
-                    tool_call_id=p.tool_call_id, tool_kind=p.tool_kind, rule_prefix=p.rule_prefix, options=p.options,
-                    question_schema=p.question_schema, opened_at=now, deadline=deadline)))
-            case "request.resolved":
-                r = RequestResolved.model_validate(e.data)
-                out.append(ResolveRequest(r.request_id, now, r))
-            case "user.message":
-                m = UserMessage.model_validate(e.data)
-                if m.steer_id is not None:
-                    out.append(SteerDelivered(m.steer_id, attempt_no, now))
-            case "session.settings":
-                applied = SessionSettingsApplied.model_validate(e.data)
-                if applied.applied:
-                    out.append(SettingsApplied(applied.rev))
-    return out
+EVENTS_PER_BATCH_MAX = 500  # ingest stores at most this many events of one batch; the runner sends at most 100
+
+
+@dataclass(frozen=True)
+class EventRow:
+    """One event row as ingest stores it, with the rows it projects into, written in the same transaction."""
+
+    seq: int
+    ts: datetime
+    type: str
+    turn_no: int | None
+    data: dict
+    effects: tuple[RowEffect, ...] = ()
+
+
+def refused_row(seq: int, type_: str, turn_no: int | None, reason: str, now: datetime) -> EventRow:
+    """What ingest stores at the seq of an event it refuses: a runner.error naming the seq and why, so the loss is
+    in the log, and a resend of the same event is deduped against it."""
+    data = {"source": "ingest", "seq": seq, "type": type_, "reason": f"refused event {seq} ({type_}): {reason}"[:500]}
+    return EventRow(seq, now, "runner.error", turn_no, data)
+
+
+def ingest_rows(attempt_no: int, events: Sequence[RunnerEvent], now: datetime) -> list[EventRow]:
+    """A batch of runner events as rows, judged one event at a time: a bad event (a ts without a UTC offset, a live
+    payload that does not parse, one past EVENTS_PER_BATCH_MAX) becomes a refused_row and the rest are stored.
+    Every effect is a conditional write, so a replayed batch changes nothing. Times are ingest's clock (`now`), the
+    clock the turn_run rows use."""
+    rows = []
+    for i, e in enumerate(events):
+        if i >= EVENTS_PER_BATCH_MAX:
+            rows.append(refused_row(e.seq, e.type, e.turn_no, f"past the first {EVENTS_PER_BATCH_MAX} of its batch", now))
+            continue
+        try:
+            ts = datetime.fromisoformat(e.ts)
+            if ts.tzinfo is None:
+                raise ValueError("its ts needs a UTC offset")
+            effects = _effects_of(attempt_no, e, now)
+        except ValueError as exc:  # pydantic's ValidationError included
+            rows.append(refused_row(e.seq, e.type, e.turn_no, str(exc), now))
+        else:
+            rows.append(EventRow(e.seq, ts, e.type, e.turn_no, e.data, effects))
+    return rows
+
+
+def _effects_of(attempt_no: int, e: RunnerEvent, now: datetime) -> tuple[RowEffect, ...]:
+    match e.type:
+        case "request.opened":
+            if e.turn_no is None:
+                raise ValueError("request.opened needs a turn_no")
+            p = RequestOpened.model_validate(e.data)
+            deadline = now + timedelta(seconds=p.timeout_s) if p.timeout_s is not None else None
+            return (OpenRequest(PermissionRequestRow(
+                attempt_no=attempt_no, request_id=p.request_id, kind=p.kind, turn_no=e.turn_no, title=p.title,
+                tool_call_id=p.tool_call_id, tool_kind=p.tool_kind, rule_prefix=p.rule_prefix, options=p.options,
+                question_schema=p.question_schema, opened_at=now, deadline=deadline)),)
+        case "request.resolved":
+            r = RequestResolved.model_validate(e.data)
+            return (ResolveRequest(r.request_id, now, r),)
+        case "user.message":
+            m = UserMessage.model_validate(e.data)
+            return (SteerDelivered(m.steer_id, attempt_no, now),) if m.steer_id is not None else ()
+        case "session.settings":
+            applied = SessionSettingsApplied.model_validate(e.data)
+            return (SettingsApplied(applied.rev),) if applied.applied else ()
+    return ()
 
 
 # --------------------------------------------------------------------------- read-side views

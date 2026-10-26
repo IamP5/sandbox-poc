@@ -87,7 +87,7 @@ from aidlc.dispatch.domain import (
     TurnRunRow,
     decide,
     directives_for,
-    ingest_effects,
+    ingest_rows,
     initial_settings,
     needs_of,
     outstanding_run,
@@ -158,7 +158,7 @@ class World:
         self.visible_at: dict[str, datetime] = {}  # the server's list lags a create by up to one tick
         self.granted: set[str] = set()
         self.runner: dict[str, FakeRunner] = {}  # sandbox_id -> its daemon
-        # live rows, each with the one writer the schema gives it: commands (API) or ingest_effects (ingest)
+        # live rows, each with the one writer the schema gives it: commands (API) or ingest_rows (ingest)
         self.live = live
         self.answer_p = answer_p
         self.interrupts = interrupts
@@ -404,7 +404,7 @@ class World:
         if not rn.unacked or self.rng.random() < 0.15:
             return
         n = a.ref.attempt_no
-        for effect in ingest_effects(n, rn.unacked, self.now):
+        for effect in (e for row in ingest_rows(n, rn.unacked, self.now) for e in row.effects):
             match effect:
                 case OpenRequest(row) if all(r.request_id != row.request_id for r in self.requests):
                     self.requests.append(row)
