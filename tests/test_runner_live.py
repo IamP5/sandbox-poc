@@ -24,6 +24,7 @@ from websockets.http11 import Response
 
 from aidlc.contracts import (
     DELTA_MAX_CHARS,
+    EVENTS_PER_BATCH_MAX,
     LINK_GONE,
     LINK_KEY_ENV,
     LINK_KEY_HEADER,
@@ -622,6 +623,7 @@ class FakeLinkServer:
             elif isinstance(frame, LinkState):
                 self.states.append(frame)
             elif isinstance(frame, Events):
+                assert len(frame.events) <= EVENTS_PER_BATCH_MAX, "ingest would refuse the events past the limit"
                 for e in frame.events:
                     self.sent_events.append(e.seq)
                     self.events.setdefault(e.seq, e)

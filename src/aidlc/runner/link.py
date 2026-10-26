@@ -32,6 +32,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from aidlc.contracts import (
     DELTA_MAX_CHARS,
+    EVENTS_PER_BATCH_MAX,
     GRANT_HEADER,
     LINK_GONE,
     LINK_KEY_HEADER,
@@ -49,7 +50,7 @@ from aidlc.contracts import (
     RunnerEvent,
 )
 
-from .events import MAX_BATCH, Gone, IngestFailed, IngestUnreachable, _clip
+from .events import Gone, IngestFailed, IngestUnreachable, _clip
 
 log = logging.getLogger("aidlc.runner")
 
@@ -275,8 +276,8 @@ class Link:
                 await self._send(ws, LinkState(current=state[0], ready=state[1], signed_in=state[2]))
                 self._state_sent = state
             unsent = [e for e in self._unacked if e.seq > self._sent]
-            for i in range(0, len(unsent), MAX_BATCH):
-                batch = unsent[i:i + MAX_BATCH]
+            for i in range(0, len(unsent), EVENTS_PER_BATCH_MAX):
+                batch = unsent[i:i + EVENTS_PER_BATCH_MAX]
                 await self._send(ws, Events(events=tuple(batch)))
                 self._sent = batch[-1].seq
             deltas, self._deltas = self._deltas, []

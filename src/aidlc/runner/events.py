@@ -12,7 +12,6 @@ from aidlc.contracts import GRANT_HEADER, LINK_KEY_HEADER, FinalReport, RunnerIn
 
 log = logging.getLogger("aidlc.runner")
 
-MAX_BATCH = 100
 MAX_TEXT = 2000
 
 

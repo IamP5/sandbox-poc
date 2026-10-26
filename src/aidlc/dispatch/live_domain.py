@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from aidlc.contracts import (
+    EVENTS_PER_BATCH_MAX,
     AllowRule,
     Decision,
     LiveSettings,
@@ -330,9 +331,6 @@ class SettingsApplied:
 
 
 RowEffect = OpenRequest | ResolveRequest | SteerDelivered | SettingsApplied
-
-
-EVENTS_PER_BATCH_MAX = 500  # ingest stores at most this many events of one batch; the runner sends at most 100
 
 
 @dataclass(frozen=True)

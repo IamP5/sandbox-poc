@@ -906,8 +906,11 @@ class LinkState(BaseModel):
     signed_in: bool | None = None
 
 
+EVENTS_PER_BATCH_MAX = 100  # the runner sends at most this many per Events frame; ingest refuses each one past it
+
+
 class Events(BaseModel):
-    """A durable batch. Ingest dedupes on (task, attempt, seq), so the runner resends every unacked event after a
+    """A durable batch, of at most EVENTS_PER_BATCH_MAX events. Ingest dedupes on (task, attempt, seq), so the runner resends every unacked event after a
     reconnect."""
 
     type: Literal["events"] = "events"

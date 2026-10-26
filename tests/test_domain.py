@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from aidlc.contracts import (
+    EVENTS_PER_BATCH_MAX,
     AgentKind,
     AgentSpec,
     AllowRule,
@@ -77,7 +78,6 @@ from aidlc.dispatch.domain import (
     turn_deadline,
 )
 from aidlc.dispatch.live_domain import (
-    EVENTS_PER_BATCH_MAX,
     CommandContext,
     DropLease,
     InsertAllowRule,

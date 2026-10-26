@@ -36,12 +36,11 @@ from test_api import (  # noqa: F401 - fixtures
     websocket_session,
 )
 
-from aidlc.contracts import LINK_GONE, LINK_KEY_HEADER, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
+from aidlc.contracts import EVENTS_PER_BATCH_MAX, LINK_GONE, LINK_KEY_HEADER, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed, listen_handlers
 from aidlc.dispatch.domain import CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
-from aidlc.dispatch.live_domain import EVENTS_PER_BATCH_MAX
 from aidlc.dispatch.live_store import LiveStore
 from aidlc.dispatch.store import AttachStore, Ticket
 from aidlc.live_protocol import PROTOCOL
@@ -219,7 +218,7 @@ async def test_a_bad_event_is_refused_alone_and_its_loss_is_in_the_log(link_url,
         naive = event(0, "turn.started").model_copy(update={"ts": "2026-10-26T12:00:00"})
         assert await runner.events(naive, event(1, "agent.message", text="kept")) == 1
         assert await runner.events(event(2, "request.opened", kind="permission")) == 2
-        assert await runner.events(*(event(i, "agent.message") for i in range(3, 3 + EVENTS_PER_BATCH_MAX + 1))) == 503
+        assert await runner.events(*(event(i, "agent.message") for i in range(3, 3 + EVENTS_PER_BATCH_MAX + 1))) == 3 + EVENTS_PER_BATCH_MAX
     rows = await admin.fetch("SELECT seq, type, data FROM event ORDER BY seq")
     assert len(rows) == 4 + EVENTS_PER_BATCH_MAX
     refused = {r["seq"]: json.loads(r["data"]) for r in rows if r["type"] == "runner.error"}
