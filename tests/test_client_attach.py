@@ -315,7 +315,7 @@ def options_line(client: Recorder, prompt: Prompt) -> str:
 async def test_the_prompt_says_which_rule_allow_always_stores():
     client = Recorder()
     prompt = opened_live(client, **PERMISSION)
-    assert options_line(client, prompt) == "1. Allow   2. always allow edit `Edit`   3. Reject"
+    assert options_line(client, prompt) == "1. Allow   2. always allow edit `app.py`   3. Reject"
 
 
 async def test_an_allow_always_that_stores_no_rule_is_left_out_and_the_digits_follow_what_is_shown():

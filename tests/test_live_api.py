@@ -30,13 +30,25 @@ from test_api import (  # noqa: F401 - fixtures
     listening,
     new_task,
     rec,
+    run_body,
     runner_headers,
     sub_task,
     turn_report,
     websocket_session,
 )
 
-from aidlc.contracts import EVENTS_PER_BATCH_MAX, LINK_GONE, LINK_KEY_HEADER, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
+from aidlc.contracts import (
+    EVENTS_PER_BATCH_MAX,
+    LINK_GONE,
+    LINK_KEY_HEADER,
+    LINK_PATH,
+    LINK_SUPERSEDED,
+    Delta,
+    GatewayHealth,
+    LinkState,
+    TurnReport,
+    Wire,
+)
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed, listen_handlers
@@ -182,7 +194,7 @@ async def test_request_events_open_and_resolve_a_pending_request(link_url, api, 
     task = await new_task(api)
     await bound(rec, task["id"])
     opened = event(0, "request.opened", request_id="r-1", kind="permission", title="Edit app.py", tool_call_id="tc1",
-                   tool_kind="edit", rule_prefix="Edit", timeout_s=300,
+                   tool_kind="edit", rule_prefix="app.py", timeout_s=300,
                    options=[{"option_id": "ok1", "kind": "allow_once", "label": "Allow"}])
     resolved = event(1, "request.resolved", request_id="r-1", outcome="allowed", option_id="ok1", by="policy")
     async with linked(link_url, task["id"]) as runner:
@@ -374,7 +386,7 @@ def test_a_delta_too_long_for_one_notify_splits_at_advancing_offsets():
 
 ANA = {"X-Actor": "ana"}
 BEN = {"X-Actor": "ben"}
-PERMISSION = dict(kind="permission", title="Edit app.py", tool_call_id="tc1", tool_kind="edit", rule_prefix="Edit",
+PERMISSION = dict(kind="permission", title="Edit app.py", tool_call_id="tc1", tool_kind="edit", rule_prefix="app.py",
                   options=[{"option_id": "ok1", "kind": "allow_once", "label": "Allow"},
                            {"option_id": "okA", "kind": "allow_always", "label": "Always"},
                            {"option_id": "no1", "kind": "reject_once", "label": "Reject"}])
@@ -435,6 +447,16 @@ async def test_on_a_subscription_task_only_the_owner_drives(api, admin):
     assert (await command(api, task["id"], {"kind": "send", "text": "x"}, OWNER)).status_code == 202
 
 
+async def test_codex_has_no_edits_mode_so_the_api_refuses_to_configure_it(api, gateway, admin):
+    gateway.health = GatewayHealth(ok=True, upstreams={Wire.OPENAI_RESPONSES: True})
+    created = await api.post("/v1/runs", json=run_body("orders", agent="codex"), headers={**ACME, "Idempotency-Key": "codex"})
+    task = created.json()["tasks"][0]
+    refused = await command(api, task["id"], {"kind": "configure", "mode": "edits"})
+    assert refused.json()["error"] == "unsupported" and "no edits mode" in refused.json()["detail"]
+    assert await admin.fetchval("SELECT settings_rev FROM task WHERE id = $1", task["id"]) == 0
+    assert (await command(api, task["id"], {"kind": "configure", "mode": "plan"})).status_code == 202
+
+
 async def test_a_batch_task_takes_no_command_and_a_bad_body_is_422(api):
     batch = await new_task(api, interactive=False)
     assert (await command(api, batch["id"], {"kind": "send", "text": "x"})).json()["error"] == "batch"
@@ -457,7 +479,7 @@ async def test_an_answer_reaches_the_runner_and_a_second_answer_is_refused(api_p
             pass
         assert [(a.answer_id, a.request_id, a.decision, a.option_id, a.actor) for a in pushed.answers] == [
             ("a-1", "r-1", "allow_always", "okA", "ana")]
-        assert [(r.tool_kind, r.title_prefix) for r in pushed.rules] == [("edit", "Edit")]
+        assert [(r.tool_kind, r.title_prefix) for r in pushed.rules] == [("edit", "app.py")]
         assert (await get_task(api, task["id"]))["needs"] is None
         late = await command(api, task["id"], {"kind": "answer", "request_id": "r-1", "option_id": "no1"})
         assert late.status_code == 409 and late.json()["error"] == "already_answered"
@@ -632,6 +654,7 @@ async def test_subscribe_gives_a_snapshot_replays_after_the_cursor_then_synced(a
         [request] = snapshot["requests"]
         assert (request["request_id"], request["fate"], [o["option_id"] for o in request["options"]]) == (
             "r-1", "pending", ["ok1", "okA", "no1"])
+        assert (request["tool_kind"], request["rule_prefix"]) == ("edit", "app.py"), "what an allow always stores"
         await client.close()
         resumed = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
         _, replayed, _ = await resumed.subscribe(after=ids[0])

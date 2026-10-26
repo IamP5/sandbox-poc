@@ -257,7 +257,8 @@ def session_snapshot(rows: SessionRows, actor: Actor, view: Callable[[TaskRecord
     by_request = {a.request_id: a for a in rows.answers}
     requests = tuple(
         RequestView(request_id=r.request_id, attempt=r.attempt_no, kind=r.kind, turn_no=r.turn_no,
-                    tool_call_id=r.tool_call_id, title=r.title, options=r.options, question_schema=r.question_schema,
+                    tool_call_id=r.tool_call_id, title=r.title, tool_kind=r.tool_kind, rule_prefix=r.rule_prefix,
+                    options=r.options, question_schema=r.question_schema,
                     opened_at=r.opened_at, deadline=r.deadline,
                     fate=request_fate(r, by_request.get(r.request_id), r.attempt_no == rows.live_attempt))
         for r in rows.requests

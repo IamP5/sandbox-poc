@@ -216,7 +216,6 @@ class Transcript:
     blocks: dict[str, Block] = field(default_factory=dict)
     tools: dict[str, AgentToolCall] = field(default_factory=dict)
     requests: dict[str, RequestView] = field(default_factory=dict)  # pending ones, oldest first
-    opened: dict[str, RequestOpened] = field(default_factory=dict)  # what each request.opened said, for its grant
     synced_once: bool = False
     _catching_up: bool = False
     _lagged: bool = False  # this subscribe's catch-up skipped events
@@ -239,17 +238,19 @@ class Transcript:
         return self.task.get("state") in TERMINAL
 
     def choices(self, request: RequestView) -> list[Choice]:
-        """The options to show, in order. "Allow always" says the rule it stores. One that stores no rule is left
-        out beside "allow once": the runner still hands the agent its sticky option, so it is not "just this
-        once" either, and nothing here can say what the agent will remember."""
-        opened = self.opened.get(request.request_id)
+        """The options to show, in order. "Allow always" says the rule it stores: a command rule covers every
+        command that starts with the stored one word for word, any other kind only its one path or URL. One that
+        stores no rule is left out beside "allow once", since the runner answers it as allow once. Alone, it is
+        shown with that said."""
         once = any(o.kind == "allow_once" for o in request.options)
         out = []
         for o in request.options:
             text = o.label or o.kind
-            if o.kind == "allow_always" and opened is not None:
-                if opened.tool_kind and opened.rule_prefix:
-                    text = f"always allow {opened.tool_kind} `{opened.rule_prefix}`"
+            if o.kind == "allow_always":
+                if request.tool_kind == "execute" and request.rule_prefix:
+                    text = f"always allow commands starting with `{request.rule_prefix}`"
+                elif request.tool_kind and request.rule_prefix:
+                    text = f"always allow {request.tool_kind} `{request.rule_prefix}`"
                 elif once:
                     continue
                 else:
@@ -357,12 +358,12 @@ class Transcript:
         return []
 
     def _opened(self, e: EventFrame, opened: RequestOpened) -> list[Change]:
-        self.opened[opened.request_id] = opened
         # In the first catch-up, the snapshot (as of high_water) says whether it is still open; live, it is.
         pending = not self._catching_up or opened.request_id in self._listed
         request = RequestView(
             request_id=opened.request_id, attempt=e.attempt, kind=opened.kind, turn_no=e.turn_no or 0,
-            tool_call_id=opened.tool_call_id, title=opened.title, options=opened.options,
+            tool_call_id=opened.tool_call_id, title=opened.title, tool_kind=opened.tool_kind,
+            rule_prefix=opened.rule_prefix, options=opened.options,
             question_schema=opened.question_schema, opened_at=e.ts if isinstance(e.ts, datetime) else datetime.now(),
             deadline=None, fate="pending" if pending else "resolved")
         if pending:

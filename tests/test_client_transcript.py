@@ -22,10 +22,11 @@ def snapshot(high_water: int, requests: list[dict] = ()):
         "missed_steers": [], "driver": {"actor": None, "until": None, "you": "watcher"}, "high_water": high_water})
 
 
-def request(rid: str, fate: str = "pending") -> dict:
+def request(rid: str, fate: str = "pending", options: list[dict] = OPTIONS, tool_kind: str | None = "edit",
+            rule_prefix: str | None = "app.py") -> dict:
     return {"request_id": rid, "attempt": 1, "kind": "permission", "turn_no": 1, "tool_call_id": "tc1",
-            "title": "Write app.py", "options": OPTIONS, "question_schema": None,
-            "opened_at": "2026-10-26T12:00:00Z", "deadline": None, "fate": fate}
+            "title": "Write app.py", "tool_kind": tool_kind, "rule_prefix": rule_prefix, "options": options,
+            "question_schema": None, "opened_at": "2026-10-26T12:00:00Z", "deadline": None, "fate": fate}
 
 
 def event(eid: int, name: str, **data):
@@ -171,3 +172,24 @@ def test_offsets_count_code_points_so_emoji_across_deltas_and_chunks_merge_once(
                 event(2, "agent.text", stream="m:1", offset=16, text="🏽 bye", final=True),
                 delta(21, "!"))
     assert out == "Ship it 🚀 then 👋🏽 bye!"
+
+
+ALWAYS = [OPTIONS[0], {"option_id": "always", "kind": "allow_always", "label": "Always"}, OPTIONS[1]]
+
+
+def snapshot_choices(**req) -> list[str]:
+    """The choices of a prompt this client knows only from the snapshot, as after lagged: no request.opened."""
+    t = Transcript()
+    t.apply(snapshot(7, [request("r-1", options=ALWAYS, **req)]))
+    t.apply(frame(type="synced", high_water=7))
+    return [c.text for c in t.choices(t.pending[0])]
+
+
+def test_a_prompt_known_only_from_the_snapshot_says_which_commands_allow_always_covers():
+    assert snapshot_choices(tool_kind="execute", rule_prefix="npm test") == [
+        "Allow", "always allow commands starting with `npm test`", "Reject"]
+    assert snapshot_choices(tool_kind="edit", rule_prefix="src/app.py") == ["Allow", "always allow edit `src/app.py`", "Reject"]
+
+
+def test_a_prompt_known_only_from_the_snapshot_offers_no_allow_always_when_no_rule_is_stored():
+    assert snapshot_choices(tool_kind="execute", rule_prefix=None) == ["Allow", "Reject"]

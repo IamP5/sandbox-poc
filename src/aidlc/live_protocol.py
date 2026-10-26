@@ -31,6 +31,7 @@ from aidlc.contracts import (
     LiveSettings,
     Mode,
     RequestOption,
+    ToolKind,
 )
 
 PROTOCOL = "aidlc.session.v1"
@@ -173,6 +174,8 @@ class RequestView(BaseModel):
     turn_no: int
     tool_call_id: str | None
     title: str
+    tool_kind: ToolKind | None
+    rule_prefix: str | None  # what an allow always stores (RequestOpened.rule_prefix); None = it stores no rule
     options: tuple[RequestOption, ...]
     question_schema: dict | None
     opened_at: datetime
