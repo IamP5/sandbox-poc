@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -152,7 +153,7 @@ async def start_driver(tmp_path: Path, gateway: FakeGateway, host: Host, mode: s
     (tmp_path / "ws").mkdir(exist_ok=True)
     ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=GRANT,
                          gateway_url=gateway.url, path=os.environ["PATH"], gateway_wait_s=5)
-    driver = AcpDriver(DIALECTS[AgentKind.STUB], ctx, host.updates.append, host.on_request)
+    driver = AcpDriver(DIALECTS[AgentKind.STUB], ctx, host.updates.append, host.on_request, learn=lambda m: None)
     applied = await driver.start(LiveSettings(mode=mode))
     assert applied.applied, applied.reason
     return driver
@@ -964,6 +965,27 @@ async def test_live_a_secret_split_across_chunks_leaves_the_pod_redacted(tmp_pat
     assert await h.run(monkeypatch) == 0
     assert "STUBSECRET" not in h.everything() and "sk-ant-oat01" not in h.everything()
     assert "the key is [redacted] and nothing else" in "".join(h.texts(1).values())
+
+
+async def test_live_the_grant_and_a_fetched_key_leave_the_pod_redacted_and_the_link_key_never_reaches_the_agent(
+        tmp_path, git_url, gateway, monkeypatch):
+    fetched = "ksk_company_0123456789"
+
+    async def prepare(ctx: SessionContext) -> dict[str, str]:
+        return {"KIRO_API_KEY": fetched}
+
+    monkeypatch.setenv(LINK_KEY_ENV, LINK_KEY)
+    monkeypatch.setattr(daemon_mod, "DIALECTS", {**DIALECTS, AgentKind.STUB: replace(DIALECTS[AgentKind.STUB],
+                                                                                         prepare=prepare)})
+    h = LiveHarness(tmp_path, git_url, gateway, turns("Show it [stub:env]"))
+    assert await h.run(monkeypatch) == 0
+    everything = h.everything()
+    assert GRANT not in everything and fetched not in everything and LINK_KEY not in everything
+    text = "".join(h.texts(1).values())
+    assert "ANTHROPIC_AUTH_TOKEN=[redacted]" in text and "KIRO_API_KEY=[redacted]" in text, text
+    assert "AIDLC_GRANT=None" in text and "AIDLC_LINK_KEY=None" in text, "the runner's own env never reaches the agent"
+    [env_call] = [e for e in h.link.of("agent.tool_call", 1) if e.data["title"] == "env"]
+    assert env_call.data["input"]["shown"]["ANTHROPIC_AUTH_TOKEN"] == "[redacted]"
 
 
 async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, git_url, gateway, monkeypatch):

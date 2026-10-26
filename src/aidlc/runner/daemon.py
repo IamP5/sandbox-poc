@@ -553,7 +553,7 @@ class LiveSession(Session):
                 gateway_url=self.cfg.gateway_url, egress_proxy_url=self.cfg.egress_proxy_url, path=self.cfg.path,
                 lang=self.cfg.lang, gateway_wait_s=self.cfg.gateway_wait_s,
                 seat_env=self.seat.env() if self.seat else {})
-            driver = AcpDriver(self.dialect, ctx, self.on_update, self.on_request)
+            driver = AcpDriver(self.dialect, ctx, self.on_update, self.on_request, learn=self.redactor.learn)
             want = self.settings or ApplySettings(rev=-1, settings=LiveSettings(mode=self.broker.mode))
             try:
                 applied = await driver.start(want.settings)
@@ -750,6 +750,8 @@ async def attempt(cfg: Config) -> int:
             httpx.AsyncClient(timeout=30, trust_env=False, verify=cfg.broker_ca or True) as broker_http:
         ingest = Ingest(http, cfg.ingest_url, grant.task_id, grant.attempt_no, cfg.grant, cfg.ingest_retry_s)
         redactor = Redactor()
+        # Both reach the agent's env or the runner's, and the live path publishes tool input and output.
+        redactor.learn({GRANT_ENV: cfg.grant, LINK_KEY_ENV: cfg.link_key})
         link: Link | None = None
         try:
             inp = await ingest.get_input()

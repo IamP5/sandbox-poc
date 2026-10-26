@@ -16,7 +16,7 @@ import shutil
 import signal
 import sys
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
@@ -113,6 +113,7 @@ class UsageUpdate:
 AgentUpdate = TextChunk | ToolUpdate | PlanUpdate | UsageUpdate
 OnUpdate = Callable[[AgentUpdate], None]
 OnRequest = Callable[[AgentRequest], Awaitable[Reply]]
+Learn = Callable[[Mapping[str, str]], None]  # the redactor's: a secret the runner now holds
 
 
 @dataclass(frozen=True)
@@ -254,9 +255,11 @@ class AcpDriver:
     """One agent session for one attempt. The runner serializes calls, except cancel and steer, which may come
     while a prompt is in flight."""
 
-    def __init__(self, dialect: Dialect, ctx: SessionContext, on_update: OnUpdate, on_request: OnRequest) -> None:
+    def __init__(self, dialect: Dialect, ctx: SessionContext, on_update: OnUpdate, on_request: OnRequest, *,
+                 learn: Learn) -> None:
         self.dialect = dialect
         self.ctx = ctx
+        self._learn = learn
         self.session_id: str | None = None
         self.settings: LiveSettings | None = None
         self.prompting = asyncio.Event()  # the prompt request is written and not yet answered
@@ -395,6 +398,7 @@ class AcpDriver:
         if shutil.which(argv[0], path=self.ctx.path) is None:
             raise AgentInfra(f"agent not found: {argv[0]}")
         fetched = await self.dialect.prepare(self.ctx) if self.dialect.prepare else {}
+        self._learn(fetched)  # a fetched value is a key (Kiro's), and the agent may print its env
         env = {"PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang, **self.dialect.env(self.ctx),
                **fetched, **self.ctx.seat_env}
         try:

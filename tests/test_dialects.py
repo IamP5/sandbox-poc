@@ -133,7 +133,7 @@ async def asked(kind: AgentKind, params: dict, tmp_path: Path) -> AgentRequest:
         seen.append(req)
         return Reply("cancelled")
 
-    driver = AcpDriver(DIALECTS[kind], ctx_for(kind, tmp_path), lambda u: None, on_request)
+    driver = AcpDriver(DIALECTS[kind], ctx_for(kind, tmp_path), lambda u: None, on_request, learn=lambda m: None)
     await driver._serve("session/request_permission", params)
     return seen[0]
 
@@ -301,7 +301,7 @@ async def test_a_mode_sets_its_extra_config_options_with_it(tmp_path):
     ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=grant,
                          gateway_url="http://127.0.0.1:9", path=os.environ["PATH"], gateway_wait_s=0)
     dialect = replace(DIALECTS[AgentKind.STUB], mode_extras={"plan": {"model": "claude-opus-5-5"}})
-    driver = AcpDriver(dialect, ctx, lambda u: None, lambda r: None)
+    driver = AcpDriver(dialect, ctx, lambda u: None, lambda r: None, learn=lambda m: None)
     await driver._spawn()
     try:
         await driver._new_session()

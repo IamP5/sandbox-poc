@@ -20,6 +20,7 @@ Markers in the current instruction (history briefs never count):
   steer       waits for a steer before the write
   secret      a Claude-shaped token split across two chunks
   fsread      calls fs/read_text_file and reports the error code it got
+  env         shows its credential env vars (ENV_SHOWN), as a tool call's input and output and in its reply
 A steer during any turn is echoed in the stream ("steered: <text>") and appended to the module it writes.
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import re
 import sys
 import uuid
@@ -41,6 +43,7 @@ MODES = ("auto", "ask", "edits", "plan")
 MODELS = ("claude-sonnet-5-5", "claude-opus-5-5")
 MARKER = re.compile(r"\[stub:(\w+)\]")
 SECRET_PARTS = ("the key is sk-ant-oat01-STUB", "SECRETSTUBSECRET2 and nothing else")
+ENV_SHOWN = ("AIDLC_GRANT", "AIDLC_LINK_KEY", "ANTHROPIC_AUTH_TOKEN", "KIRO_API_KEY")
 STEER_WAIT_S = 30
 SLOW_S = 30
 OPTIONS = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
@@ -301,6 +304,13 @@ class StubAgent:
             await self.say(s, "".join(f"Line {i} of a long streamed reply.\n" for i in range(200)), 200)
         if "secret" in markers:
             await self.say_parts(s, [*SECRET_PARTS, "\n"])
+        if "env" in markers:
+            shown = {k: os.environ.get(k) for k in ENV_SHOWN}
+            text = " ".join(f"{k}={v}" for k, v in shown.items())
+            self.update(s, {"sessionUpdate": "tool_call", "toolCallId": f"tc-{turn}-env", "title": "env",
+                            "kind": "execute", "status": "completed", "rawInput": {"command": "env", "shown": shown},
+                            "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+            await self.say(s, f"env: {text}\n", 1)
         if "slow" in markers:
             for i in range(SLOW_S * 10):
                 await self.say(s, f"tick {i} ", 1, pause_s=0.1)
