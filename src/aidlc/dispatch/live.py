@@ -8,13 +8,14 @@ key), and 410 when the attempt is not the task's live one, before accepting. The
   ingest -> runner   Directives (the whole DirectiveSet) after Hello, after every LinkState, and whenever a row
                      behind it changes; Ack{upto_seq} after each Events batch is committed
 
-An Events batch is judged one event at a time (domain.ingest_rows) and stored with append_events (deduped on (task,
-attempt, seq)) together with the rows it projects into. An event ingest or Postgres refuses is stored as a runner.error
-at its seq, so the loss is in the log, and the batch is acked: resending it would be refused again. A Delta is never stored: it rides NOTIFY task_live to the client sockets
-of every replica. A new link takes the attempt's next link_epoch; the older socket, on any replica, hears
-attempt_inbox, sees the epoch move on and closes LINK_SUPERSEDED. Every LINK_CHECK_S the link re-checks that the
-attempt is live (LINK_GONE otherwise). runner_seen_at moves only when the runner sent a frame since the last write: an
-open socket to a wedged runner is not a heartbeat, and the runner sends LinkState every 10 s while idle.
+An Events batch is judged one event at a time (live_domain.ingest_rows) and stored with append_events (deduped on
+(task, attempt, seq)) together with the rows it projects into. An event ingest or Postgres refuses is stored as a
+runner.error at its seq, so the loss is in the log, and the batch is acked: resending it would be refused again. A
+Delta is never stored: it rides NOTIFY task_live to the client sockets of every replica. A new link takes the
+attempt's next link_epoch; the older socket, on any replica, hears attempt_inbox, sees the epoch move on and closes
+LINK_SUPERSEDED. Every LINK_CHECK_S the link re-checks that the attempt is live (LINK_GONE otherwise).
+runner_seen_at moves only when the runner sent a frame since the last write: an open socket to a wedged runner is not
+a heartbeat, and the runner sends LinkState every 10 s while idle.
 
 The client socket (live_protocol.py) subscribes to the Hub first, then sends a Snapshot as of high_water, the
 durable events after the client's cursor up to high_water (or Error lagged and none when that is more than
@@ -49,7 +50,8 @@ from aidlc.contracts import (
     LinkState,
     RunnerFrame,
 )
-from aidlc.dispatch.domain import Actor, DriverLease, ingest_rows, refused_row, request_fate, steer_fate
+from aidlc.dispatch.domain import Actor, DriverLease
+from aidlc.dispatch.live_domain import ingest_rows, refused_row, request_fate, steer_fate
 from aidlc.dispatch.store import ApiStore, AttemptGone, EventRecord, LinkSuperseded, SessionRows, TaskRecord, UnknownTask
 from aidlc.live_protocol import (
     CLOSE_BAD_FRAME,

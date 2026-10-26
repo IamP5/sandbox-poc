@@ -17,7 +17,8 @@ from test_cp_pg import token_header
 from aidlc.contracts import LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
-from aidlc.dispatch.domain import AttemptRef, CloseReason, EventRow, Outcome, OutcomeKind, TaskPhase, TaskSpec
+from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
+from aidlc.dispatch.live_domain import EventRow
 from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool, link_key_sha256
 from aidlc.grant import AttemptGrant, new_keypair, sign
 

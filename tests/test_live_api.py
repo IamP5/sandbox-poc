@@ -39,7 +39,8 @@ from aidlc.contracts import LINK_GONE, LINK_KEY_HEADER, LINK_PATH, LINK_SUPERSED
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed, listen_handlers
-from aidlc.dispatch.domain import EVENTS_PER_BATCH_MAX, CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
+from aidlc.dispatch.domain import CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
+from aidlc.dispatch.live_domain import EVENTS_PER_BATCH_MAX
 from aidlc.dispatch.store import ApiStore, AttachStore, Ticket
 from aidlc.live_protocol import PROTOCOL
 

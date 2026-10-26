@@ -30,7 +30,6 @@ from aidlc.dispatch.domain import (
     Actor,
     AttemptRef,
     CloseReason,
-    EventRow,
     Outcome,
     OutcomeKind,
     SandboxPhase,
@@ -40,6 +39,7 @@ from aidlc.dispatch.domain import (
     TerminateReason,
     last_activity,
 )
+from aidlc.dispatch.live_domain import EventRow
 from aidlc.dispatch.reconciler import snapshots
 from aidlc.dispatch.store import (
     ApiStore,

@@ -11,8 +11,8 @@ and dispatch-api (which sandboxes can reach on :8081) must not. It accepts no tr
   4. Frames are execd's PTY protocol, unchanged: binary 0x01 stdout / 0x02 stderr / 0x03 replay out,
      JSON stdin / resize / signal (or binary 0x00 stdin) in.
 
-Control of the terminal follows the live session's driver lease (domain.terminal_control_allowed): a control ticket
-is refused while another person drives, and when the driver changes hands (NOTIFY driver_lease, or a LISTEN
+Control of the terminal follows the live session's driver lease (live_domain.terminal_control_allowed): a control
+ticket is refused while another person drives, and when the driver changes hands (NOTIFY driver_lease, or a LISTEN
 reconnect that may have lost one) the old holder's controller is evicted. A connection watches for that before its
 driver check, so no change slips between the two. attach reads driver_lease and writes nothing of the live session.
 
@@ -36,7 +36,8 @@ import uvicorn
 import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from aidlc.dispatch.domain import Act, Actor, authorize, terminal_control_allowed
+from aidlc.dispatch.domain import Act, Actor, authorize
+from aidlc.dispatch.live_domain import terminal_control_allowed
 from aidlc.dispatch.opensandbox_backend import EXECD_PORT, OpenSandboxConfig
 from aidlc.dispatch.store import AttachStore, create_pool, listen_forever
 

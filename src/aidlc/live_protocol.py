@@ -162,7 +162,7 @@ ClientFrame = Annotated[Auth | Subscribe | CommandFrame | Ping, Field(discrimina
 # --------------------------------------------------------------------------- server -> client
 
 RequestFate = Literal["pending", "answered", "resolved", "expired"]
-"""Derived, never stored (domain.request_fate). answered = a person's answer is on its way to the agent;
+"""Derived, never stored (live_domain.request_fate). answered = a person's answer is on its way to the agent;
 expired = the attempt that asked ended with it open, so nothing can answer it."""
 
 

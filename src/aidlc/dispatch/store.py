@@ -47,29 +47,13 @@ from aidlc.dispatch.domain import (
     AttemptRow,
     AttemptView,
     CloseReason,
-    CommandContext,
     Denied,
     DriverLease,
-    DropLease,
-    Effect,
-    EventRow,
-    InsertAllowRule,
-    InsertAnswer,
-    InsertSteer,
-    InsertTurn,
-    MarkInterrupt,
-    OpenRequest,
     Outcome,
     PermissionAnswerRow,
     PermissionRequestRow,
-    ResolveRequest,
-    RowEffect,
     SandboxPhase,
     SeatKey,
-    SetLease,
-    SetSettings,
-    SettingsApplied,
-    SteerDelivered,
     SteerRow,
     TaskPhase,
     TaskRow,
@@ -81,6 +65,24 @@ from aidlc.dispatch.domain import (
     directives_for,
     initial_settings,
     live_policy,
+)
+from aidlc.dispatch.live_domain import (
+    CommandContext,
+    DropLease,
+    Effect,
+    EventRow,
+    InsertAllowRule,
+    InsertAnswer,
+    InsertSteer,
+    InsertTurn,
+    MarkInterrupt,
+    OpenRequest,
+    ResolveRequest,
+    RowEffect,
+    SetLease,
+    SetSettings,
+    SettingsApplied,
+    SteerDelivered,
     needs_of,
     plan_command,
 )
@@ -498,8 +500,9 @@ class ApiStore:
         """The one path for a person's command, from the client socket, POST /commands and POST /turns.
 
         Under the task row lock, the same lock ReconcilerStore.request_close takes: a command id resent by the person
-        who sent it returns its stored receipt and writes nothing, and anyone else's is refused id_taken. Otherwise load the CommandContext, run plan_command, apply its effects in
-        order, and store the receipt, accepted or refused, as the audit. Raises UnknownTask."""
+        who sent it returns its stored receipt and writes nothing, and anyone else's is refused id_taken. Otherwise
+        load the CommandContext, run plan_command, apply its effects in order, and store the receipt, accepted or
+        refused, as the audit. Raises UnknownTask."""
         async with self.pool.acquire() as conn, conn.transaction():
             task = await conn.fetchrow(
                 """SELECT spec, phase, cancel_requested_at, close_requested_at, settings, settings_rev FROM task

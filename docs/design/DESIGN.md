@@ -76,7 +76,7 @@ flowchart LR
 
 Batch is a policy, not a second lifecycle: `interactive: false` closes the session after turn 1 and publishes only if that turn succeeded. Column grants in `db/schema.sql` enforce the single writers.
 
-`domain.decide(snapshot, now)` holds every lifecycle rule. `directives_for` computes the whole desired state ingest pushes to the runner, `plan_command` says what a person's live command writes, and `admit` is the one cross-task rule: tenant FIFO within `max_concurrent`, which replaces Kueue. All four are pure. A crash-history simulator (`tests/test_domain_sim.py`) drives them through random reconciler crashes, lost create responses and list lag. In 300 histories it made 71 duplicate sandboxes, and every history still converged.
+`domain.decide(snapshot, now)` holds every lifecycle rule. `directives_for` computes the whole desired state ingest pushes to the runner, `live_domain.plan_command` says what a person's live command writes, and `admit` is the one cross-task rule: tenant FIFO within `max_concurrent`, which replaces Kueue. All four are pure. A crash-history simulator (`tests/test_domain_sim.py`) drives them through random reconciler crashes, lost create responses and list lag. In 300 histories it made 71 duplicate sandboxes, and every history still converged.
 
 ### How a turn runs
 
