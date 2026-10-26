@@ -170,7 +170,7 @@ textarea.input { height: auto; padding: 0.5rem 0.625rem; resize: vertical; line-
 app-root { display: flex; height: 100dvh; overflow: hidden; }
 app-sidebar { display: flex; flex: none; }
 app-timeline, app-composer, app-work-group, app-markdown, app-approval-panel, app-question-panel, app-in-session-connect,
-app-command-card, app-diff-card, app-tool-card, app-enable-step, app-consent-step, app-enroll-step, app-paste-step { display: block; }
+app-command-card, app-diff-card, app-tool-card, app-file-diff, app-enable-step, app-consent-step, app-enroll-step, app-paste-step { display: block; }
 app-access-picker, app-model-picker, app-usage-ring { display: contents; }
 app-diff-card, app-tool-card, app-command-card { margin: 0.125rem 0 0.375rem; }
 app-diff-card { display: flex; flex-direction: column; gap: 0.375rem; }
@@ -238,6 +238,11 @@ app-diff-card { display: flex; flex-direction: column; gap: 0.375rem; }
 .crumb .project { color: var(--muted-foreground); max-width: 10rem; }
 .crumb h2 { margin: 0; font-size: 0.875rem; font-weight: 500; }
 .header-meta { display: flex; align-items: center; gap: 0.375rem; margin-left: auto; }
+/* With the side panel open the header is narrow: the branch gives way before the title does. */
+.chat-header .crumb { flex: 1 1 10rem; }
+.header-meta { min-width: 0; }
+.header-meta > * { flex: none; }
+.header-meta > .branch { flex: 0 1 auto; min-width: 2.5rem; }
 @media (min-width: 640px) { :root { --gutter: 1.25rem; } }
 
 /* ----------------------------------------------------------------------------------------------- timeline */
@@ -312,6 +317,83 @@ app-diff-card { display: flex; flex-direction: column; gap: 0.375rem; }
 .divider span { border-radius: 999px; border: 1px solid color-mix(in srgb, var(--border) 70%, transparent); background: var(--background); padding: 0.25rem 0.625rem; max-width: 80%; text-align: center; }
 .divider.error span { color: var(--error-foreground); border-color: color-mix(in srgb, var(--error) 32%, transparent); background: var(--error-surface); }
 .working { display: flex; height: 1.5rem; align-items: baseline; gap: 0.5rem; padding: 0 0.25rem; font-size: 0.875rem; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+/* ----------------------------------------------------------------------------------------------- side panel */
+.chat-page { flex: 1; min-width: 0; display: flex; }
+app-side-panel, app-changes-pane, app-files-pane, app-agents-pane, app-tasks-pane { display: contents; }
+app-run-list { display: block; }
+.side-panel {
+  position: relative; flex: none; min-height: 0; display: flex; flex-direction: column;
+  width: clamp(360px, var(--panel-width, 540px), min(70vw, 100% - 360px)); border-left: 1px solid var(--border); background: var(--background);
+}
+.side-panel.sheet {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 60; width: min(88vw, 28rem);
+  box-shadow: -24px 0 60px -20px rgb(0 0 0 / 35%); animation: sheet-in 220ms var(--ease-drawer);
+}
+@keyframes sheet-in { from { transform: translateX(100%); } }
+.panel-scrim { position: fixed; inset: 0; z-index: 59; background: rgb(0 0 0 / 35%); }
+.panel-resize { position: absolute; top: 0; bottom: 0; left: -3px; width: 6px; z-index: 5; cursor: col-resize; touch-action: none; }
+.panel-resize:hover, .panel-resize:active { background: color-mix(in srgb, var(--ring) 35%, transparent); }
+.panel-header { height: var(--topbar); flex: none; display: flex; align-items: center; gap: 0.25rem; padding: 0 0.5rem 0 0.75rem; border-bottom: 1px solid var(--border); }
+.panel-tabs { display: flex; align-items: center; gap: 0.125rem; overflow-x: auto; }
+.panel-tab {
+  display: inline-flex; align-items: center; gap: 0.375rem; height: 1.5rem; padding: 0 0.5rem; border: 0; border-radius: calc(var(--radius) - 2px);
+  background: transparent; font-size: 0.75rem; font-weight: 500; color: var(--muted-foreground); white-space: nowrap;
+}
+.panel-tab:hover { color: var(--foreground); }
+.panel-tab[aria-selected="true"] { background: var(--accent); color: var(--foreground); }
+.panel-count {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.25rem; min-width: 1rem; height: 1rem; padding: 0 0.3rem;
+  border-radius: 999px; background: color-mix(in srgb, var(--foreground) 8%, transparent); font-size: var(--text-3xs); font-variant-numeric: tabular-nums;
+}
+.live-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--info); }
+.pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.pane-head { flex: none; display: flex; align-items: center; gap: 0.375rem; padding: 0.375rem 0.5rem 0.375rem 0.75rem; border-bottom: 1px solid var(--border); font-size: 0.75rem; }
+.pane-note { flex: none; padding: 0.5rem 0.75rem 0; font-size: var(--text-2xs); color: var(--muted-foreground); }
+.pane-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0.5rem; }
+.pane-select, .pane-search {
+  height: 1.5rem; border-radius: calc(var(--radius) - 2px); border: 1px solid var(--border); background: var(--card); font-size: 0.75rem;
+}
+.pane-select { padding: 0 0.375rem; }
+.pane-search { display: flex; align-items: center; gap: 0.375rem; padding: 0 0.5rem; color: var(--muted-foreground); }
+.pane-search:focus-within { border-color: var(--ring); }
+.pane-search input { width: 100%; border: 0; outline: none; background: transparent; font-size: 0.75rem; color: var(--foreground); }
+.panel-empty { flex: 1; display: flex; align-items: center; justify-content: center; padding: 2rem 1rem; text-align: center; font-size: 0.75rem; color: var(--muted-foreground); }
+.touch { width: 0.75rem; flex: none; text-align: center; font: 600 var(--text-2xs)/1 var(--font-mono); }
+.touch.added { color: var(--success-foreground); }
+.touch.modified { color: var(--warning-foreground); }
+.touch.read { color: var(--muted-foreground); }
+.change-list { list-style: none; margin: 0 0 0.5rem; padding: 0; }
+.change-row, .tree-row, .run-row {
+  display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0 0.5rem; border: 0; border-radius: calc(var(--radius) - 2px);
+  background: transparent; text-align: left; font-size: 0.75rem;
+}
+.change-row { height: 1.75rem; }
+.change-row:hover, .tree-row:hover:not(:disabled), .run-row:hover, .run-row[aria-expanded="true"] { background: var(--accent); }
+.change-cards { display: flex; flex-direction: column; gap: 0.5rem; }
+/* clip, not hidden: a hidden overflow makes the card the sticky head's scroller, and the head never sticks */
+.pane-scroll .tool-card { overflow: clip; }
+.file-head { position: sticky; top: 0; z-index: 1; width: 100%; border: 0; border-bottom: 1px solid var(--border); background: var(--card); text-align: left; }
+.file-head[aria-expanded="false"] { border-bottom: 0; }
+.file-head .chev, .tree-row .chev { flex: none; opacity: 0.6; transition: transform 150ms; }
+.file-head[aria-expanded="true"] .chev, .tree-row[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.tree-row { gap: 0.375rem; height: 1.625rem; }
+.tree-row.read { color: var(--muted-foreground); }
+.run-group-head {
+  display: flex; align-items: center; gap: 0.5rem; height: 1.75rem; padding: 0 0.5rem; font-size: var(--text-2xs); font-weight: 500;
+  color: var(--muted-foreground); text-transform: uppercase; letter-spacing: 0.04em;
+}
+.run-group-head:not(:first-child) { margin-top: 0.5rem; }
+.run-row { height: 2rem; font-size: 0.8125rem; }
+.run-row .mono { font-size: 0.75rem; }
+.run-icon { position: relative; display: inline-flex; flex: none; color: var(--muted-foreground); }
+.run-dot { position: absolute; right: -2px; bottom: -2px; width: 7px; height: 7px; border-radius: 50%; background: var(--muted-foreground); box-shadow: 0 0 0 1.5px var(--background); }
+.run-dot.running { background: var(--info); animation: status-pulse 2s steps(6) infinite; }
+.run-dot.done { background: var(--success); }
+.run-dot.failed { background: var(--error); }
+.run-time { flex: none; font-size: 0.75rem; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.run-body { display: flex; flex-direction: column; gap: 0.375rem; margin: 0.25rem 0 0.5rem 2rem; }
+.run-body .cmd-output { margin: 0; max-height: 16rem; }
 
 /* ----------------------------------------------------------------------------------------------- banners */
 .banner-lane { position: absolute; top: calc(var(--topbar) + 0.75rem); left: 0; right: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; pointer-events: none; }

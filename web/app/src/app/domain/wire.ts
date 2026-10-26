@@ -178,6 +178,8 @@ export interface ToolCall {
   readonly kind: ToolKind;
   readonly status: ToolStatus;
   readonly input_summary: string;
+  /** The tool's raw input, as the agent sent it: `subagent_type`, `run_in_background`, and the like. */
+  readonly input: Readonly<Record<string, unknown>>;
   readonly locations: readonly string[];
   readonly content: readonly (DiffContent | TextContent)[];
   readonly output: string;
@@ -322,6 +324,9 @@ function bool(o: Obj, k: string, fallback = false): boolean {
   const v = o[k];
   return typeof v === 'boolean' ? v : fallback;
 }
+function plain(v: unknown): Obj {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Obj) : {};
+}
 function arr(o: Obj, k: string): readonly unknown[] {
   const v = o[k];
   return Array.isArray(v) ? v : [];
@@ -462,7 +467,7 @@ function parseToolCall(o: Obj): ToolCall {
   });
   return {
     tool_call_id: str(o, 'tool_call_id'), title: optStr(o, 'title'), kind: (optStr(o, 'kind', 'other') as ToolKind),
-    status: (optStr(o, 'status', 'pending') as ToolStatus), input_summary: optStr(o, 'input_summary'),
+    status: (optStr(o, 'status', 'pending') as ToolStatus), input_summary: optStr(o, 'input_summary'), input: plain(o['input']),
     locations: arr(o, 'locations').filter((s): s is string => typeof s === 'string'), content, output: optStr(o, 'output'),
   };
 }

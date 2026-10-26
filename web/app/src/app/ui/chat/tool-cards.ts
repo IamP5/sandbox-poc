@@ -1,6 +1,8 @@
 import { ChangeDetectionStrategy, Component, computed, input, Type } from '@angular/core';
-import { diffStat, DiffLine, lineDiff } from '../../domain/diff';
+import { diffStat, lineDiff } from '../../domain/diff';
+import { isDone } from '../../domain/session';
 import { ToolCall, ToolKind } from '../../domain/wire';
+import { FileDiff, FileDiffView } from '../file-diff';
 
 const OUTPUT_CAP = 16_000; // the runner keeps the tail of longer output
 
@@ -26,43 +28,15 @@ export class CommandCard {
   readonly call = input.required<ToolCall>();
   protected readonly command = computed(() => this.call().input_summary || this.call().title);
   protected readonly truncated = computed(() => this.call().output.length >= OUTPUT_CAP);
-  protected readonly finished = computed(() => ['completed', 'failed', 'cancelled'].includes(this.call().status));
-}
-
-interface FileDiff {
-  readonly path: string;
-  readonly lines: readonly DiffLine[];
-  readonly added: number;
-  readonly removed: number;
-  readonly created: boolean;
-  readonly truncated: boolean;
+  protected readonly finished = computed(() => isDone(this.call().status));
 }
 
 /** A file change: each file's diff, folded around the changed lines. */
 @Component({
   selector: 'app-diff-card',
+  imports: [FileDiffView],
   template: `
-    @for (file of files(); track file.path) {
-      <div class="tool-card">
-        <div class="tool-card-head">
-          <span class="mono truncate grow">{{ file.path }}</span>
-          @if (file.created) { <span class="badge ok">new</span> }
-          <span class="mono stat-add">+{{ file.added }}</span><span class="mono stat-del">−{{ file.removed }}</span>
-        </div>
-        <div class="diff">
-          @for (line of file.lines; track $index) {
-            @if (line.kind === 'skip') {
-              <div class="diff-skip">{{ line.count }} unchanged lines</div>
-            } @else {
-              <div class="diff-line" [class.add]="line.kind === 'add'" [class.del]="line.kind === 'del'">
-                <span class="ln">{{ line.new ?? line.old }}</span><span class="sign">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' ' }}</span><span>{{ line.text }}</span>
-              </div>
-            }
-          }
-        </div>
-        @if (file.truncated) { <div class="diff-skip">Cut at 64 KB. The turn's commit has the whole change.</div> }
-      </div>
-    }
+    @for (file of files(); track file.path) { <app-file-diff [file]="file" /> }
     @for (text of texts(); track $index) { <pre class="detail-pre">{{ text }}</pre> }
     @if (files().length === 0 && texts().length === 0 && call().input_summary) { <pre class="detail-pre">{{ call().input_summary }}</pre> }
   `,
@@ -74,7 +48,7 @@ export class DiffCard {
     this.call().content.flatMap((c) => {
       if (c.type !== 'diff') return [];
       const lines = lineDiff(c.old_text, c.new_text);
-      return [{ path: c.path, lines, ...diffStat(lines), created: c.old_text === null, truncated: c.truncated }];
+      return [{ path: c.path, status: c.old_text === null ? 'added' : 'modified', lines, ...diffStat(lines), truncated: c.truncated }];
     }),
   );
   protected readonly texts = computed(() => this.call().content.flatMap((c) => (c.type === 'text' && c.text ? [c.text] : [])));

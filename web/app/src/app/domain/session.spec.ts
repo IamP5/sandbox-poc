@@ -83,6 +83,23 @@ describe('session reducer', () => {
     expect(tool?.kind === 'tool' && [tool.call.status, tool.call.output]).toEqual(['completed', '3 passed']);
   });
 
+  it('keeps a tool call\'s raw input, and the time it first finished', () => {
+    const at = (ts: string, data: object) => ({ ...ev('agent.tool_call', data), ts });
+    const call = { tool_call_id: 'tc1', title: 'Explore', kind: 'other', input: { subagent_type: 'Explore', prompt: 'look' } };
+    const s = fold([
+      at('2026-10-26T10:00:01Z', { ...call, status: 'in_progress' }),
+      at('2026-10-26T10:00:09Z', { ...call, status: 'completed' }),
+      at('2026-10-26T10:00:30Z', { ...call, status: 'completed', output: 'found it' }),
+    ]);
+    const tool = s.items['tool:tc1'];
+    expect(tool?.kind === 'tool' && [tool.call.input, tool.at, tool.doneAt]).toEqual([
+      { subagent_type: 'Explore', prompt: 'look' }, '2026-10-26T10:00:01Z', '2026-10-26T10:00:09Z',
+    ]);
+    const odd = fold([ev('agent.tool_call', { tool_call_id: 'tc2', title: 'x', kind: 'other', status: 'pending', input: ['not', 'an', 'object'] })]);
+    const t2 = odd.items['tool:tc2'];
+    expect(t2?.kind === 'tool' && [t2.call.input, t2.doneAt]).toEqual([{}, null]);
+  });
+
   it('opens a permission request live and closes it when it is resolved', () => {
     const opened = fold([snapshot(0), { type: 'synced', high_water: 0 }, ev('request.opened', permission)]);
     expect(openRequests(opened).map((r) => r.request.request_id)).toEqual(['r1']);

@@ -1,17 +1,18 @@
 import { ChangeDetectionStrategy, Component, effect, ElementRef, inject, input } from '@angular/core';
 import {
-  ArrowUp, Bot, Brain, Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleDashed, CircleDotDashed, Copy, CornerUpRight,
-  Cpu, Ellipsis, ExternalLink, Eye, FlaskConical, Globe, Hand, IconNode, Info, KeyRound, ListPlus, LoaderCircle, Lock, LockOpen,
-  MessageCircle, MessageCircleQuestion, Monitor, Moon, PencilRuler, PenLine, Play, Plus, Power, Search, Shield, ShieldQuestion, Square,
-  SquarePen, Sun, Terminal, Wrench, X,
+  ArrowUp, Bot, Brain, Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, CircleCheck, CircleDashed,
+  CircleDotDashed, Copy, CornerUpRight, Cpu, Ellipsis, ExternalLink, Eye, FileDiff, FileText, FlaskConical, Folder, FolderOpen, Globe, Hand,
+  IconNode, Info, KeyRound, ListPlus, ListTree, LoaderCircle, Lock, LockOpen, MessageCircle, MessageCircleQuestion, Monitor, Moon,
+  PanelRight, PencilRuler, PenLine, Play, Plus, Power, Search, Shield, ShieldQuestion, Square, SquarePen, Sun, Terminal, Wrench, X,
 } from 'lucide';
 
 const ICONS = {
   'arrow-up': ArrowUp, bot: Bot, brain: Brain, check: Check, 'chevron-down': ChevronDown, 'chevron-right': ChevronRight,
-  'circle-alert': CircleAlert, 'circle-check': CircleCheck, 'circle-dashed': CircleDashed, 'circle-dot-dashed': CircleDotDashed, copy: Copy,
-  'corner-up-right': CornerUpRight, cpu: Cpu, ellipsis: Ellipsis, 'external-link': ExternalLink, eye: Eye, flask: FlaskConical, globe: Globe,
-  hand: Hand, info: Info, key: KeyRound, 'list-plus': ListPlus, loader: LoaderCircle, lock: Lock, 'lock-open': LockOpen,
-  'message-circle': MessageCircle, 'message-question': MessageCircleQuestion, monitor: Monitor, moon: Moon, 'pencil-ruler': PencilRuler,
+  'chevrons-down-up': ChevronsDownUp, 'chevrons-up-down': ChevronsUpDown, 'circle-alert': CircleAlert, 'circle-check': CircleCheck, 'circle-dashed': CircleDashed, 'circle-dot-dashed': CircleDotDashed, copy: Copy,
+  'corner-up-right': CornerUpRight, cpu: Cpu, ellipsis: Ellipsis, 'external-link': ExternalLink, eye: Eye, 'file-diff': FileDiff, 'file-text': FileText,
+  flask: FlaskConical, folder: Folder, 'folder-open': FolderOpen, globe: Globe,
+  hand: Hand, info: Info, key: KeyRound, 'list-plus': ListPlus, 'list-tree': ListTree, loader: LoaderCircle, lock: Lock, 'lock-open': LockOpen,
+  'message-circle': MessageCircle, 'message-question': MessageCircleQuestion, monitor: Monitor, moon: Moon, 'panel-right': PanelRight, 'pencil-ruler': PencilRuler,
   'pen-line': PenLine, play: Play, plus: Plus, power: Power, search: Search, shield: Shield, 'shield-question': ShieldQuestion,
   square: Square, 'square-pen': SquarePen, sun: Sun, terminal: Terminal, wrench: Wrench, x: X,
 } satisfies Record<string, IconNode>;

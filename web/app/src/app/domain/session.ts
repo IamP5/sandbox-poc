@@ -1,6 +1,6 @@
 import {
   AgentCommand, AppliedSettings, DriverView, EventFrame, LiveCaps, LiveSettings, PlanEntry, RequestFate, RequestInfo,
-  RequestView, ServerFrame, TaskId, TaskView, ToolCall, Usage,
+  RequestView, ServerFrame, TaskId, TaskView, ToolCall, ToolStatus, Usage,
 } from './wire';
 
 // One live session's thread, as the pure reducer `apply` folds it from the aidlc.session.v1 frames. Every timeline
@@ -22,7 +22,8 @@ export type TimelineItem =
   | { readonly kind: 'user'; readonly id: string; readonly turn: number | null; readonly source: 'turn' | 'steer'; readonly actor: string; readonly text: string; readonly at: string }
   /** agent.text / agent.thought and their deltas: one block, its code points addressed by offset. */
   | { readonly kind: 'text'; readonly id: string; readonly turn: number | null; readonly role: 'assistant' | 'thought'; readonly chars: readonly (string | undefined)[]; readonly final: boolean; readonly at: string }
-  | { readonly kind: 'tool'; readonly id: string; readonly turn: number | null; readonly call: ToolCall; readonly at: string }
+  /** doneAt: the frame time the call first reached a terminal status, kept once set. */
+  | { readonly kind: 'tool'; readonly id: string; readonly turn: number | null; readonly call: ToolCall; readonly at: string; readonly doneAt: string | null }
   | { readonly kind: 'request'; readonly id: string; readonly turn: number | null; readonly request: RequestInfo; readonly status: RequestStatus; readonly resolution: Resolution | null; readonly at: string }
   | { readonly kind: 'plan'; readonly id: string; readonly turn: number | null; readonly entries: readonly PlanEntry[]; readonly at: string }
   | { readonly kind: 'turn'; readonly id: string; readonly turn: number; readonly startedAt: string | null; readonly finishedAt: string | null; readonly status: string | null; readonly reason: string; readonly filesChanged: number }
@@ -139,7 +140,8 @@ function event(state: SessionState, f: EventFrame): SessionState {
     case 'agent.tool_call': {
       const id = `tool:${e.data.tool_call_id}`;
       const prev = state.items[id];
-      return upsert(state, { kind: 'tool', id, turn, call: e.data, at: prev?.kind === 'tool' ? prev.at : f.ts });
+      const doneAt = (prev?.kind === 'tool' ? prev.doneAt : null) ?? (isDone(e.data.status) ? f.ts : null);
+      return upsert(state, { kind: 'tool', id, turn, call: e.data, at: prev?.kind === 'tool' ? prev.at : f.ts, doneAt });
     }
     case 'agent.plan':
       return upsert(state, { kind: 'plan', id: `plan:${turn}`, turn, entries: e.data.entries, at: f.ts });
@@ -193,10 +195,10 @@ function event(state: SessionState, f: EventFrame): SessionState {
     }
     case 'verify.finished':
       return upsert(state, {
-        kind: 'tool', id: `verify:${f.id}`, turn, at: f.ts,
+        kind: 'tool', id: `verify:${f.id}`, turn, at: f.ts, doneAt: f.ts,
         call: {
           tool_call_id: `verify:${f.id}`, title: e.data.command, kind: 'execute', status: e.data.exit_code === 0 ? 'completed' : 'failed',
-          input_summary: e.data.command, locations: [], content: [], output: `${e.data.output_tail}${e.data.exit_code === 0 ? '' : `\nexit ${e.data.exit_code}`}`,
+          input_summary: e.data.command, input: {}, locations: [], content: [], output: `${e.data.output_tail}${e.data.exit_code === 0 ? '' : `\nexit ${e.data.exit_code}`}`,
         },
       });
     case 'agent.usage':
@@ -211,8 +213,8 @@ function event(state: SessionState, f: EventFrame): SessionState {
       return upsert(state, { kind: 'text', id: `msg:${f.id}`, turn, role: 'assistant', chars: Array.from(e.data.text), final: true, at: f.ts });
     case 'agent.tool_use':
       return upsert(state, {
-        kind: 'tool', id: `tool:${e.data.id || f.id}`, turn, at: f.ts,
-        call: { tool_call_id: e.data.id, title: e.data.tool, kind: 'other', status: 'completed', input_summary: e.data.input_summary, locations: [], content: [], output: '' },
+        kind: 'tool', id: `tool:${e.data.id || f.id}`, turn, at: f.ts, doneAt: f.ts,
+        call: { tool_call_id: e.data.id, title: e.data.tool, kind: 'other', status: 'completed', input_summary: e.data.input_summary, input: {}, locations: [], content: [], output: '' },
       });
     case 'unreadable':
       return upsert(state, { kind: 'notice', id: `n:${f.id}`, turn, tone: 'info', text: `Skipped a ${e.event} event this page cannot read.`, at: f.ts });
@@ -241,6 +243,9 @@ function upsert(state: SessionState, item: TimelineItem): SessionState {
 function merge(a: RequestStatus, b: RequestStatus): RequestStatus {
   return STATUS_RANK[a] >= STATUS_RANK[b] ? a : b;
 }
+
+const DONE: ReadonlySet<ToolStatus> = new Set(['completed', 'failed', 'cancelled']);
+export const isDone = (status: ToolStatus): boolean => DONE.has(status);
 
 const requestKey = (requestId: string): string => `request:${requestId}`;
 

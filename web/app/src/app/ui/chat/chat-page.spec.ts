@@ -27,6 +27,7 @@ describe('ChatPage over a scripted live session', () => {
 
   beforeEach(() => {
     id = 0;
+    localStorage.removeItem('paco.panel');
     globalThis.ResizeObserver ??= NoResizeObserver as unknown as typeof ResizeObserver;
     transport = new FakeLiveTransport();
     TestBed.configureTestingModule({
@@ -127,5 +128,67 @@ describe('ChatPage over a scripted live session', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('opens the side panel on the session\'s change, subagent, and background command', async () => {
+    const fixture = await open();
+    transport.last.push(
+      { type: 'snapshot', snapshot: { task: task('working'), attempt: 1, caps, settings: { mode: 'auto', model: null }, settings_rev: 1, settings_applied_rev: 1, running_turn: 1, queued_turns: [], requests: [], missed_steers: [], driver: { actor: 'alice', until: null, you: 'driver' }, high_water: 0 } },
+      { type: 'synced', high_water: 0 },
+      ev('turn.started', {}),
+      ev('agent.tool_call', {
+        tool_call_id: 'e1', title: 'Edit src/refunds.py', kind: 'edit', status: 'completed', locations: ['src/refunds.py'],
+        content: [{ type: 'diff', path: 'src/refunds.py', old_text: 'def refund():\n    pass\n', new_text: 'def refund(order):\n    return order.total\n', truncated: false }],
+      }),
+      ev('agent.tool_call', {
+        tool_call_id: 't1', title: 'Task', kind: 'other', status: 'in_progress',
+        input: { subagent_type: 'Explore', description: 'Find the payment client', prompt: 'Where do we call the payment API?' },
+      }),
+      ev('agent.tool_call', {
+        tool_call_id: 'b1', title: 'npm run dev', kind: 'execute', status: 'in_progress', input_summary: 'npm run dev',
+        input: { command: 'npm run dev', run_in_background: true }, output: 'listening on :3000',
+      }),
+    );
+    await settle(fixture);
+    const el = fixture.nativeElement as HTMLElement;
+    expect(q(el, '[data-role=side-panel]')).toBeNull();
+    expect(q(el, '[data-action=open-changes]')?.textContent?.replace(/\s/g, '')).toBe('+2−2');
+
+    q(el, '[data-action=toggle-panel]')?.click();
+    await settle(fixture);
+    expect(q(el, '[data-role=changes-pane] [data-role=change-row]')?.textContent).toContain('src/refunds.py');
+    expect(q(el, '[data-role=changes-pane] .diff')?.textContent).toContain('return order.total');
+
+    const tab = async (name: string) => {
+      q(el, `[data-tab=${name}]`)?.click();
+      await settle(fixture);
+    };
+    await tab('files');
+    const file = q(el, '[data-role=files-pane] [data-role=file-row]');
+    expect(file?.textContent).toContain('refunds.py');
+    file?.click();
+    await settle(fixture);
+    expect(q(el, '[data-role=changes-pane]')).not.toBeNull();
+
+    await tab('agents');
+    const agent = q(el, '[data-role=agents-pane] [data-role=run-row]');
+    expect([agent?.textContent, agent?.dataset['status']]).toEqual([expect.stringContaining('Find the payment client'), 'running']);
+    expect(agent?.textContent).toContain('Explore');
+    agent?.click();
+    await settle(fixture);
+    expect(q(el, '[data-role=agents-pane]')?.textContent).toContain('Where do we call the payment API?');
+
+    await tab('tasks');
+    const command = q(el, '[data-role=tasks-pane] [data-role=run-row]');
+    expect(command?.textContent).toContain('$ npm run dev');
+    expect(command?.textContent).toContain('background');
+    command?.click();
+    await settle(fixture);
+    expect(q(el, '[data-role=tasks-pane] .cmd-output')?.textContent).toBe('listening on :3000');
+    expect(q(el, '[data-tab=tasks]')?.textContent).toContain('1');
+
+    q(el, '[data-action=close-panel]')?.click();
+    await settle(fixture);
+    expect(q(el, '[data-role=side-panel]')).toBeNull();
   });
 });
