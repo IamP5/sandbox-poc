@@ -55,10 +55,12 @@ class RunnerEnv:
     def __init__(self, ingest_url: str, gateway_url: str, git_url: str) -> None:
         self.ingest_url, self.gateway_url, self.git_url = ingest_url, gateway_url, git_url
 
-    def for_attempt(self, grant: str, link_key: str | None, rule: EgressRule) -> dict[str, str]:
+    def for_first_start(self, grant: str, link_key: str, rule: EgressRule) -> dict[str, str]:
+        return {**self.for_restart(grant, rule), LINK_KEY_ENV: link_key}
+
+    def for_restart(self, grant: str, rule: EgressRule) -> dict[str, str]:
         return {
             GRANT_ENV: grant,
-            **({LINK_KEY_ENV: link_key} if link_key is not None else {}),
             "INGEST_URL": self.ingest_url,
             "GATEWAY_URL": self.gateway_url,
             "GIT_URL": self.git_url,
@@ -194,8 +196,11 @@ class Reconciler:
             exp=int(time.time()) + grant_ttl_s(spec),
         )
         key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-        first = await self.store.set_link_key(ref, link_key_sha256(key))
-        env = self.runner_env.for_attempt(sign(grant, self.signing_key), key if first else None, route.rule)
+        signed = sign(grant, self.signing_key)
+        if await self.store.set_link_key(ref, link_key_sha256(key)):
+            env = self.runner_env.for_first_start(signed, key, route.rule)
+        else:
+            env = self.runner_env.for_restart(signed, route.rule)
         await self.backend.start_runner(sandbox_id, env)
         await self.store.set_runner_started(ref)
 

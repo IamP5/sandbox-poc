@@ -430,7 +430,7 @@ def test_only_the_broker_pools_may_reach_the_broker_and_the_proxy_serves_every_p
 def test_the_reconciler_hands_each_runner_its_own_proxy_port_and_the_broker_only_where_stored():
     from aidlc.dispatch.reconciler import RunnerEnv
 
-    env = RunnerEnv("http://ingest", "http://gw", "http://git").for_attempt
+    env = RunnerEnv("http://ingest", "http://gw", "http://git").for_first_start
     claude_like = env("g", "k", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION, stub_in_session=True).route.rule)
     assert claude_like["EGRESS_PROXY_URL"].endswith(":3129") and "BROKER_URL" not in claude_like
     codex = env("g", "k", AgentSpec(kind=AgentKind.CODEX, auth=AuthMode.SUBSCRIPTION).route.rule)
