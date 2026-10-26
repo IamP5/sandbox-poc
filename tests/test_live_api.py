@@ -106,7 +106,7 @@ async def test_hello_is_answered_with_the_whole_desired_state_and_turn_1_is_hand
     async with linked(link_url, task["id"]) as runner:
         dset = await runner.directives()
         assert dset.turn.model_dump() == {"kind": "run", "turn_no": 1, "instruction": "build orders", "timeout_s": 1800,
-                                          "history": ()}
+                                          "actor": "app", "history": ()}
         assert (dset.settings.rev, dset.settings.settings.mode) == (0, "ask")
         assert (await get_task(api, task["id"]))["turns"][0]["state"] == "running"
         again = await runner.state(current=1)

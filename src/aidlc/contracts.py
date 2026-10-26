@@ -1,12 +1,10 @@
 """The contract between the control plane and the sandbox runner, and the agent registry both read.
 
 The runner is a per-attempt daemon. The reconciler starts it once through execd with the grant in that
-command's env. From then on it pulls directives from ingest, streams events, and PUTs one TurnReport per
-turn and one FinalReport before it exits. Nothing calls into the sandbox per turn, and nothing is mounted
+command's env. From then on it holds one outbound WebSocket to ingest (the link): a whole DirectiveSet comes
+down, events and deltas go up, and it PUTs one TurnReport per turn and one FinalReport before it exits. Nothing calls into the sandbox per turn, and nothing is mounted
 into it: pool sandboxes take no per-request volumes.
 
-Two directive channels exist while the live path lands: the long poll (one Directive per poll, also the
-heartbeat) and the link (one outbound WebSocket carrying a whole DirectiveSet down and events and deltas up).
 The live agent's own protocol, ACP over stdio, never leaves the pod: the runner normalizes it into the
 event payloads here.
 
@@ -511,6 +509,7 @@ class RunTurn(BaseModel):
     turn_no: int
     instruction: str
     timeout_s: int  # the runner's soft deadline for this turn
+    actor: str = ""  # who asked for the turn: a person, or "app" for the app itself
     history: tuple[TurnBrief, ...] = ()  # non-empty only on an attempt's first turn after a retry
 
 

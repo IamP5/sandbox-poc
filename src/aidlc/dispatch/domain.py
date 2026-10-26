@@ -95,11 +95,10 @@ from aidlc.live_protocol import (
 
 _ATTEMPT_NAME = re.compile(r"^t-([0-9a-z]{26})-a([1-9][0-9]?)$")
 
-HEARTBEAT_STALE = timedelta(seconds=60)  # the runner long-polls at least every 20 s
+HEARTBEAT_STALE = timedelta(seconds=60)  # ingest writes runner_seen_at at least every 20 s while the link is open
 LIST_LAG_GRACE = timedelta(seconds=15)  # a just-bound sandbox may be missing from the server's list
 TURN_GRACE = timedelta(seconds=60)  # soft turn deadline, then a hard Terminate
 CLOSE_GRACE = timedelta(seconds=120)  # Close sent, then a hard Terminate if no FinalReport arrives
-POLL_WAIT_S = 20  # how long ingest parks a long poll
 DRIVER_LEASE_S = 30  # renewed by each of the driver's commands, and every 10 s by any of their live sockets
 APP_ACTOR = "app"  # a service run with no person behind it, so never a subscription
 
@@ -1079,7 +1078,8 @@ def _run(spec: TaskSpec, turn: TurnRow, turns: tuple[TurnRow, ...], runs: tuple[
             for r in sorted(runs, key=lambda r: r.turn_no)
             if _finishes(r) and r.turn_no < turn.turn_no
         )
-    return RunTurn(turn_no=turn.turn_no, instruction=turn.instruction, timeout_s=spec.limits.turn_timeout_s, history=history)
+    return RunTurn(turn_no=turn.turn_no, instruction=turn.instruction, timeout_s=spec.limits.turn_timeout_s,
+                   actor=turn.actor, history=history)
 
 
 def accepts_follow_up(spec: TaskSpec, phase: TaskPhase, cancel_requested: bool, close_requested: bool, closing: bool) -> str | None:

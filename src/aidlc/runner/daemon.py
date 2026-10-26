@@ -582,7 +582,7 @@ class LiveSession(Session):
             return await self.finish_turn(n, TurnOutcome("infra", f"the agent did not start: {exc}"[:2000]))
         history = turn.history or (tuple(self.briefs) if self.cold else ())
         self.cold = False
-        self.link.emit("user.message", UserMessage(source="turn", actor="", text=turn.instruction).model_dump(), n)
+        self.link.emit("user.message", UserMessage(source="turn", actor=turn.actor, text=turn.instruction).model_dump(), n)
         self.link.emit("turn.started", {"instruction": turn.instruction, "resume": self.prompted}, n)
         self.turn_no, self.turn_started, self.turn_timeout_s = n, asyncio.get_running_loop().time(), turn.timeout_s
         prompt = asyncio.ensure_future(driver.prompt(prompt_text(turn.instruction, history), n))

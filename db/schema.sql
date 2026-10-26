@@ -237,6 +237,15 @@ CREATE TABLE attach_ticket (               -- api INSERT, attach UPDATE used_at.
   used_at       timestamptz
 );
 
+CREATE TABLE live_ticket (                 -- api INSERT, api UPDATE used_at. Single use, 60 s, hash only
+  ticket_sha256 text PRIMARY KEY,
+  task_id       text NOT NULL REFERENCES task,
+  tenant_id     text NOT NULL,
+  actor         text NOT NULL,
+  expires_at    timestamptz NOT NULL,
+  used_at       timestamptz
+);
+
 CREATE TABLE terminal (                    -- attach: the one shared PTY per attempt
   task_id        text NOT NULL,
   attempt_no     int  NOT NULL,
@@ -353,7 +362,7 @@ CREATE VIEW keda_active_attempts AS
 --   task_changed    api (run, cancel, close, turn), ingest (turn report, final report, ready) -> reconciler wakes
 --   task_status     reconciler, after a phase change            -> SSE pushes a state snapshot
 --   task_events     ingest, after event insert                  -> SSE pushes new events
---   attempt_inbox   api (turn, any live command), reconciler (close, publish), ingest (a projected row changed)
+--   attempt_inbox   api (turn, any live command), reconciler (close, publish), ingest (a projected row changed); wakes the attempt's link
 --                                                                -> ingest answers parked long polls, links recompute
 --   terminal_lease  attach, after a takeover                     -> the evicted connection closes at once
 --   task_live       ingest, per Delta; payload "<task_id> <attempt_no> <json>", at most 7 KB -> client sockets
@@ -399,6 +408,7 @@ GRANT UPDATE (published_sha) ON turn TO aidlc_reconciler;
 GRANT UPDATE (phase, phase_reason, terminal_at) ON task TO aidlc_reconciler;
 GRANT SELECT ON tenant, task, attempt, attach_ticket, terminal, terminal_lease, driver_lease TO aidlc_attach;
 GRANT UPDATE (used_at) ON attach_ticket TO aidlc_attach;
+GRANT SELECT, INSERT, UPDATE (used_at) ON live_ticket TO aidlc_api;
 GRANT INSERT, UPDATE, DELETE ON terminal, terminal_lease TO aidlc_attach;
 GRANT INSERT ON terminal_audit TO aidlc_attach;
 GRANT USAGE ON SEQUENCE terminal_audit_id_seq TO aidlc_attach;
