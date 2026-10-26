@@ -860,9 +860,10 @@ TurnDirective = Annotated[RunTurn | Interrupt | Close, Field(discriminator="kind
 
 class DirectiveSet(BaseModel):
     """The attempt's whole desired state, recomputed by domain.directives_for whenever a row behind it changes and
-    pushed whole over the link. The runner applies it in field order and keys every item by its identity (rev,
-    rule, answer_id, steer_id, turn_no), so a resent set is a no-op and a reconnect needs no catch-up. A turn of
-    None is the long poll's Wait."""
+    pushed whole over the link. The runner keys every item by its identity (rev, rule, answer_id, steer_id,
+    turn_no), so a resent set is a no-op and a reconnect needs no catch-up. It applies a person's answers first and
+    the agent's own settings change last, so a slow agent delays no answer or interrupt. A turn of None is the long
+    poll's Wait."""
 
     model_config = ConfigDict(frozen=True)
     settings: ApplySettings

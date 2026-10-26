@@ -1067,14 +1067,17 @@ class SessionLink:
 
 
 class FakeAgent:
-    """An AcpDriver whose turn is running. Its first steer is held until `release` is set."""
+    """An AcpDriver whose turn is running. Its first steer is held until `release` is set; each configure takes the
+    next of `answers`: "ok", "hang" (never answers) or "timeout" (the driver's RPC timeout fired)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *answers: str) -> None:
         self.alive = True
         self.prompting = asyncio.Event()
         self.prompting.set()
         self.release = asyncio.Event()
         self.steered: list[str] = []
+        self.answers = list(answers)
+        self.restarts = 0
         self.session_id = "s-1"
 
     async def steer(self, text: str) -> bool:
@@ -1084,7 +1087,16 @@ class FakeAgent:
         return True
 
     async def configure(self, settings: LiveSettings) -> Applied:
+        answer = self.answers.pop(0) if self.answers else "ok"
+        if answer == "hang":
+            await asyncio.Event().wait()
+        if answer == "timeout":
+            raise TimeoutError
         return Applied(True)
+
+    async def restart(self) -> bool:
+        self.restarts += 1
+        return True
 
 
 def live_session(tmp_path: Path, agent: FakeAgent) -> LiveSession:
@@ -1114,6 +1126,28 @@ async def test_two_steers_in_quick_succession_both_reach_the_agent(tmp_path):
         pump.cancel()
     assert agent.steered == ["steer 1", "steer 2"]
     assert [m["steer_id"] for m in session.link.of("user.message")] == ["s-1", "s-2"]
+
+
+async def test_an_answer_lands_while_the_agent_is_slow_to_take_a_settings_change(tmp_path):
+    session = live_session(tmp_path, FakeAgent("hang"))
+    asked = asyncio.ensure_future(session.broker.ask(1, req("execute", key="make"), 120))
+    await asyncio.sleep(0)
+    applying = asyncio.ensure_future(session.apply(dset(rev=2, mode="plan", answers=(answer("r1-1"),))))
+    try:
+        assert await asyncio.wait_for(asked, 2) == Reply("selected", "allow")
+        assert session.broker.mode == "plan" and not applying.done(), "the agent is still taking the mode"
+    finally:
+        applying.cancel()
+
+
+async def test_an_agent_that_leaves_a_settings_change_unanswered_is_restarted_with_it(tmp_path):
+    agent = FakeAgent("timeout", "ok")
+    session = live_session(tmp_path, agent)
+    await session.apply(dset(rev=2, mode="plan"))
+    assert agent.restarts == 1
+    [restarted] = session.link.of("agent.restarted")
+    assert "settings change unanswered" in restarted["reason"]
+    assert [(e["rev"], e["applied"]) for e in session.link.of("session.settings")] == [(2, True)]
 
 
 async def test_live_a_secret_split_across_chunks_leaves_the_pod_redacted(tmp_path, git_url, gateway, monkeypatch):

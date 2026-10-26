@@ -44,6 +44,7 @@ from aidlc.contracts import (
 from aidlc.grant import AttemptGrant
 
 from .acp import (
+    AGENT_RPC_TIMEOUT_S,
     AcpDriver,
     AgentExited,
     AgentUpdate,
@@ -422,8 +423,9 @@ class Session:
 class LiveSession(Session):
     """One live attempt: the link instead of the long poll, and one ACP agent process for every turn.
 
-    Each DirectiveSet is applied in field order, and every item is a no-op once applied: settings by rev, rules
-    as a set, answers by request_id, steers by steer_id, the turn slot by turn_no.
+    Every item of a DirectiveSet is a no-op once applied: answers by request_id, rules as a set, steers by
+    steer_id, settings by rev, the turn slot by turn_no. The agent's own settings change goes last, so an agent slow
+    to answer it holds up no answer, steer or interrupt in the same set.
     """
 
     def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
@@ -436,6 +438,7 @@ class LiveSession(Session):
         self.stashed: dict[str, Steer] = {}  # accepted, not yet handed to the agent
         self.steered: set[str] = set()
         self.steer_wake = asyncio.Event()
+        self.agent_lock = asyncio.Lock()  # one settings change or restart at a time
         self.briefs: list[TurnBrief] = []  # this attempt's finished turns, for an agent that lost its session
         self.cold = False  # the agent's session was lost: the next prompt carries the briefs
         self.prompted = False  # the agent's current session has run a turn
@@ -456,8 +459,7 @@ class LiveSession(Session):
         return await super().serve()
 
     async def between_turns(self) -> None:
-        if self.settings is not None and self.applied_rev != self.settings.rev and self.driver is not None:
-            await self.configure()  # refused while the turn ran
+        await self.configure()  # a change the agent refused while the turn ran
 
     async def shutdown(self) -> None:
         if self.driver is not None:
@@ -465,35 +467,47 @@ class LiveSession(Session):
 
     async def apply(self, dset: DirectiveSet) -> int | None:
         assert self.broker
-        await self.apply_settings(dset.settings)
-        self.broker.set_rules(dset.rules)
-        for answer in dset.answers:
+        for answer in dset.answers:  # before the rules, so a person's answer is told as theirs
             self.broker.answer(answer)
+        self.broker.set_rules(dset.rules)
         for steer in dset.steers:
             if steer.steer_id not in self.steered and steer.steer_id not in self.stashed:
                 self.stashed[steer.steer_id] = steer
                 self.steer_wake.set()
-        return await self.apply_turn(dset.turn)
+        self.want(dset.settings)
+        if (code := await self.apply_turn(dset.turn)) is not None:
+            return code
+        await self.configure()
+        return None
 
-    async def apply_settings(self, settings: ApplySettings) -> None:
+    def want(self, settings: ApplySettings) -> None:
+        """The newest desired settings. The broker applies their mode at once; the agent gets them in configure,
+        and a turn starting now waits for that."""
         assert self.broker
         if self.settings is not None and settings.rev <= self.settings.rev:
             return
         self.settings = settings
         self.broker.set_mode(settings.settings.mode)
-        if self.driver is not None and self.driver.alive:
-            await self.configure()
 
     async def configure(self) -> None:
-        assert self.driver and self.settings
-        want = self.settings
-        try:
-            applied = await self.driver.configure(want.settings)
-        except RpcError:
-            return  # the agent refused a change mid-turn; serve retries when the turn ends
-        except AgentExited:
-            return  # the respawned agent gets it
-        self.report_settings(want, applied)
+        """Bring the agent to the newest desired settings, once per rev. A change the agent refuses mid-turn is
+        retried between turns; an agent that leaves it unanswered is restarted, and the new process gets it."""
+        async with self.agent_lock:
+            driver, want = self.driver, self.settings
+            if driver is None or want is None or want.rev == self.applied_rev or not driver.alive:
+                return  # nothing to change, or the agent that is (re)started gets it
+            try:
+                applied = await driver.configure(want.settings)
+            except (RpcError, AgentExited):
+                return
+            except TimeoutError:
+                try:
+                    await self._restart(f"the agent left a settings change unanswered for {AGENT_RPC_TIMEOUT_S:g}s")
+                    applied = await driver.configure(want.settings)
+                except (AgentInfra, AgentExited, RpcError, TimeoutError) as exc:
+                    log.warning("settings rev %s not applied: %s", want.rev, exc)
+                    return
+            self.report_settings(want, applied)
 
     def report_settings(self, want: ApplySettings, applied: Applied) -> None:
         self.applied_rev = want.rev
@@ -552,11 +566,14 @@ class LiveSession(Session):
             self.report_settings(want, applied)
         elif not self.driver.alive:
             await self.restart_agent("the agent exited")
-        if self.settings is not None and self.applied_rev != self.settings.rev:
-            await self.configure()
+        await self.configure()
         return self.driver
 
     async def restart_agent(self, reason: str) -> None:
+        async with self.agent_lock:
+            await self._restart(reason)
+
+    async def _restart(self, reason: str) -> None:
         assert self.driver
         reloaded = await self.driver.restart()
         self.cold = self.cold or not reloaded
