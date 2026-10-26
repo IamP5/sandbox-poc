@@ -575,6 +575,9 @@ EventType = Literal[
     "request.resolved",
     "session.settings",
     "agent.restarted",
+    "agent.commands",
+    "agent.mode",
+    "agent.session_info",
 ]
 
 
@@ -647,6 +650,7 @@ class AgentToolCall(BaseModel):
     input: dict = Field(default_factory=dict)
     locations: tuple[str, ...] = ()
     content: tuple[Annotated[DiffContent | TextContent, Field(discriminator="type")], ...] = ()
+    output: str = Field("", max_length=16_000)  # the tool's raw output, else its text content; the tail when longer
 
 
 class PlanEntry(BaseModel):
@@ -725,6 +729,30 @@ class AgentRestarted(BaseModel):
     reloaded: bool  # the ACP session was resumed; False = the next prompt carries history briefs
 
 
+class AgentCommand(BaseModel):
+    name: str
+    description: str = ""
+    hint: str | None = None  # what the command takes after its name; None = nothing
+
+
+class AgentCommands(BaseModel):
+    """agent.commands: the agent's own slash commands, whole."""
+
+    commands: tuple[AgentCommand, ...]
+
+
+class AgentModeChanged(BaseModel):
+    """agent.mode: the agent moved itself to another of its native modes, as when it leaves plan mode."""
+
+    mode_id: str
+
+
+class AgentSessionInfo(BaseModel):
+    """agent.session_info: what the agent says about its session."""
+
+    title: str | None = None
+
+
 EVENT_PAYLOADS: Mapping[str, type[BaseModel]] = MappingProxyType({
     "user.message": UserMessage,
     "agent.text": AgentText,
@@ -735,6 +763,9 @@ EVENT_PAYLOADS: Mapping[str, type[BaseModel]] = MappingProxyType({
     "request.resolved": RequestResolved,
     "session.settings": SessionSettingsApplied,
     "agent.restarted": AgentRestarted,
+    "agent.commands": AgentCommands,
+    "agent.mode": AgentModeChanged,
+    "agent.session_info": AgentSessionInfo,
 })
 
 

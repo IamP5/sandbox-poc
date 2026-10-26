@@ -127,7 +127,7 @@ class Dialect:
     mode_config_id: str | None = None
     mode_extras: Mapping[Mode, Mapping[str, str]] = field(default_factory=dict)
     model_config_id: str | None = "model"
-    steer_method: str | None = "_session/steering"
+    steer_method: str | None = "session/steering"  # an ACP extension method: on the wire, _session/steering
     rule_key: RuleKey = tool_key
     classify: Classify = classify_claude_shaped
     prepare: Prepare | None = None

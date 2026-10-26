@@ -26,6 +26,8 @@ OPTIONS = [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
            {"optionId": "allow-always", "name": "Always allow", "kind": "allow_always"},
            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]
 QUESTION = {"type": "object", "properties": {"name": {"type": "string", "title": "Module name"}}, "required": ["name"]}
+COMMANDS = [{"name": "review", "description": "Review the work tree", "input": {"hint": "[path]"}},
+            {"name": "plan", "description": "Plan before writing", "input": None}]
 
 
 class Fail(Exception):
@@ -142,6 +144,7 @@ class StubAgent:
         s = Session(str(uuid.uuid4()))
         self.sessions[s.sid] = s
         self.save(s)
+        self.update(s, {"sessionUpdate": "available_commands_update", "availableCommands": COMMANDS})
         return {"sessionId": s.sid, **self.describe(s)}
 
     async def load_session(self, params: dict) -> dict:
@@ -196,8 +199,11 @@ class StubAgent:
         text = "".join(b.get("text", "") for b in params.get("prompt") or () if b.get("type") == "text")
         meta = (params.get("_meta") or {}).get("aidlc") or {}
         turn = int(meta.get("turn_no") or sum(e["role"] == "user" for e in s.transcript) + 1)
-        markers = set(MARKER.findall(text.rsplit("Current instruction:", 1)[-1]))
+        current = text.rsplit("Current instruction:", 1)[-1].strip()
+        markers = set(MARKER.findall(current))
         s.stuck = "stuck" in markers
+        if turn == 1:
+            self.update(s, {"sessionUpdate": "session_info_update", "title": current.splitlines()[0][:80] if current else None})
         s.transcript.append({"role": "user", "text": text})
         try:
             said = await self.turn(s, turn, markers)
@@ -278,7 +284,7 @@ class StubAgent:
             text = " ".join(f"{k}={v}" for k, v in shown.items())
             self.update(s, {"sessionUpdate": "tool_call", "toolCallId": f"tc-{turn}-env", "title": "env",
                             "kind": "execute", "status": "completed", "rawInput": {"command": "env", "shown": shown},
-                            "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+                            "rawOutput": text})
             await self.say(s, f"env: {text}\n", 1)
         if "slow" in markers:
             for i in range(SLOW_S * 10):
@@ -330,7 +336,8 @@ class StubAgent:
             path = Path(p)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content(p))
-        self.update(s, {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed"})
+        self.update(s, {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "completed",
+                        "rawOutput": "".join(f"wrote {p}\n" for p in paths)})
 
 
 HANDLERS = {

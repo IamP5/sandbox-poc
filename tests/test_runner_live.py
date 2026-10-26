@@ -57,7 +57,9 @@ from aidlc.contracts import (
 from aidlc.dispatch.domain import PermissionRequestRow, TurnRunRow, turn_deadline
 from aidlc.grant import AttemptGrant, new_keypair, sign
 from aidlc.runner import daemon as daemon_mod
-from aidlc.runner.acp import AcpDriver, PlanUpdate, TextChunk, ToolUpdate
+from acp.schema import SessionNotification
+
+from aidlc.runner.acp import AcpDriver, AgentEvent, TextChunk, ToolUpdate
 from aidlc.runner.acp import Applied
 from aidlc.runner.daemon import Config, LiveSession, daemon
 from aidlc.runner.dialects import DIALECTS, SessionContext
@@ -233,7 +235,8 @@ async def test_driver_restart_loads_the_session_back(tmp_path):
         replayed = len(host.updates)
         assert await driver.restart() is True
         assert prompt.done()
-        assert len(host.updates) == replayed, "session/load's replay is not news"
+        news = [u for u in host.updates[replayed:] if not (isinstance(u, AgentEvent) and u.type == "agent.mode")]
+        assert news == [], "session/load's replay is not news; the mode the runner sets again is echoed"
         assert driver.session_id == session
         assert (await driver.prompt("After", 3)).stop == "end_turn"
     finally:
@@ -274,7 +277,7 @@ async def test_driver_plan_mode_describes_and_writes_nothing(tmp_path):
     finally:
         await driver.close()
     assert written(tmp_path) == []
-    [plan] = [u.plan for u in host.updates if isinstance(u, PlanUpdate)]
+    [plan] = [u.payload for u in host.updates if isinstance(u, AgentEvent) and u.type == "agent.plan"]
     assert [e.content for e in plan.entries] == ["Write src/aidlc_01jbx3live_t1.py",
                                                  "Write tests/test_aidlc_01jbx3live_t1.py"]
     assert not bad.applied and "gpt-nope" in bad.reason and "claude-opus-5-5" in bad.available_models
@@ -293,7 +296,7 @@ async def test_driver_failure_is_an_error_result_the_dialect_classifies(tmp_path
     assert classify(infra.error.message, infra.error.status, "", driver.ctx)[0] == "infra"
 
 
-def test_driver_tells_every_change_to_a_tool_call_not_only_its_status(tmp_path):
+async def test_driver_tells_every_change_to_a_tool_call_not_only_its_status(tmp_path):
     updates: list = []
     driver = AcpDriver(DIALECTS[AgentKind.STUB], None, updates.append, None, learn=lambda m: None)
     diff = {"type": "diff", "path": "src/a.py", "oldText": None, "newText": "x = 1\n"}
@@ -301,7 +304,7 @@ def test_driver_tells_every_change_to_a_tool_call_not_only_its_status(tmp_path):
                    {"sessionUpdate": "tool_call_update", "toolCallId": "tc", "content": [diff]},
                    {"sessionUpdate": "tool_call_update", "toolCallId": "tc", "content": [diff]},
                    {"sessionUpdate": "tool_call_update", "toolCallId": "tc", "status": "completed"}):
-        driver._notified("session/update", {"sessionId": "s", "update": update})
+        await driver.session_update("s", SessionNotification.model_validate({"sessionId": "s", "update": update}).update)
     calls = [u.call for u in updates if isinstance(u, ToolUpdate)]
     assert [(c.status, len(c.content)) for c in calls] == [("pending", 0), ("pending", 1), ("completed", 1)]
     assert calls[1].content[0].new_text == "x = 1\n", "the diff reaches the log before the tool completes"
@@ -883,6 +886,12 @@ async def test_live_batch_runs_turns_on_one_agent_and_never_asks(tmp_path, git_u
         deltas = sorted((d for d in f.deltas if d.stream == stream), key=lambda d: d.offset)
         assert all(text[d.offset:d.offset + len(d.text)] == d.text for d in deltas), "both lanes agree"
     assert [e.data["status"] for e in f.of("agent.tool_call", 1)] == ["pending", "in_progress", "completed"]
+    assert f.of("agent.tool_call", 1)[-1].data["output"] == ("wrote src/aidlc_01jbx3live_t1.py\n"
+                                                           "wrote tests/test_aidlc_01jbx3live_t1.py\n")
+    [commands] = f.of("agent.commands")
+    assert commands.data["commands"] == [{"name": "review", "description": "Review the work tree", "hint": "[path]"},
+                                         {"name": "plan", "description": "Plan before writing", "hint": None}]
+    assert [e.data for e in f.of("agent.session_info")] == [{"title": "Add refunds [stub:ask] [stub:stream]"}]
     assert f.hellos[0].ready is False and f.states[0].ready is True and f.bad_auth == 0
     assert f.link_keys and set(f.link_keys) == {LINK_KEY}, "every upgrade carries the link key"
 
@@ -1162,6 +1171,7 @@ async def test_live_a_prepared_key_leaves_the_pod_redacted_and_neither_the_grant
     assert "AIDLC_GRANT=None" in text and "AIDLC_LINK_KEY=None" in text, "the runner's own env never reaches the agent"
     [env_call] = [e for e in h.link.of("agent.tool_call", 1) if e.data["title"] == "env"]
     assert env_call.data["input"]["shown"]["KIRO_API_KEY"] == "[redacted]"
+    assert "KIRO_API_KEY=[redacted]" in env_call.data["output"], "a tool's output passes the redactor too"
 
 
 async def test_live_nul_and_lone_surrogates_never_leave_the_pod(tmp_path, git_url, monkeypatch):
@@ -1180,6 +1190,7 @@ async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, gi
     report = h.link.turns[1]
     assert (report.status, report.patch, report.verification_passed) == ("succeeded", None, None)
     assert h.link.of("agent.plan", 1) and "verify.finished" not in h.link.types()
+    assert [e.data["mode_id"] for e in h.link.of("agent.mode")] == ["plan"], "the agent's own mode, as it reports it"
     assert "A person may answer" in (tmp_path / "repo/.aidlc/TASK.md").read_text()
 
 

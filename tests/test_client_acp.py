@@ -132,6 +132,8 @@ async def test_initialize_then_session_load_replays_the_log_before_answering(api
         assert (tool["status"], tool["content"][0]["type"], tool["content"][0]["path"]) == ("completed", "diff", "src/refunds.py")
         modes = loaded["result"]["modes"]
         assert modes["currentModeId"] == "ask" and [m["id"] for m in modes["availableModes"]] == ["auto", "ask", "edits", "plan"]
+        commands = await editor.until(lambda u: u.get("sessionUpdate") == "available_commands_update")
+        assert [c["name"] for c in commands["availableCommands"]] == ["take", "release"]
 
 
 async def test_a_new_session_starts_from_now_and_a_prompt_resolves_when_its_turn_finishes(api_pool, database,

@@ -97,6 +97,7 @@ The reconciler has no Kubernetes credential. The rest of a runner's env comes fr
 | Call | Returns |
 |---|---|
 | `POST /v1/runs` + `Idempotency-Key` | 201 run (200 on replay, 422 on a changed body, or on a real agent with `"auth": "none"`: we hold no model key). A task may carry `live: {mode, permission_timeout_s}`: the first mode (default `ask` when interactive, `auto` for batch) and how long a request waits on a person (30 s to 8 h, default what the turn has left) |
+| `GET /v1/tasks?owner=me&limit=50` | `{tasks}`: the X-Actor's work tasks, newest first, `limit` 1 to 200. Each is a summary: `id`, `run_id`, `key`, `owner`, `state`, `needs`, `blocker`, `agent{kind, auth, stub_in_session}`, the desired `mode`, `title` (turn 1's first line, at most 120 characters), `turns`, `created_at`, `updated_at`, `finished_at`, `branch`. `owner=me` is the only filter |
 | `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `owner`, `state`, `turns`, `branch`, `terminal`, `caps`, `result`, `blocker`, and `needs: "answer"` while the agent waits on a person. `caps.live` is the agent's `LiveCaps`, or null for an enrollment |
 | `POST /v1/tasks/{id}/live`, `{}` | 201 `{url, ticket, expires_in_s: 60}`: a single-use ticket for a browser's session socket. Needs READ |
 | `WS /v1/tasks/{id}/live`, subprotocol `aidlc.session.v1` | the live session socket, below |

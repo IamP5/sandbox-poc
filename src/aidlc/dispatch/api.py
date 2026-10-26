@@ -20,10 +20,10 @@ import signal
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal, Protocol
+from typing import ClassVar, Literal, Protocol
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import HTTPConnection
@@ -39,6 +39,7 @@ from aidlc.contracts import (
     Connect,
     FinalReport,
     LiveCaps,
+    Mode,
     Purpose,
     Storage,
     SubscriptionProfile,
@@ -181,6 +182,33 @@ class TaskView(BaseModel):
     needs: Literal["answer"] | None  # the agent waits on a person's answer
 
 
+class AgentSummary(BaseModel):
+    kind: AgentKind
+    auth: AuthMode
+    stub_in_session: bool
+
+
+class TaskSummary(BaseModel):
+    """One row of a person's task list."""
+
+    MAX_TITLE: ClassVar[int] = 120
+    id: str
+    run_id: str
+    key: str
+    owner: str
+    state: TaskPhase
+    needs: Literal["answer"] | None
+    blocker: Blocker | None
+    agent: AgentSummary
+    mode: Mode  # desired
+    title: str  # turn 1's instruction, its first line
+    turns: int
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+    branch: BranchView | None
+
+
 class TenantSubscriptionView(BaseModel):
     agent: AgentKind
     enabled: bool
@@ -258,6 +286,17 @@ def task_view(t: TaskRecord) -> TaskView:
         result=result,
         blocker=t.blocker,
         needs=t.needs,
+    )
+
+
+def task_summary(t: TaskRecord) -> TaskSummary:
+    first = t.turns[0].instruction.strip().splitlines() if t.turns else []
+    return TaskSummary(
+        id=t.id, run_id=t.run_id, key=t.key, owner=t.owner, state=t.phase, needs=t.needs, blocker=t.blocker,
+        agent=AgentSummary(kind=t.agent.kind, auth=t.agent.auth, stub_in_session=t.agent.stub_in_session),
+        mode=t.settings.mode if t.settings else "auto", title=first[0][:TaskSummary.MAX_TITLE] if first else "",
+        turns=len(t.turns), created_at=t.created_at, updated_at=t.updated_at or t.created_at, finished_at=t.terminal_at,
+        branch=BranchView(name=work_branch(t.id), head_sha=t.head_sha) if t.head_sha else None,
     )
 
 
@@ -548,6 +587,14 @@ def build_public_app(deps: Deps) -> FastAPI:
         if run is None:
             raise HTTPException(404, "run not found")
         return respond(run_view(run), 200)
+
+    @app.get("/v1/tasks")
+    async def list_tasks(request: Request, owner: str = Query(), limit: int = Query(50, ge=1, le=200)) -> JSONResponse:
+        tenant, actor = await caller(request)
+        if owner != "me":
+            raise HTTPException(422, "owner=me is the only filter: the tasks the X-Actor owns")
+        tasks = await store.owned_tasks(tenant.id, actor.id, limit)
+        return JSONResponse({"tasks": [task_summary(t).model_dump(mode="json") for t in tasks]})
 
     @app.get("/v1/tasks/{task_id}")
     async def get_task(task_id: str, request: Request) -> JSONResponse:

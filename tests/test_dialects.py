@@ -7,9 +7,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from acp.schema import RequestPermissionRequest
 
 from aidlc.contracts import LIVE_CAPS, AgentKind, AgentToolCall, LiveSettings, RunnerInput
-from aidlc.runner.acp import AcpDriver, Rpc, RpcError
+from aidlc.runner.acp import AcpDriver, AgentEvent, TextChunk, ToolUpdate, UsageUpdate
 from aidlc.runner.dialects import DIALECTS, AgentInfra, SessionContext
 from aidlc.runner.permissions import AgentRequest, Reply
 
@@ -120,7 +121,8 @@ async def asked(kind: AgentKind, params: dict, tmp_path: Path) -> AgentRequest:
         return Reply("cancelled")
 
     driver = AcpDriver(DIALECTS[kind], ctx_for(kind, tmp_path), lambda u: None, on_request, learn=lambda m: None)
-    await driver._serve("session/request_permission", params)
+    request = RequestPermissionRequest.model_validate(params)
+    await driver.request_permission(options=request.options, session_id=request.session_id, tool_call=request.tool_call)
     return seen[0]
 
 
@@ -234,23 +236,104 @@ def test_a_failed_prompt_classifies_as_infra_only_when_the_vendor_was_unreachabl
     assert DIALECTS[kind].classify(text, status, "", ctx_for(kind, tmp_path))[0] == want
 
 
-async def test_an_error_whose_data_is_text_keeps_that_text_in_its_message():
-    proc = await asyncio.create_subprocess_exec("cat", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+# Plays a fixture's agent side back: it answers each call with the captured answer and, on the first prompt, sends
+# what the agent sent during it (requests wait for the runner's reply) before the captured prompt answer.
+REPLAY = """
+import asyncio, json, sys
+record = json.load(open(sys.argv[1]))
+ANSWERS = {"initialize": "initialize", "session/new": "session_new", "session/set_mode": "set_mode",
+           "_session/steering": "steer", "session/prompt": "prompt"}
+asked, next_id = {}, iter(range(10_000, 20_000))
 
-    async def no_request(method: str, params: dict) -> None:
-        return None
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\\n")
+    sys.stdout.flush()
 
-    rpc = Rpc(proc, no_request, lambda m, p: None, lambda: "")
+def answer(mid, key):
+    captured = record.get(key) or {"error": {"code": -32601, "message": "method not found"}}
+    send({**{k: v for k, v in captured.items() if k != "id"}, "jsonrpc": "2.0", "id": mid})
+
+async def prompt(mid):
+    for m in record["messages"][:record["model_prompt_from"]]:
+        if "method" in m and "id" in m:
+            rid = next(next_id)
+            asked[rid] = asyncio.get_running_loop().create_future()
+            send({**m, "id": rid})
+            await asked[rid]
+        elif "method" in m:
+            send(m)
+    answer(mid, "prompt")
+
+async def main():
+    reader = asyncio.StreamReader(limit=2 ** 26)
+    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    tasks = set()
+    while line := await reader.readline():
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method is None:
+            asked.pop(mid).set_result(msg)
+        elif method == "session/prompt":
+            tasks.add(asyncio.create_task(prompt(mid)))
+        elif method == "session/set_config_option":
+            answer(mid, "set_model" if msg["params"]["configId"] == "model" else "set_mode")
+        elif mid is not None:
+            answer(mid, ANSWERS.get(method, "unknown"))
+
+asyncio.run(main())
+"""
+
+
+class Replayed:
+    def __init__(self, kind: AgentKind, tmp_path: Path) -> None:
+        script = tmp_path / "replay.py"
+        script.write_text(REPLAY)
+        (tmp_path / "ws").mkdir(exist_ok=True)
+        dialect = replace(DIALECTS[kind], argv=lambda ctx: [sys.executable, str(script), str(FIXTURES / f"{kind.value}.json")],
+                          prepare=None)
+        ctx = replace(ctx_for(kind, tmp_path), path=os.environ["PATH"])
+        self.updates: list = []
+        self.requests: list = []
+        self.steered: list[bool] = []
+        self.driver = AcpDriver(dialect, ctx, self.updates.append, self.on_request, learn=lambda m: None)
+
+    async def on_request(self, req):
+        self.requests.append(req)
+        self.steered.append(await self.driver.steer("use decimals"))
+        allow = next(o for o in req.options if o.kind == "allow_once")
+        return Reply("selected", allow.option_id)
+
+    def events(self, type_: str) -> list:
+        return [u.payload for u in self.updates if isinstance(u, AgentEvent) and u.type == type_]
+
+
+@pytest.mark.parametrize("kind", VENDORS)
+async def test_a_captured_turn_replays_through_the_driver_with_nothing_lost(kind, tmp_path):
+    record, caps = fixture(kind), LIVE_CAPS[kind]
+    sent = updates(record)[:sum(m.get("method") == "session/update" for m in record["messages"][:record["model_prompt_from"]])]
+    replayed = Replayed(kind, tmp_path)
     try:
-        future = await rpc.request("x", {})
-        rpc._dispatch({"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "Internal error",
-                                                             "data": "The bearer token is invalid."}})
-        with pytest.raises(RpcError, match="Internal error: The bearer token is invalid."):
-            await future
+        assert (await replayed.driver.start(LiveSettings(mode="ask"))).applied
+        result = await replayed.driver.prompt("write canned.txt", 1)
     finally:
-        rpc.close()
-        proc.kill()
-        await proc.wait()
+        await replayed.driver.close()
+    said = "".join(u["content"]["text"] for u in sent if u["sessionUpdate"] == "agent_message_chunk")
+    assert "".join(u.text for u in replayed.updates if isinstance(u, TextChunk)) == said
+    last_status = {u["toolCallId"]: u["status"] for u in sent if u["sessionUpdate"].startswith("tool_call") and u.get("status")}
+    assert {u.call.tool_call_id: u.call.status for u in replayed.updates if isinstance(u, ToolUpdate)} == last_status
+    assert sum(isinstance(u, UsageUpdate) for u in replayed.updates) == sum(u["sessionUpdate"] == "usage_update" for u in sent)
+    commands = [u for u in sent if u["sessionUpdate"] == "available_commands_update"]
+    assert [[c.name for c in e.commands] for e in replayed.events("agent.commands")][-1:] == [
+        [c["name"] for c in u["availableCommands"]] for u in commands][-1:]
+    assert [e.title for e in replayed.events("agent.session_info")] == [
+        u["title"] for u in sent if u["sessionUpdate"] == "session_info_update" and "title" in u]
+    if DIALECTS[kind].verified:
+        assert result.stop == "end_turn"
+        [req] = replayed.requests
+        assert (req.kind, req.tool_kind) == ("permission", "execute")
+        assert replayed.steered == [caps.steer], "a steer reaches the agent as _session/steering, mid-prompt"
+    else:
+        assert "bearer token included in the request is invalid" in result.error.message, "Kiro's error data is kept"
 
 
 MISBEHAVING = """
@@ -268,7 +351,8 @@ for line in sys.stdin:
             reply = {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": "no more sessions"}}
         else:
             open(marker, "w").close()
-            reply["result"] = {"sessionId": "s-1", "modes": {"availableModes": [{"id": "ask"}, {"id": "auto"}]}}
+            reply["result"] = {"sessionId": "s-1", "modes": {"currentModeId": "ask", "availableModes": [
+                {"id": "ask", "name": "Ask"}, {"id": "auto", "name": "Auto"}]}}
     elif msg["method"] == "session/set_mode" and mode == "silent_mode":
         continue
     print(json.dumps(reply), flush=True)
@@ -314,6 +398,7 @@ async def test_a_mode_sets_its_extra_config_options_with_it(tmp_path):
     try:
         await driver._new_session()
         assert (await driver.configure(LiveSettings(mode="plan"))).applied
-        assert driver._config["model"]["currentValue"] == "claude-opus-5-5"
+        state = json.loads((tmp_path / "home" / ".stub-acp" / f"{driver.session_id}.json").read_text())
+        assert state["model"] == "claude-opus-5-5"
     finally:
         await driver.close()

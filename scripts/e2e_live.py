@@ -196,6 +196,18 @@ async def _live_stream() -> None:
     await wait_idle(tid, 1)
     c = Live(tid, "alice")
     await c.open()
+    await c.until(lambda f: is_event(f, "agent.session_info", 1), 30)
+    frames = c.seen()
+    commands = next((f["data"]["commands"] for f in frames if is_event(f, "agent.commands")), [])
+    check([x["name"] for x in commands] == ["review", "plan"], "live stream: the agent's commands arrive as agent.commands",
+          commands)
+    check(any(is_event(f, "agent.session_info", 1, title="Say hello.") for f in frames),
+          "live stream: the agent's session title arrives as agent.session_info")
+    check(any(is_event(f, "agent.tool_call", 1, status="completed") and f["data"]["output"].startswith("wrote ")
+              for f in frames), "live stream: a finished tool call carries its output")
+    listed = httpx.get(f"{API}/v1/tasks", params={"owner": "me"}, headers=HEADERS, timeout=10)
+    check(any(t["id"] == tid and t["title"] == "Say hello." for t in listed.json().get("tasks", [])),
+          "tasks: GET /v1/tasks?owner=me lists the task with its title", listed.text[:300])
     for n in range(2, 7):
         await previous_turn_reported(tid, n)
         cid, sent = await c.send_command({"kind": "send", "text": f"[stub:stream] turn {n}"})
@@ -728,7 +740,7 @@ async def _live_acp_bridge() -> None:
         init = (await editor.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))["result"]
         check(init["protocolVersion"] == 1 and init["agentCapabilities"]["loadSession"], "acp bridge: initialize offers loadSession", init)
         loaded = await editor.call("session/load", {"sessionId": tid, "cwd": "/tmp", "mcpServers": []})
-        check("result" in loaded and editor.said(kind="user_message_chunk") == "Say hello." and "Stub reply" in editor.said(),
+        check("result" in loaded and editor.said(kind="user_message_chunk") == "Say hello." and "stub agent working" in editor.said(),
               "acp bridge: session/load replays turn 1 as session/update before it answers",
               (loaded, editor.said(kind="user_message_chunk"), editor.said()[:120]))
         check(loaded["result"]["modes"]["currentModeId"] == "ask", "acp bridge: the session's mode is ask", loaded["result"].get("modes"))

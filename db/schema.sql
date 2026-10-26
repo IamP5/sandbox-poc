@@ -55,6 +55,7 @@ CREATE TABLE task (
 );
 CREATE INDEX task_nonterminal ON task (created_at) WHERE terminal_at IS NULL;
 CREATE INDEX task_seat_live ON task (tenant_id, owner, agent) WHERE auth = 'subscription' AND terminal_at IS NULL;
+CREATE INDEX task_owner ON task (tenant_id, owner, created_at DESC);
 
 -- One row per sandbox incarnation. Retrying an infra failure is attempt n+1, started from the branch head.
 CREATE TABLE attempt (

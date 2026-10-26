@@ -47,10 +47,10 @@ from aidlc.grant import AttemptGrant
 from .acp import (
     AGENT_RPC_TIMEOUT_S,
     AcpDriver,
+    AgentEvent,
     AgentExited,
     AgentUpdate,
     Applied,
-    PlanUpdate,
     PromptResult,
     RpcError,
     TextChunk,
@@ -526,8 +526,8 @@ class LiveSession(Session):
             case ToolUpdate(call=call):
                 self.streams.break_block()
                 self.link.emit("agent.tool_call", call.model_dump(mode="json"), n)
-            case PlanUpdate(plan=plan):
-                self.link.emit("agent.plan", plan.model_dump(mode="json"), n)
+            case AgentEvent(type=type_, payload=payload):
+                self.link.emit(type_, payload.model_dump(mode="json"), n)
             case UsageUpdate(data=data):
                 cost = data.get("cost")
                 if isinstance(cost, dict) and isinstance(cost.get("amount"), int | float):

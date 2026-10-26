@@ -28,9 +28,12 @@ from aidlc.broker.sealing import seat_context
 from aidlc.contracts import (
     SUBSCRIPTIONS,
     AgentKind,
+    AgentSpec,
     Blocker,
     FinalReport,
     LiveCaps,
+    LiveSettings,
+    Purpose,
     RunnerInput,
     TurnReport,
 )
@@ -171,6 +174,9 @@ class TaskRecord:
     blocker: Blocker | None = None
     needs: Literal["answer"] | None = None
     live_caps: LiveCaps | None = None
+    agent: AgentSpec = AgentSpec()
+    settings: LiveSettings | None = None  # desired
+    updated_at: datetime | None = None  # the latest of creation, a turn, a turn run, a close or cancel, the end
 
 
 @dataclass(frozen=True)
@@ -278,6 +284,10 @@ def _task_record(row: asyncpg.Record) -> TaskRecord:
         needs=needs_of([_request_row(r) for r in row["open_requests"]], [_answer_row(a) for a in row["open_answers"]],
                        row["attempt_no"] if row["attempt_live_any"] else None),
         live_caps=spec.agent.live_caps if live_policy(spec) is not None else None,
+        agent=spec.agent, settings=LiveSettings.model_validate(row["settings"]),
+        updated_at=max(d for d in (row["created_at"], row["terminal_at"], row["cancel_requested_at"],
+                                   row["close_requested_at"], *(u.created_at for u in turns),
+                                   *(r.started_at for r in runs)) if d is not None),
     )
 
 
@@ -423,6 +433,13 @@ class ApiStore:
     async def task(self, tenant_id: str, task_id: str) -> TaskRecord | None:
         row = await self.pool.fetchrow(_TASK_SQL + "WHERE t.id = $1 AND t.tenant_id = $2", task_id, tenant_id)
         return _task_record(row) if row else None
+
+    async def owned_tasks(self, tenant_id: str, owner: str, limit: int) -> list[TaskRecord]:
+        """The owner's work tasks, newest first. An enrollment is a seat's business, listed with the seat."""
+        rows = await self.pool.fetch(
+            _TASK_SQL + "WHERE t.tenant_id = $1 AND t.owner = $2 AND t.spec->>'purpose' = $3 "
+                        "ORDER BY t.created_at DESC, t.id DESC LIMIT $4", tenant_id, owner, Purpose.WORK.value, limit)
+        return [_task_record(r) for r in rows]
 
     async def request_cancel(self, tenant_id: str, *, task_id: str | None = None, run_id: str | None = None) -> int:
         """Set cancel_requested_at once on every non-terminal matching task. Returns how many changed."""

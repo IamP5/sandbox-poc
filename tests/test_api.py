@@ -1050,6 +1050,37 @@ async def test_deposit_ticket_points_at_the_broker(api, admin):
     assert (await api.post("/v1/subscriptions/claude_code/deposit-ticket", headers={**ACME, **OWNER})).status_code == 409
 
 
+async def test_a_person_lists_the_work_tasks_they_own_newest_first(api):
+    ana = {**ACME, **OWNER}
+    long_line = "Add refunds " * 20
+    first = await new_task(api, headers=ana, key="orders")
+    payload = run_body("refunds", live={"mode": "auto"})
+    payload["tasks"][0]["instruction"] = f"{long_line}\nthen add tests"
+    second = (await create(api, "list-2", payload, ana)).json()["tasks"][0]
+    await new_task(api, headers={**ACME, **MATE}, key="theirs")
+    await new_task(api, headers={**GLOBEX, **OWNER}, key="elsewhere")
+    await enable(api, "codex")
+    await consent(api, "codex")
+    assert (await api.post("/v1/subscriptions/codex/enroll", headers={**ana, "Idempotency-Key": "e1"})).status_code == 201
+
+    listed = await api.get("/v1/tasks", params={"owner": "me"}, headers=ana)
+    assert listed.status_code == 200, listed.text
+    tasks = listed.json()["tasks"]
+    assert [t["id"] for t in tasks] == [second["id"], first["id"]], "the owner's work tasks, newest first"
+    newest = tasks[0]
+    assert newest["title"] == long_line[:120] and len(newest["title"]) == 120
+    assert (newest["state"], newest["turns"], newest["mode"], newest["needs"], newest["blocker"], newest["branch"]) == (
+        "queued", 1, "auto", None, None, None)
+    assert newest["agent"] == {"kind": "stub", "auth": "none", "stub_in_session": False}
+    assert tasks[1]["mode"] == "ask" and tasks[1]["title"] == "build orders" and tasks[1]["owner"] == "u-17"
+    assert newest["finished_at"] is None and newest["updated_at"] >= newest["created_at"]
+    only = (await api.get("/v1/tasks", params={"owner": "me", "limit": 1}, headers=ana)).json()["tasks"]
+    assert [t["id"] for t in only] == [second["id"]]
+    assert (await api.get("/v1/tasks", params={"owner": "u-42"}, headers=ana)).status_code == 422
+    assert (await api.get("/v1/tasks", params={"owner": "me", "limit": 201}, headers=ana)).status_code == 422
+    assert (await api.get("/v1/tasks", params={"owner": "me"})).status_code == 401
+
+
 async def test_enroll_starts_a_work_less_session_once_per_key(api, admin):
     headers = {**ACME, **OWNER, "Idempotency-Key": "e1"}
     assert (await api.post("/v1/subscriptions/codex/enroll", headers=headers)).json()["error"] == "subscription_disabled"
