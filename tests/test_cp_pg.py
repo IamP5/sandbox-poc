@@ -15,6 +15,20 @@ ADMIN_DSN = os.environ.get("AIDLC_TEST_PG", "postgresql://postgres:pw@localhost:
 SCHEMA = Path(__file__).resolve().parents[1] / "db/schema.sql"
 TOKENS = {"acme": "acme-token", "globex": "globex-token"}
 
+# The session socket's tickets, pending in db/schema.sql: attach_ticket does not fit, because only aidlc_attach may
+# read and redeem it. Delete this once db/schema.sql carries the table.
+LIVE_TICKET_DDL = """
+CREATE TABLE live_ticket (                 -- api INSERT, api UPDATE used_at. Single use, 60 s, hash only
+  ticket_sha256 text PRIMARY KEY,
+  task_id       text NOT NULL REFERENCES task,
+  tenant_id     text NOT NULL,
+  actor         text NOT NULL,
+  expires_at    timestamptz NOT NULL,
+  used_at       timestamptz
+);
+GRANT SELECT, INSERT, UPDATE (used_at) ON live_ticket TO aidlc_api;
+"""
+
 
 def token_header(tenant: str = "acme") -> dict[str, str]:
     return {"Authorization": f"Bearer {TOKENS[tenant]}"}
@@ -30,6 +44,7 @@ async def _setup(name: str) -> None:
     db = await asyncpg.connect(ADMIN_DSN.rsplit("/", 1)[0] + f"/{name}")
     try:
         await db.execute(SCHEMA.read_text())
+        await db.execute(LIVE_TICKET_DDL)
         for role in ("aidlc_api", "aidlc_reconciler", "aidlc_keda", "aidlc_attach", "aidlc_broker"):
             await db.execute(f"ALTER ROLE {role} PASSWORD 'pw'")
         await db.executemany(

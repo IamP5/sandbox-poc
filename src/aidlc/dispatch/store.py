@@ -235,6 +235,24 @@ class EventRecord:
     data: dict
 
 
+@dataclass(frozen=True)
+class SessionRows:
+    """What a live client's snapshot is built from, read in one repeatable-read transaction as of high_water."""
+
+    task: TaskRecord
+    settings: LiveSettings
+    settings_rev: int
+    settings_applied_rev: int  # the latest attempt's; -1 before it applied any
+    live_attempt: int | None  # the latest attempt, while it has no outcome
+    running_turn: int | None
+    requests: tuple[PermissionRequestRow, ...]  # every unresolved one, any attempt
+    answers: tuple[PermissionAnswerRow, ...]  # for those
+    steers: tuple[SteerRow, ...]  # the undelivered ones
+    runs: tuple[TurnRunRow, ...]
+    driver: DriverLease | None
+    high_water: int
+
+
 def turn_state(runs: list[dict]) -> tuple[str, dict | None]:
     """A turn's read-side state from its runs (all attempts): the last run decides."""
     if not runs:
@@ -525,6 +543,66 @@ class ApiStore:
                ) c WHERE EXISTS (SELECT 1 FROM task WHERE id = $1 AND tenant_id = $2)
                ORDER BY at DESC LIMIT 1""",
             task_id, tenant_id,
+        )
+
+    async def create_live_ticket(self, task_id: str, tenant_id: str, actor: str) -> str:
+        """Single use, 60 s, stored hashed, like a terminal ticket. A browser sends it as its socket's first frame."""
+        ticket = secrets.token_urlsafe(32)
+        await self.pool.execute(
+            """INSERT INTO live_ticket (ticket_sha256, task_id, tenant_id, actor, expires_at)
+               VALUES ($1, $2, $3, $4, now() + $5::interval)""",
+            ticket_sha256(ticket), task_id, tenant_id, actor, TICKET_TTL,
+        )
+        return ticket
+
+    async def redeem_live_ticket(self, ticket: str, task_id: str) -> tuple[str, str] | None:
+        """(tenant_id, actor). The first redemption wins; an expired, reused or other task's ticket gets None."""
+        row = await self.pool.fetchrow(
+            """UPDATE live_ticket SET used_at = now()
+               WHERE ticket_sha256 = $1 AND task_id = $2 AND used_at IS NULL AND expires_at > now()
+               RETURNING tenant_id, actor""",
+            ticket_sha256(ticket), task_id,
+        )
+        return (row["tenant_id"], row["actor"]) if row else None
+
+    async def session_rows(self, tenant_id: str, task_id: str) -> SessionRows | None:
+        async with self.pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            row = await conn.fetchrow(_TASK_SQL + "WHERE t.id = $1 AND t.tenant_id = $2", task_id, tenant_id)
+            if row is None:
+                return None
+            high_water = await conn.fetchval("SELECT coalesce(max(id), 0) FROM event WHERE task_id = $1", task_id)
+            task = await conn.fetchrow("SELECT settings, settings_rev FROM task WHERE id = $1", task_id)
+            latest = await conn.fetchrow(
+                """SELECT attempt_no, outcome IS NULL AS live, settings_applied_rev FROM attempt WHERE task_id = $1
+                   ORDER BY attempt_no DESC LIMIT 1""",
+                task_id,
+            )
+            live_attempt = latest["attempt_no"] if latest is not None and latest["live"] else None
+            running = await conn.fetchval(
+                "SELECT turn_no FROM turn_run WHERE task_id = $1 AND attempt_no = $2 AND report IS NULL", task_id, live_attempt
+            )
+            requests = await conn.fetch(
+                "SELECT * FROM permission_request WHERE task_id = $1 AND resolved_at IS NULL ORDER BY opened_at", task_id
+            )
+            answers = await conn.fetch(
+                "SELECT * FROM permission_answer WHERE task_id = $1 AND request_id = ANY($2::text[])",
+                task_id, [r["request_id"] for r in requests],
+            )
+            steers = await conn.fetch("SELECT * FROM steer WHERE task_id = $1 AND delivered_at IS NULL ORDER BY created_at", task_id)
+            runs = await conn.fetch("SELECT * FROM turn_run WHERE task_id = $1 ORDER BY attempt_no, turn_no", task_id)
+            lease = await conn.fetchrow("SELECT actor, lease_until FROM driver_lease WHERE task_id = $1", task_id)
+        return SessionRows(
+            task=_task_record(row), settings=LiveSettings.model_validate(task["settings"]), settings_rev=task["settings_rev"],
+            settings_applied_rev=latest["settings_applied_rev"] if latest is not None else -1, live_attempt=live_attempt,
+            running_turn=running, requests=tuple(_request_row(r) for r in requests),
+            answers=tuple(_answer_row(a) for a in answers), steers=tuple(_steer_row(r) for r in steers),
+            runs=tuple(_run_row(r) for r in runs),
+            driver=DriverLease(lease["actor"], lease["lease_until"]) if lease else None, high_water=high_water,
+        )
+
+    async def count_events(self, task_id: str, after_id: int, upto_id: int) -> int:
+        return await self.pool.fetchval(
+            "SELECT count(*) FROM event WHERE task_id = $1 AND id > $2 AND id <= $3", task_id, after_id, upto_id
         )
 
     async def create_ticket(self, task_id: str, tenant_id: str, actor: str, mode: str, takeover: bool) -> str:

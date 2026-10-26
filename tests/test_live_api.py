@@ -3,6 +3,7 @@ client socket and commands on the public API. A small fake runner (live_kit.Link
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from contextlib import asynccontextmanager
 
@@ -33,9 +34,10 @@ from test_api import (  # noqa: F401 - fixtures
 
 from aidlc.contracts import LINK_GONE, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
 from aidlc.dispatch import live
-from aidlc.dispatch.api import Deps, Hub, build_ingest_app
+from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.domain import CloseReason, Outcome, OutcomeKind
 from aidlc.dispatch.store import ApiStore
+from aidlc.live_protocol import PROTOCOL
 
 pytest_plugins = ["test_cp_pg"]
 
@@ -426,3 +428,221 @@ async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, g
         same = await command(api, task["id"], {"kind": "configure", "mode": "plan"})
         assert same.status_code == 202
     assert await admin.fetchval("SELECT settings_rev FROM task") == 1, "configuring what is already set changes nothing"
+
+
+# --------------------------------------------------------------------------- the session socket (aidlc.session.v1)
+
+
+@asynccontextmanager
+async def both_served(api_pool, gateway, database):
+    """Ingest and the public API on real sockets, sharing one LISTENing hub, like one dispatch-api replica."""
+    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
+    async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as ingest_url, \
+            serving(build_public_app(deps)) as public_url:
+        yield deps, ingest_url, public_url
+
+
+class Client:
+    """A session-protocol client: one socket on one task."""
+
+    def __init__(self, ws) -> None:
+        self.ws = ws
+
+    @classmethod
+    async def open(cls, url: str, *, headers: dict[str, str] | None = None, ticket: str | None = None,
+                   subprotocols: tuple[str, ...] = (PROTOCOL,)) -> Client:
+        ws = await websockets.connect(url, additional_headers=headers or {}, subprotocols=list(subprotocols) or None,
+                                      open_timeout=5)
+        client = cls(ws)
+        if ticket is not None:
+            await client.send({"type": "auth", "ticket": ticket})
+        return client
+
+    async def send(self, frame: dict) -> None:
+        await self.ws.send(json.dumps(frame))
+
+    async def frame(self, timeout: float = 5.0) -> dict:
+        return json.loads(await asyncio.wait_for(self.ws.recv(), timeout))
+
+    async def until(self, type_: str, timeout: float = 5.0) -> tuple[dict, list[dict]]:
+        """The next frame of `type_`, and every frame before it."""
+        seen = []
+        while (f := await self.frame(timeout))["type"] != type_:
+            seen.append(f)
+        return f, seen
+
+    async def subscribe(self, after: int | None = None) -> tuple[dict, list[dict], dict]:
+        """snapshot, the replayed events, synced."""
+        await self.send({"type": "subscribe", "after": after, "client_id": "tab-1"})
+        snapshot = await self.frame()
+        assert snapshot["type"] == "snapshot", snapshot
+        synced, between = await self.until("synced")
+        return snapshot["snapshot"], between, synced
+
+    async def command(self, cmd: dict, command_id: str) -> dict:
+        await self.send({"type": "command", "id": command_id, "cmd": cmd})
+        receipt, _ = await self.until("receipt")
+        return receipt
+
+    async def closed(self, timeout: float = 5.0) -> int:
+        with contextlib.suppress(websockets.ConnectionClosed):
+            while True:
+                await asyncio.wait_for(self.ws.recv(), timeout)
+        return self.ws.close_code
+
+    async def close(self) -> None:
+        await self.ws.close()
+
+
+def live_url(public_url: str, task_id: str) -> str:
+    return f"{public_url}/v1/tasks/{task_id}/live"
+
+
+async def test_a_ticket_is_minted_for_a_reader_and_works_once(api_pool, gateway, database, api):
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+        minted = await api.post(f"/v1/tasks/{task['id']}/live", json={"client_id": "tab-1"}, headers={**ACME, **ANA})
+        assert minted.status_code == 201
+        body = minted.json()
+        assert body["url"] == f"ws://api/v1/tasks/{task['id']}/live" and body["expires_in_s"] == 60
+        first = await Client.open(live_url(public, task["id"]), ticket=body["ticket"])
+        snapshot, _, _ = await first.subscribe()
+        assert snapshot["driver"] == {"actor": None, "until": None, "you": "watcher"}
+        await first.close()
+        reused = await Client.open(live_url(public, task["id"]), ticket=body["ticket"])
+        assert await reused.closed() == 4401
+        other = await new_task(api, key="other")
+        ticket = (await api.post(f"/v1/tasks/{other['id']}/live", headers=ACME)).json()["ticket"]
+        elsewhere = await Client.open(live_url(public, task["id"]), ticket=ticket)
+        assert await elsewhere.closed() == 4401, "a ticket opens only its own task"
+        garbage = await Client.open(live_url(public, task["id"]), ticket="nope")
+        assert await garbage.closed() == 4401
+
+
+async def test_the_socket_needs_the_subprotocol_a_credential_and_the_tenants_task(api_pool, gateway, database, api):
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+        url = live_url(public, task["id"])
+        for offered in (("other.v1",), ()):
+            wrong = await Client.open(url, headers=ACME, subprotocols=offered)
+            assert await wrong.closed() == 4400
+        bad_token = await Client.open(url, headers={"Authorization": "Bearer nope"})
+        assert await bad_token.closed() == 4401
+        foreign = await Client.open(url, headers={"Authorization": "Bearer globex-token"})
+        assert await foreign.closed() == 4404
+        bearer = await Client.open(url, headers={**ACME, **ANA})
+        assert bearer.ws.subprotocol == PROTOCOL
+        snapshot, _, _ = await bearer.subscribe()
+        assert snapshot["task"]["id"] == task["id"]
+        await bearer.close()
+
+
+async def test_subscribe_gives_a_snapshot_replays_after_the_cursor_then_synced(api_pool, gateway, database, api, rec):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with both_served(api_pool, gateway, database) as (deps, ingest_url, public), \
+            linked(ingest_url, task["id"]) as runner:
+        await runner.directives()
+        await runner.events(event(0, "turn.started"), event(1, "agent.text", stream="m:1", offset=0, text="hel"),
+                            event(2, "request.opened", request_id="r-1", **PERMISSION))
+        client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        snapshot, replayed, synced = await client.subscribe()
+        assert [e["event"] for e in replayed] == ["turn.started", "agent.text", "request.opened"]
+        ids = [e["id"] for e in replayed]
+        assert synced == {"type": "synced", "high_water": ids[-1]} and snapshot["high_water"] == ids[-1]
+        assert (snapshot["attempt"], snapshot["running_turn"], snapshot["queued_turns"]) == (1, 1, [])
+        assert (snapshot["settings"], snapshot["settings_rev"], snapshot["settings_applied_rev"]) == (
+            {"mode": "ask", "model": None}, 0, -1)
+        assert snapshot["caps"]["steer"] is True and snapshot["task"]["needs"] == "answer"
+        [request] = snapshot["requests"]
+        assert (request["request_id"], request["fate"], [o["option_id"] for o in request["options"]]) == (
+            "r-1", "pending", ["ok1", "okA", "no1"])
+        await client.close()
+        resumed = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        _, replayed, _ = await resumed.subscribe(after=ids[0])
+        assert [e["id"] for e in replayed] == ids[1:]
+        await runner.events(event(3, "agent.text", stream="m:1", offset=3, text="lo", final=True))
+        live_event, _ = await resumed.until("event")
+        assert (live_event["event"], live_event["data"]["text"]) == ("agent.text", "lo")
+        await resumed.close()
+
+
+async def test_a_client_too_far_behind_gets_the_snapshot_and_lagged(api_pool, gateway, database, api, rec, monkeypatch):
+    monkeypatch.setattr(live, "REPLAY_MAX", 2)
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with both_served(api_pool, gateway, database) as (_, ingest_url, public), linked(ingest_url, task["id"]) as runner:
+        await runner.directives()
+        await runner.events(*(event(i, "agent.message", text=str(i)) for i in range(3)))
+        client = await Client.open(live_url(public, task["id"]), headers=ACME)
+        await client.send({"type": "subscribe", "after": None, "client_id": "tab-1"})
+        assert (await client.frame())["type"] == "snapshot"
+        assert (await client.frame())["code"] == "lagged"
+        synced = await client.frame()
+        assert synced["type"] == "synced" and synced["high_water"] > 0
+        await client.close()
+
+
+async def test_a_delta_reaches_a_subscribed_client_and_is_not_replayed(api_pool, gateway, database, api, rec):
+    task = await new_task(api)
+    await bound(rec, task["id"])
+    async with both_served(api_pool, gateway, database) as (_, ingest_url, public), linked(ingest_url, task["id"]) as runner:
+        await runner.directives()
+        client = await Client.open(live_url(public, task["id"]), headers=ACME)
+        await client.subscribe()
+        await runner.send(Delta(turn_no=1, stream="m:1", kind="text", offset=0, text="I'll add"))
+        delta, _ = await client.until("delta")
+        assert delta == {"type": "delta", "attempt": 1, "turn_no": 1, "stream": "m:1", "kind": "text", "offset": 0,
+                         "text": "I'll add"}
+        await client.close()
+        again = await Client.open(live_url(public, task["id"]), headers=ACME)
+        _, replayed, _ = await again.subscribe()
+        assert replayed == []
+        await again.close()
+
+
+async def test_commands_over_the_socket_are_receipted_once_and_need_a_subscription(api_pool, gateway, database, api, admin):
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+        client = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        await client.send({"type": "command", "id": "c-0", "cmd": {"kind": "send", "text": "early"}})
+        assert (await client.frame())["code"] == "not_subscribed"
+        await client.send({"type": "ping"})
+        assert (await client.frame()) == {"type": "pong"}
+        await client.send({"type": "subscribe", "client_id": ""})
+        assert (await client.frame())["code"] == "bad_frame"
+        await client.subscribe()
+        first = await client.command({"kind": "send", "text": "add refunds"}, "c-1")
+        assert (first["ok"], first["turn_no"]) == (True, 2)
+        assert await client.command({"kind": "send", "text": "add refunds"}, "c-1") == first
+        assert await admin.fetchval("SELECT count(*) FROM turn WHERE task_id = $1", task["id"]) == 2
+        assert await admin.fetchval("SELECT client_id FROM live_command") == "tab-1"
+        await client.close()
+
+
+async def test_take_control_sends_a_control_frame_to_the_old_driver(api_pool, gateway, database, api):
+    task = await new_task(api)
+    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+        ana = await Client.open(live_url(public, task["id"]), headers={**ACME, **ANA})
+        ben = await Client.open(live_url(public, task["id"]), headers={**ACME, **BEN})
+        await ana.subscribe()
+        await ben.subscribe()
+        assert (await ana.command({"kind": "send", "text": "one"}, "a-1"))["ok"]
+        control, _ = await ana.until("control")
+        assert control["driver"]["actor"] == "ana" and control["driver"]["you"] == "driver"
+        assert (await ben.command({"kind": "send", "text": "two"}, "b-1"))["error"] == "not_driver"
+        assert (await ben.command({"kind": "take_control"}, "b-2"))["ok"]
+        control, _ = await ana.until("control")
+        assert control["driver"]["actor"] == "ben" and control["driver"]["you"] == "watcher"
+        await ana.close()
+        await ben.close()
+
+
+async def test_a_teammate_may_watch_a_subscription_task_but_not_drive_it(api_pool, gateway, database, api, admin):
+    task = await sub_task(api, admin)
+    async with both_served(api_pool, gateway, database) as (_, _ingest, public):
+        mate = await Client.open(live_url(public, task["id"]), headers={**ACME, **MATE})
+        snapshot, _, _ = await mate.subscribe()
+        assert snapshot["driver"]["you"] == "watcher"
+        assert (await mate.command({"kind": "send", "text": "x"}, "m-1"))["error"] == "not_owner"
+        await mate.close()

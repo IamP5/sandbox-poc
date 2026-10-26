@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import HTTPConnection
@@ -58,7 +58,7 @@ from aidlc.dispatch.domain import (
     derive_run_state,
     work_branch,
 )
-from aidlc.dispatch.live import serve_link
+from aidlc.dispatch.live import serve_client, serve_link
 from aidlc.dispatch.store import (
     ApiStore,
     AttemptGone,
@@ -72,12 +72,25 @@ from aidlc.dispatch.store import (
     listen_forever,
 )
 from aidlc.grant import AttemptGrant, GrantError, verify
-from aidlc.live_protocol import DENIAL_STATUS, Command, CommandFrame, Receipt, Send
+from aidlc.live_protocol import (
+    CLOSE_BAD_CREDENTIAL,
+    CLOSE_BAD_FRAME,
+    CLOSE_FORBIDDEN,
+    CLOSE_UNKNOWN_TASK,
+    DENIAL_STATUS,
+    PROTOCOL,
+    Auth,
+    Command,
+    CommandFrame,
+    Receipt,
+    Send,
+)
 from aidlc.seats import Refusal, SeatState, SeatStatus, TenantSubscription, refuse_deposit, refuse_start
 
 log = logging.getLogger(__name__)
 MAX_TASKS_PER_RUN = 100
 KEEPALIVE_S = 15.0
+AUTH_TIMEOUT_S = 10.0
 
 
 # --------------------------------------------------------------------------- wire models
@@ -319,10 +332,10 @@ class ActorVerifier(Protocol):
     credential" is only as strong as this. Production must verify the end user's OIDC ID token here, which is an
     open question for a person (SUBSCRIPTIONS.md, open question 1); it is not built."""
 
-    def __call__(self, request: Request) -> Actor: ...
+    def __call__(self, request: HTTPConnection) -> Actor: ...
 
 
-def trust_actor_header(request: Request) -> Actor:
+def trust_actor_header(request: HTTPConnection) -> Actor:
     """kind and tests: trust the X-Actor and X-Actor-Admin headers the app sends. The tenant token proves the app,
     not the person. No X-Actor = the app itself, which can never use a subscription."""
     name = request.headers.get("x-actor", "")
@@ -425,7 +438,7 @@ def build_public_app(deps: Deps) -> FastAPI:
     async def api_error(_request: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse({"error": exc.code, "detail": exc.detail}, status_code=exc.status)
 
-    async def tenant_of(request: Request) -> Tenant:
+    async def tenant_of(request: HTTPConnection) -> Tenant:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise HTTPException(401, "bearer token required")
@@ -434,7 +447,7 @@ def build_public_app(deps: Deps) -> FastAPI:
             raise HTTPException(401, "unknown token")
         return tenant
 
-    async def caller(request: Request) -> tuple[Tenant, Actor]:
+    async def caller(request: HTTPConnection) -> tuple[Tenant, Actor]:
         return await tenant_of(request), deps.actor_verifier(request)
 
     def person(actor: Actor) -> Actor:
@@ -555,6 +568,51 @@ def build_public_app(deps: Deps) -> FastAPI:
     def refusal(receipt: Receipt) -> JSONResponse:
         return JSONResponse({"error": receipt.error, "detail": receipt.detail, "receipt": receipt.model_dump(mode="json")},
                             status_code=DENIAL_STATUS[receipt.error])
+
+    @app.post("/v1/tasks/{task_id}/live")
+    async def live_ticket(task_id: str, request: Request) -> JSONResponse:
+        """A single-use 60 s ticket for a browser's session socket: its first frame is {type: auth, ticket}."""
+        tenant, actor = await caller(request)
+        await authorized(tenant, task_id, actor, Act.READ)
+        ticket = await store.create_live_ticket(task_id, tenant.id, actor.id)
+        url = str(request.url.replace(scheme="wss" if request.url.scheme == "https" else "ws", query=""))
+        return JSONResponse({"url": url, "ticket": ticket, "expires_in_s": 60}, status_code=201)
+
+    @app.websocket("/v1/tasks/{task_id}/live")
+    async def live_socket(ws: WebSocket, task_id: str) -> None:
+        """aidlc.session.v1. Credentials on the upgrade (a tenant token, and the person as the ActorVerifier
+        says), or else a ticket as the first frame."""
+        if PROTOCOL not in ws.scope.get("subprotocols", []):
+            await ws.accept()
+            await ws.close(CLOSE_BAD_FRAME, f"offer the {PROTOCOL} subprotocol")
+            return
+        await ws.accept(subprotocol=PROTOCOL)
+        if ws.headers.get("authorization"):
+            try:
+                tenant, actor = await caller(ws)
+            except HTTPException as exc:
+                await ws.close(CLOSE_BAD_CREDENTIAL, str(exc.detail)[:120])
+                return
+            tenant_id = tenant.id
+        else:
+            try:
+                first = Auth.model_validate_json(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_S))
+            except (TimeoutError, ValueError, KeyError, WebSocketDisconnect):
+                await ws.close(CLOSE_BAD_CREDENTIAL, "send {type: auth, ticket} first")
+                return
+            redeemed = await store.redeem_live_ticket(first.ticket, task_id)
+            if redeemed is None:
+                await ws.close(CLOSE_BAD_CREDENTIAL, "invalid, expired or used ticket")
+                return
+            tenant_id, actor = redeemed[0], Actor(redeemed[1])
+        spec = await store.task_spec(tenant_id, task_id)
+        if spec is None:
+            await ws.close(CLOSE_UNKNOWN_TASK, "task not found")
+            return
+        if (denied := authorize(spec, actor, Act.READ)) is not None:
+            await ws.close(CLOSE_FORBIDDEN, denied.why[:120])
+            return
+        await serve_client(ws, store, deps.hub, tenant_id, task_id, actor, lambda t: task_view(t).model_dump(mode="json"))
 
     @app.post("/v1/tasks/{task_id}/commands")
     async def command(task_id: str, request: Request) -> JSONResponse:

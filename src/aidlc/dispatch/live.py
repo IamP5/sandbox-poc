@@ -1,4 +1,4 @@
-"""Live sessions on dispatch-api: the runner link on ingest :8081.
+"""Live sessions on dispatch-api: the runner link on ingest :8081, and the aidlc.session.v1 client socket on :8080.
 
 The runner dials one WebSocket per attempt (contracts.LINK_PATH) with its grant on the upgrade. Ingest answers
 401 or 403 for a bad grant and 410 when the attempt is not the task's live one, before accepting. Then:
@@ -12,12 +12,20 @@ projects into (domain.ingest_effects). A Delta is never stored: it rides NOTIFY 
 of every replica. A new link takes the attempt's next link_epoch; the older socket, on any replica, hears
 attempt_inbox, sees the epoch move on and closes LINK_SUPERSEDED. Every LINK_CHECK_S the link re-checks that the
 attempt is live (LINK_GONE otherwise) and writes the heartbeat.
+
+The client socket (live_protocol.py) subscribes to the Hub first, then sends a Snapshot as of high_water, the
+durable events after the client's cursor up to high_water (or Error lagged and none when that is more than
+REPLAY_MAX), and Synced. From then on: event frames on task_events, delta frames on task_live, state frames on
+task_status and task_changed, control frames on driver_lease, and a Receipt for every command, which goes through
+ApiStore.submit like POST /commands. While the socket is open its person's driver lease is renewed every
+LEASE_RENEW_S.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -35,9 +43,27 @@ from aidlc.contracts import (
     LinkState,
     RunnerFrame,
 )
-from aidlc.dispatch.domain import ingest_effects
-from aidlc.dispatch.store import ApiStore, AttemptGone, LinkSuperseded, UnknownTask
-from aidlc.live_protocol import CLOSE_BAD_FRAME
+from aidlc.dispatch.domain import Actor, DriverLease, ingest_effects, request_fate, steer_fate
+from aidlc.dispatch.store import ApiStore, AttemptGone, EventRecord, LinkSuperseded, SessionRows, TaskRecord, UnknownTask
+from aidlc.live_protocol import (
+    CLOSE_BAD_FRAME,
+    CLOSE_UNKNOWN_TASK,
+    ClientFrame,
+    CommandFrame,
+    ControlFrame,
+    DeltaFrame,
+    DriverView,
+    Error,
+    EventFrame,
+    Ping,
+    Pong,
+    RequestView,
+    SessionSnapshot,
+    SnapshotFrame,
+    StateFrame,
+    Subscribe,
+    Synced,
+)
 
 log = logging.getLogger(__name__)
 HELLO_TIMEOUT_S = 10.0
@@ -45,6 +71,8 @@ LINK_CHECK_S = 10.0
 HEARTBEAT_WRITE_S = 20.0  # runner_seen_at is written at most this often; decide calls a runner stale after 60 s
 MAX_EVENTS_PER_BATCH = 500
 NOTIFY_MAX_BYTES = 7000  # Postgres caps a NOTIFY payload at 8000 bytes, the prefix included
+REPLAY_MAX = 10_000  # durable events a subscribe replays; further behind, the client gets the snapshot and lagged
+LEASE_RENEW_S = 10.0
 
 _runner_frame: TypeAdapter[RunnerFrame] = TypeAdapter(RunnerFrame)
 
@@ -187,3 +215,153 @@ async def serve_link(ws: WebSocket, store: ApiStore, hub, task_id: str, attempt_
 async def _close(ws: WebSocket, code: int, reason: str) -> None:
     with contextlib.suppress(Exception):  # the peer may be gone already
         await ws.close(code, reason[:120])
+
+
+# --------------------------------------------------------------------------- the client socket (public :8080)
+
+_client_frame: TypeAdapter[ClientFrame] = TypeAdapter(ClientFrame)
+
+
+def driver_view(lease: DriverLease | None, actor: Actor, now: datetime) -> DriverView:
+    if lease is None or lease.until <= now:
+        return DriverView(actor=None, until=None, you="watcher")
+    return DriverView(actor=lease.actor, until=lease.until, you="driver" if lease.actor == actor.id else "watcher")
+
+
+def session_snapshot(rows: SessionRows, actor: Actor, view: Callable[[TaskRecord], dict], now: datetime) -> SessionSnapshot:
+    by_request = {a.request_id: a for a in rows.answers}
+    requests = tuple(
+        RequestView(request_id=r.request_id, attempt=r.attempt_no, kind=r.kind, turn_no=r.turn_no,
+                    tool_call_id=r.tool_call_id, title=r.title, options=r.options, question_schema=r.question_schema,
+                    opened_at=r.opened_at, deadline=r.deadline,
+                    fate=request_fate(r, by_request.get(r.request_id), r.attempt_no == rows.live_attempt))
+        for r in rows.requests
+    )
+    return SessionSnapshot(
+        task=view(rows.task), attempt=rows.task.attempt_no, caps=rows.task.live_caps, settings=rows.settings,
+        settings_rev=rows.settings_rev, settings_applied_rev=rows.settings_applied_rev, running_turn=rows.running_turn,
+        queued_turns=tuple(t.turn_no for t in rows.task.turns if t.state == "pending"), requests=requests,
+        missed_steers=tuple(s.steer_id for s in rows.steers if steer_fate(s, rows.runs) == "missed"),
+        driver=driver_view(rows.driver, actor, now), high_water=rows.high_water,
+    )
+
+
+def event_frame(e: EventRecord) -> EventFrame:
+    return EventFrame(id=e.id, attempt=e.attempt_no, turn_no=e.turn_no, ts=e.ts, event=e.type, data=e.data)
+
+
+class _Client:
+    def __init__(self, ws: WebSocket, store: ApiStore, tenant_id: str, task_id: str, actor: Actor,
+                 view: Callable[[TaskRecord], dict]) -> None:
+        self.ws, self.store, self.tenant_id, self.task_id, self.actor, self.view = ws, store, tenant_id, task_id, actor, view
+        self.run_id = ""
+        self.cursor: int | None = None  # None until subscribed
+        self.client_id = ""
+
+    async def send(self, frame) -> None:
+        await self.ws.send_text(frame.model_dump_json())
+
+    async def subscribe(self, sub: Subscribe) -> None:
+        rows = await self.store.session_rows(self.tenant_id, self.task_id)
+        if rows is None:
+            raise UnknownTask(self.task_id)
+        self.run_id, self.client_id = rows.task.run_id, sub.client_id
+        await self.send(SnapshotFrame(snapshot=session_snapshot(rows, self.actor, self.view, datetime.now(UTC))))
+        cursor = sub.after or 0
+        if await self.store.count_events(self.task_id, cursor, rows.high_water) > REPLAY_MAX:
+            await self.send(Error(code="lagged", detail=f"more than {REPLAY_MAX} events behind; the snapshot stands in"))
+            cursor = rows.high_water
+        self.cursor = cursor
+        await self.events(upto=rows.high_water)
+        self.cursor = max(self.cursor, rows.high_water)
+        await self.send(Synced(high_water=self.cursor))
+
+    async def events(self, upto: int | None = None) -> None:
+        while batch := await self.store.events_after(self.run_id, self.cursor, self.task_id):
+            for e in batch:
+                if upto is not None and e.id > upto:
+                    return
+                await self.send(event_frame(e))
+                self.cursor = e.id
+
+    async def state(self) -> None:
+        task = await self.store.task(self.tenant_id, self.task_id)
+        if task is not None:
+            await self.send(StateFrame(task=self.view(task)))
+
+    async def control(self) -> None:
+        await self.send(ControlFrame(driver=driver_view(await self.store.driver(self.task_id), self.actor, datetime.now(UTC))))
+
+    async def note(self, channel: str, payload: str) -> None:
+        if self.cursor is None:
+            return
+        if channel == "*":
+            await self.events()
+            await self.state()
+            await self.control()
+        elif channel == "task_live":
+            task_id, attempt_no, body = payload.split(" ", 2)
+            if task_id == self.task_id:
+                delta = Delta.model_validate_json(body)
+                await self.send(DeltaFrame(attempt=int(attempt_no), **delta.model_dump(exclude={"type"})))
+        elif payload != self.task_id:
+            return
+        elif channel == "task_events":
+            await self.events()
+        elif channel in ("task_status", "task_changed"):
+            await self.state()
+        elif channel == "driver_lease":
+            await self.control()
+
+    async def frame(self, text: str | None) -> None:
+        try:
+            frame = _client_frame.validate_json(text or "")
+        except ValidationError as exc:
+            await self.send(Error(code="bad_frame", detail=str(exc)[:200]))
+            return
+        match frame:
+            case Ping():
+                await self.send(Pong())
+            case Subscribe():
+                await self.subscribe(frame)
+            case CommandFrame() if self.cursor is None:
+                await self.send(Error(code="not_subscribed", detail="subscribe before sending commands"))
+            case CommandFrame():
+                await self.send(await self.store.submit(self.tenant_id, self.task_id, self.actor, self.client_id, frame.id,
+                                                        frame.cmd, datetime.now(UTC)))
+            case _:
+                await self.send(Error(code="bad_frame", detail="already authenticated"))
+
+
+async def serve_client(ws: WebSocket, store: ApiStore, hub, tenant_id: str, task_id: str, actor: Actor,
+                       view: Callable[[TaskRecord], dict]) -> None:
+    """One person's socket on one task, already accepted and authorized to READ it."""
+    client = _Client(ws, store, tenant_id, task_id, actor, view)
+    loop = asyncio.get_running_loop()
+    renew_at = loop.time() + LEASE_RENEW_S
+    with hub.subscribe() as queue:
+        frames = asyncio.create_task(ws.receive())
+        notes = asyncio.create_task(queue.get())
+        try:
+            while True:
+                done, _ = await asyncio.wait({frames, notes}, timeout=max(0.0, renew_at - loop.time()),
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if notes in done:
+                    await client.note(*notes.result())
+                    notes = asyncio.create_task(queue.get())
+                if frames in done:
+                    message = frames.result()
+                    if message["type"] == "websocket.disconnect":
+                        return
+                    await client.frame(message.get("text"))
+                    frames = asyncio.create_task(ws.receive())
+                if loop.time() >= renew_at:
+                    await store.renew_driver(task_id, actor.id)
+                    renew_at = loop.time() + LEASE_RENEW_S
+        except UnknownTask:
+            await _close(ws, CLOSE_UNKNOWN_TASK, "task not found")
+        except WebSocketDisconnect:
+            return
+        finally:
+            frames.cancel()
+            notes.cancel()
