@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PACO · Orders service</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+	<span class="brand">PACO</span>
+	<span class="crumb">Initiatives / Commerce / <b>Orders service</b></span>
+	<span class="who" id="who"></span>
+</header>
+
+<div class="layout">
+	<aside class="spec">
+		<section>
+			<p class="eyebrow">Spec</p>
+			<h1>Orders service</h1>
+			<p class="muted">Repository <code>demo</code> · each task runs as its own agent session and lands on its own branch.</p>
+		</section>
+
+		<form id="run-form">
+			<fieldset class="tasks" id="tasks"></fieldset>
+
+			<fieldset class="choice">
+				<legend>Run with</legend>
+				<label><input type="radio" name="agent" value="claude-plan" checked> Claude Code on my Claude plan</label>
+				<label><input type="radio" name="agent" value="claude-company"> Claude Code on the company key</label>
+				<label><input type="radio" name="agent" value="stub-plan"> Rehearse with the stub agent on a fake plan</label>
+			</fieldset>
+
+			<button type="submit" class="primary" id="run">Run selected tasks</button>
+			<p class="error" id="run-error" hidden></p>
+		</form>
+	</aside>
+
+	<main class="sessions" id="sessions">
+		<p class="empty" id="empty">Pick tasks and run them. Each one opens here as a live session.</p>
+	</main>
+</div>
+
+<template id="card">
+	<article class="card">
+		<header>
+			<div>
+				<h2 class="title"></h2>
+				<p class="meta"></p>
+			</div>
+			<span class="chip"></span>
+		</header>
+		<section class="connect" hidden>
+			<h3>Connect Claude to this session</h3>
+			<p class="muted">The agent runs on your own Claude plan. You sign in on Anthropic's page, and the sign-in stays in
+				this task's sandbox. PACO never sees it.</p>
+			<ol class="steps">
+				<li class="step-open"><button type="button" class="primary connect-start">Connect Claude</button></li>
+				<li class="step-link" hidden><a class="button primary link" target="_blank" rel="noopener">Sign in with Claude</a>
+					<span class="muted">Opens Anthropic's sign-in in a new tab. It shows you a code.</span></li>
+				<li class="step-code" hidden>
+					<form class="code-form">
+						<label>Paste the code <input class="code" autocomplete="off" spellcheck="false" required></label>
+						<button type="submit">Connect</button>
+					</form>
+				</li>
+			</ol>
+			<p class="connect-status muted"></p>
+			<details class="connect-log"><summary>Sandbox terminal output</summary><pre></pre></details>
+		</section>
+		<section class="transcript" aria-live="polite"></section>
+		<form class="composer" hidden>
+			<textarea rows="2" placeholder="Message the agent"></textarea>
+			<div class="actions">
+				<select class="mode" title="Permission mode"></select>
+				<button type="button" class="interrupt" hidden>Interrupt</button>
+				<button type="button" class="steer" hidden>Steer this turn</button>
+				<button type="submit" class="primary send">Send</button>
+				<button type="button" class="close-session">Close session</button>
+			</div>
+		</form>
+		<p class="notice"></p>
+	</article>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>

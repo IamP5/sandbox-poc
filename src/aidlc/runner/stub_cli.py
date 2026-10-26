@@ -218,6 +218,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# Where the PACO demo (scripts/paco_demo.py) serves the stub's sign-in page, on the person's own machine.
+STUB_OAUTH_URL = "http://localhost:8090/stub-oauth"
+
+
 def login_main(argv: list[str] | None = None) -> int:
     """`aidlc-stub-login [--enroll]` at the session terminal: the stub's stand-in for a vendor's own login.
 
@@ -229,8 +233,15 @@ def login_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="aidlc-stub-login")
     parser.add_argument("--enroll", action="store_true", help="the stored, enrolled profile instead of in-session")
     parser.add_argument("--account", default="stub-acct-FAKE", help="the account an enrolled sign-in names")
+    parser.add_argument("--oauth", action="store_true",
+                        help="print what `claude auth login --claudeai` prints, then read the pasted code as the token")
     args = parser.parse_args(argv)
-    if sys.stdin.isatty():
+    if args.oauth:
+        url = f"{os.environ.get('AIDLC_STUB_OAUTH_URL', STUB_OAUTH_URL)}?code=true&state={uuid.uuid4().hex}"
+        link = f"\x1b]8;;{url}\x07{url}\x1b]8;;\x07"  # an OSC 8 hyperlink, as Claude's CLI prints it
+        print(f"Opening browser to sign in\u2026\nIf the browser didn't open, visit: {link}", flush=True)
+        print("Paste code here if prompted > ", end="", flush=True)
+    elif sys.stdin.isatty():
         print("Paste a fake token: ", end="", file=sys.stderr, flush=True)
     token = sys.stdin.readline().strip()
     if not token:

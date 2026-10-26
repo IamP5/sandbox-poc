@@ -538,6 +538,15 @@ def stub_login(home: Path, token: str, *args: str) -> None:
                    check=True, capture_output=True, text=True)
 
 
+def test_the_stub_login_can_print_claudes_web_sign_in_and_take_the_pasted_code(tmp_path):
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "AIDLC_STUB_OAUTH_URL": "http://paco.test/stub-oauth"}
+    done = subprocess.run([sys.executable, "-m", "aidlc.runner.stub_cli", "login", "--oauth"], input="stub-code-1\n",
+                          env=env, check=True, capture_output=True, text=True)
+    assert "If the browser didn't open, visit: \x1b]8;;http://paco.test/stub-oauth?code=true&state=" in done.stdout
+    assert done.stdout.rstrip().endswith("Paste code here if prompted >"), "the prompt a page waits for"
+    assert json.loads((tmp_path / ".stub" / "credentials.json").read_text()) == {"token": "stub-code-1"}
+
+
 @pytest.fixture
 def opened(monkeypatch) -> list[str]:
     """Every credential path this process opens. The vendor CLI is a child process, so it is not counted."""

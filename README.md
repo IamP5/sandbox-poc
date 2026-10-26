@@ -203,6 +203,20 @@ echo sk-ant-oat-FAKE-1234 | aidlc-stub-login
 
 Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H "Authorization: Bearer $TOKEN" -H "X-Actor: alice"`.
 
+## Run spec tasks from a web page (PACO demo)
+
+`web/paco/` is a PACO-style page. You pick tasks from a spec, run them on your Claude plan or the company key, connect Claude per task, and drive each live session: streamed text, tool calls, permission prompts, and messages, steers and interrupts.
+
+```bash
+uv run python scripts/paco_demo.py
+```
+
+Open http://localhost:8090. The server forwards `/api/*` to dispatch-api with the demo token and `X-Actor: alice`, so neither reaches the browser. The page opens the live socket and the terminal itself, with single-use tickets.
+
+**Connect Claude** runs `claude auth login --claudeai` in the task's sandbox terminal and shows Anthropic's sign-in link. Paste the code Anthropic shows you, and the page types it into that CLI through the terminal relay. The code never reaches PACO's API, and the sign-in stays in the sandbox. Each task needs its own sign-in.
+
+On a plan, the tenant must have Claude switched on, and you must have consented to its disclosure (steps 1 and 2 above, with `claude_code`, and `"attest_anthropic_commercial_terms": true` in step 1's body). To rehearse without an account, pick "Rehearse with the stub agent on a fake plan". The stub prints the same sign-in shapes, and `/stub-oauth` on the demo server plays Anthropic's page.
+
 ## Agents and keys
 
 `agent.kind` accepts `stub`, `claude_code`, `copilot`, `codex` and `kiro`.
