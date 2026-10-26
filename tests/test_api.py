@@ -378,8 +378,10 @@ async def test_follow_up_turn_is_accepted_and_replays(api):
     assert first.status_code == 202
     assert first.json()["turn_no"] == 2
     assert [(t["turn_no"], t["actor"]) for t in first.json()["task"]["turns"]] == [(1, "app"), (2, "ana")]
-    replay = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t2"})
+    replay = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t2", "X-Actor": "ana"})
     assert replay.status_code == 202 and replay.json()["turn_no"] == 2
+    foreign = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t2"})
+    assert foreign.status_code == 409 and foreign.json()["error"] == "id_taken"
     assert len((await get_task(api, task["id"]))["turns"]) == 2
     third = await api.post(f"/v1/tasks/{task['id']}/turns", json=payload, headers={**ACME, "Idempotency-Key": "t3", "X-Actor": "ana"})
     assert third.json()["turn_no"] == 3
