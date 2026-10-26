@@ -37,6 +37,7 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    Every line reads `PASS`. The script checks these guardrails:
    - Pod Security and an admission policy reject privileged pods and pods without gVisor.
    - A sandbox reaches only DNS, git-server, the LLM gateway and ingest. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
+   - A sandbox cannot open the live client socket: not on the public API, not on its NodePort, and ingest has no such route.
    - Only the reconciler can reach the OpenSandbox server.
    - The Kiro pool gets out only through the allowlisting egress proxy.
    - Each subscription pool reaches only its own proxy port, and only that vendor's hosts through it. The anthropic pool cannot reach credential-broker, and no subscription pool but the shared Kiro pool can reach `llm-gateway`.
@@ -53,6 +54,7 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - A full interactive session: live events, a follow-up, a terminal with a viewer, takeover and audit, then close.
    - Interrupt, cancel, timeout, agent and infra failures, a reconciler crash, and a sandbox lost mid-turn.
    - The real Claude Code, Copilot and Codex CLIs in the sandbox, the Kiro opt-in gate, and KEDA scaling the gateway back to zero.
+   - Live sessions with the stub over the `aidlc.session.v1` socket (`live_*`): streaming deltas against the durable text, a permission prompt that survives a reconnect, a dispatch-api restart and a lost sandbox, interrupt, the kill-and-respawn of a stuck agent, a steer, plan mode, the driver lease and the terminal, a prompt that times out, batch on the same path, and a split secret that stays redacted. The run ends with `INFO  timing:` lines for the measured latencies.
    - Subscriptions with the stub profiles: enroll at the terminal, checkout and rotation through credential-broker, a limit and an expired sign-in that block and re-run, owner-only rules, the Claude-shaped sign-in that must reach nothing of ours, and revoke.
 
    The last line reads `all checks passed`. To run one scenario, name it: `uv run --with websockets python scripts/e2e.py interactive`.
