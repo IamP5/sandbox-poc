@@ -150,14 +150,15 @@ def _cli(name: str, ctx: SessionContext) -> str:
     return shutil.which(name, path=ctx.path) or name
 
 
-def _anthropic_gateway_env(ctx: SessionContext) -> dict[str, str]:
+def _stub_env(ctx: SessionContext) -> dict[str, str]:
     if ctx.subscription is not None:
         return {}
     return {"ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant}
 
 
 def _claude_env(ctx: SessionContext) -> dict[str, str]:
-    return {**_anthropic_gateway_env(ctx), "IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    return {"ANTHROPIC_BASE_URL": ctx.gateway, "ANTHROPIC_AUTH_TOKEN": ctx.grant,
+            "IS_SANDBOX": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "CLAUDE_AGENT_ACP_PROTOCOL": "v1", "CLAUDE_CODE_EXECUTABLE": _cli("claude", ctx),
             "ANTHROPIC_MODEL": ctx.inp.agent.resolved_model}
 
@@ -220,7 +221,7 @@ _CODEX_PLAN: dict[Mode, dict[str, str]] = {m: {"collaboration_mode": "plan" if m
 DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
     d.kind: d
     for d in (
-        _D(AgentKind.STUB, _stub_argv, _anthropic_gateway_env,
+        _D(AgentKind.STUB, _stub_argv, _stub_env,
            native_mode={"auto": "auto", "ask": "ask", "edits": "edits", "plan": "plan"}, verified=True),
         # claude-agent-acp 0.95.0: modes are the SDK's PermissionMode ids; models are its aliases (opus, sonnet).
         # --hide-claude-auth drops the claude.ai login method and refuses any session a subscription would pay.
