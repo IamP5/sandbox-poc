@@ -1,6 +1,6 @@
 # AIDLC cloud agents: interactive sessions on OpenSandbox
 
-Status: built and verified on the local kind cluster. The design came from an arena of two candidates, cross-judged by Fable ([arena-opensandbox/](arena-opensandbox/), [SYNTHESIS.md](arena-opensandbox/SYNTHESIS.md)). The earlier Job-based design and its arena are in git history and [arena/](arena/).
+Status: built and verified on the local kind cluster. The design came from an arena of two candidates, cross-judged by Fable ([arena-opensandbox/](arena-opensandbox/), [SYNTHESIS.md](arena-opensandbox/SYNTHESIS.md)). The earlier Job-based design and its arena are in git history and [arena/](arena/). Running agents on each developer's own vendor plan is a separate design, also built on kind: [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md).
 
 ## Problem
 
@@ -39,6 +39,8 @@ return {"ws": t["url"], "ticket": t["ticket"]}                     # browser sen
 await dispatch.post(f"/v1/tasks/{tid}/close")                        # graceful; cancel stays the hard stop
 ```
 
+`X-Actor` names the person behind a call. dispatch-api reads it through an `ActorVerifier` seam. On kind that seam trusts the header the app sends, and production must verify an OIDC subject instead ([SUBSCRIPTIONS.md](SUBSCRIPTIONS.md), open question 1). A call without `X-Actor` acts as the app itself.
+
 Batch is the same call with `interactive` left out. The fan-out caller still watches for `succeeded` and reads `result.head_sha`. The full surface is in [RUNTIME.md](RUNTIME.md).
 
 ## Shape
@@ -55,7 +57,9 @@ flowchart LR
   os -- "execd :44772" --> box["warm sandbox (gVisor)<br/>runner daemon + agent CLI"]
   box -- "long poll, events, reports (grant)" --> api
   box -- "LLM calls (grant)" --> gw["llm-gateway (KEDA 0..N)"]
-  box -. "Kiro only" .-> px["egress-proxy"]
+  box -. "vendor pools only, one port each" .-> px["egress-proxy"]
+  box -. "stored seats only (TLS)" .-> br["credential-broker :8083<br/>(KEK)"]
+  br --> pg
   rec -- "push aidlc/&lt;task&gt;" --> git["git-server"]
 ```
 
@@ -63,7 +67,7 @@ flowchart LR
 
 | Thing | What it is | Owner (only writer) |
 |---|---|---|
-| Task | the session a person starts, follows, steers and closes; owns `aidlc/<task_id>` | API: spec, cancel, close. Reconciler: phase |
+| Task | the session a person starts, follows, steers and closes; owns `aidlc/<task_id>`. Its `owner` is the verified actor who created it | API: spec, cancel, close, resume. Reconciler: phase |
 | Turn | one instruction. Turn 1 is the task's instruction. Run strictly in order, one at a time | API: the row. Reconciler: `published_sha` |
 | Turn run | a turn handed to an attempt's runner, then its report | ingest |
 | Attempt | one sandbox incarnation running one runner daemon. Retrying an infra failure is attempt n+1 | reconciler, except the heartbeat (ingest) |
@@ -120,14 +124,16 @@ A unique index allows at most one attempt without an outcome per task. Ingest an
 
 The gateway holds every provider key and lets a grant spend only through its own agent's wire API. Kiro is the explicit exception. It is off unless the tenant opts in (`allow_vendor_keys`) and the gateway holds a key. It runs in its own pool, whose only way out is a CONNECT-only proxy that allows Kiro's hosts on 443 and never sees the traffic. The residual risk is stated, not hidden: the agent, or a person at that sandbox's terminal, can read the key.
 
+An agent can also run on its owner's own plan (`agent.auth: "subscription"`). Then `AgentSpec.route` picks a pool per vendor from `contracts.EGRESS`: `aidlc-runner-anthropic`, `-openai`, `-github`, the shared `-vendor` for Kiro, and `-stub` for kind. Those pools have no route to `llm-gateway`, except the shared Kiro pool, and the gateway refuses subscription grants anyway. Stored credentials (Codex, Copilot, Kiro) come from `credential-broker`, the only process that can decrypt them. The anthropic pool has no route to it. Such a task obeys owner-only rules from `domain.authorize`: only the owner drives it or opens its terminal, and `dispatch-attach` checks again when it redeems a ticket. [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) has the design and what the build changed.
+
 ### Isolation layers
 
 | Layer | On kind (verified) | Prod |
 |---|---|---|
 | Runtime | gVisor from the Pool template. A ValidatingAdmissionPolicy rejects any pod in `aidlc-os-sandboxes` without it | Kata or Firecracker on KVM pools: change the Pool's `runtimeClassName` and the policy |
 | Pod | PSS `restricted`, uid 10001, drop ALL, RuntimeDefault seccomp, no SA token | same |
-| Network | Default deny. Egress to DNS, git, gateway and ingest. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
-| Credentials | Grant only, in the runner's start-command env, never in a CR or file. Provider keys only in the gateway | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
+| Network | Default deny. Egress to DNS, git and ingest, plus whatever the pool's `EGRESS` rule allows: `llm-gateway`, its own `egress-proxy` port, `credential-broker`. `python -m aidlc.egress_render` generates every pool's policy. Ingress only from OpenSandbox to execd and task-executor. The OpenSandbox server is reachable only from the reconciler and attach | same, plus OpenSandbox's egress sidecar or Cilium FQDN rules on Kata pools |
+| Credentials | Company mode: the grant only, in the runner's start-command env, never in a CR or file. Provider keys only in the gateway. Subscription mode: the grant as above, plus the owner's own vendor credential in a file under `HOME` or in the CLI child's env | same, plus OpenSandbox's ingress gateway with per-sandbox `secureAccess` tokens so attach needs no global key |
 
 ## Measured on this cluster
 

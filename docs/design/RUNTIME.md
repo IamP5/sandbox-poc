@@ -9,7 +9,7 @@ One table per process. Change a name here first, then in code and manifests. The
 | Control plane namespace | `aidlc-system` (PSS `restricted`) |
 | OpenSandbox namespace | `opensandbox-system` (server, controller; Helm release `opensandbox`) |
 | Sandbox namespace | `aidlc-os-sandboxes` (PSS `restricted`, default deny, gVisor required by admission policy) |
-| Pools | `aidlc-runner` (label `aidlc.io/egress=sandbox`), `aidlc-runner-vendor` (label `aidlc.io/egress=sandbox-vendor`) |
+| Pools | One per `EgressProfile`, rendered from `contracts.EGRESS` into `deploy/opensandbox/20-pools.yaml`: `aidlc-runner` (label `aidlc.io/egress=sandbox`), `aidlc-runner-vendor` (`sandbox-vendor`, Kiro in both modes), `aidlc-runner-anthropic` (`sandbox-anthropic`), `aidlc-runner-openai` (`sandbox-openai`), `aidlc-runner-github` (`sandbox-github`), `aidlc-runner-stub` (`sandbox-stub`) |
 | Sandbox metadata | `aidlc.io/attempt=t-<task_id>-a<n>` (`AttemptRef.name`), `aidlc.io/managed=true` |
 | RuntimeClass | `gvisor` in the Pool template |
 
@@ -17,8 +17,8 @@ One table per process. Change a name here first, then in code and manifests. The
 
 | Image | Built from | Entrypoints |
 |---|---|---|
-| `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, extras `server` | `python -m aidlc.dispatch.api`, `aidlc.dispatch.reconciler`, `aidlc.dispatch.attach`, `aidlc.gateway.app`, `aidlc.egress_proxy` |
-| `aidlc/agent-sandbox:dev` | `deploy/images/agent-sandbox.Dockerfile`, extras `runner` | the Pool image: `python -m aidlc.runner daemon` and `status`, plus `claude`, `copilot`, `codex`, `kiro-cli` |
+| `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, extras `server` | `python -m aidlc.dispatch.api`, `aidlc.dispatch.reconciler`, `aidlc.dispatch.attach`, `aidlc.gateway.app`, `aidlc.egress_proxy`, `aidlc.broker.app` |
+| `aidlc/agent-sandbox:dev` | `deploy/images/agent-sandbox.Dockerfile`, extras `runner` | the Pool image: `python -m aidlc.runner daemon` and `status`, plus `claude`, `copilot`, `codex`, `kiro-cli`, and `aidlc-stub-login` for the stub's sign-in at the terminal |
 | `aidlc/git-server:dev` | `deploy/images/git-server.Dockerfile` | serves `/repos/<name>.git` over smart HTTP |
 | `docker.io/opensandbox/*:release-1.1.1` | upstream | server, controller, execd, task-executor |
 
@@ -30,9 +30,10 @@ One table per process. Change a name here first, then in code and manifests. The
 | `dispatch-api` | 8081 ingest | sandboxes (grant auth) |
 | `dispatch-attach` (aidlc-system) | 8082 terminal WebSocket (NodePort 30082, host 8082) | browsers, with a ticket from dispatch-api |
 | `llm-gateway` (aidlc-system) | 8080 | sandboxes (grant auth); Anthropic Messages and OpenAI Responses |
-| `egress-proxy` (aidlc-system) | 3128 | the vendor pool only; CONNECT to allowlisted hosts on 443 |
+| `egress-proxy` (aidlc-system) | 3128 Kiro, 3129 anthropic, 3130 openai, 3131 github; the Service is rendered from `EGRESS` into `deploy/opensandbox/30-egress.yaml` | each vendor pool on its own port only; CONNECT on 443 to that port's allowlisted hosts |
+| `credential-broker` (aidlc-system) | 8083, TLS from the CA `up.sh` generates | runners in the pools whose `EGRESS` rule has `broker` (vendor, openai, github, stub), with the attempt grant. The browser posts a pasted key to `/v1/deposit`, through a port-forward on kind |
 | `git-server` (aidlc-system) | 8080 | sandboxes clone (read only); reconciler pushes (Basic auth `publisher:<GIT_PUSH_TOKEN>`) |
-| `postgres` (aidlc-system) | 5432 | api, reconciler, attach, KEDA |
+| `postgres` (aidlc-system) | 5432 | api, reconciler, attach, credential-broker, KEDA |
 | `opensandbox-server` (opensandbox-system) | 80, `/v1` | reconciler and attach only (NetworkPolicy `server-clients`) |
 | execd in each sandbox | 44772 | OpenSandbox server proxy only |
 | task-executor in each sandbox | 5758 | OpenSandbox controller only |
@@ -42,13 +43,15 @@ One table per process. Change a name here first, then in code and manifests. The
 | Secret (ns) | Keys | Mounted into |
 |---|---|---|
 | `grant-signing` (aidlc-system) | `grant-signing.pem` | reconciler only |
-| `grant-verify` (aidlc-system) | `grant-verify.pem` | api (ingest), llm-gateway |
-| `postgres-auth` (aidlc-system) | `superuser`, `api`, `reconciler`, `keda`, `attach`, `demo-token-sha256` | postgres, api, reconciler, attach, KEDA |
+| `grant-verify` (aidlc-system) | `grant-verify.pem` | api (ingest), llm-gateway, credential-broker |
+| `postgres-auth` (aidlc-system) | `superuser`, `api`, `reconciler`, `keda`, `attach`, `broker`, `demo-token-sha256` | postgres, api, reconciler, attach, credential-broker, KEDA |
+| `broker-kek` (aidlc-system) | `kek`, 32 random bytes | credential-broker only |
+| `broker-tls` (aidlc-system) | `tls.crt`, `tls.key`, `ca.crt` | credential-broker only |
 | `git-push` (aidlc-system) | `token` | git-server, reconciler |
 | `opensandbox-api-key` (aidlc-system and opensandbox-system) | `api-key` | reconciler, attach, OpenSandbox server |
 | `provider-keys` (aidlc-system), optional | `anthropic`, `openai`, `kiro` | llm-gateway only |
 
-Nothing is mounted into a sandbox. The grant reaches it only in the env of the runner's execd start command.
+No Secret is mounted into a sandbox. The grant reaches it only in the env of the runner's execd start command. The pools that reach the broker mount the ConfigMap `broker-ca` (aidlc-os-sandboxes) at `/etc/aidlc/broker/ca.crt`. It holds only the public CA certificate.
 
 ## Environment
 
@@ -59,6 +62,7 @@ Nothing is mounted into a sandbox. The grant reaches it only in the env of the r
 | `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
 | `GATEWAY_CAPABILITIES_FILE` | `/etc/gateway/capabilities.json`, from ConfigMap `gateway-capabilities` that `up.sh` writes (booleans only). The API answers 422 for an agent the gateway cannot serve. It is a file, not a probe, because KEDA scales the gateway to zero |
 | `ATTACH_URL` | `ws://localhost:8082/v1/terminal`, returned with each terminal ticket |
+| `BROKER_DEPOSIT_URL` | `https://localhost:8083/v1/deposit`, returned with each deposit ticket. On kind it needs `kubectl -n aidlc-system port-forward svc/credential-broker 8083` |
 
 ### dispatch-reconciler
 | Var | Example |
@@ -67,17 +71,27 @@ Nothing is mounted into a sandbox. The grant reaches it only in the env of the r
 | `GRANT_SIGNING_KEY_FILE` | `/etc/grant/grant-signing.pem` |
 | `OPENSANDBOX_URL` | `http://opensandbox-server.opensandbox-system/v1` |
 | `OPENSANDBOX_API_KEY_FILE` | `/etc/opensandbox/api-key` |
-| `GATEWAY_URL`, `INGEST_URL`, `GIT_URL`, `EGRESS_PROXY_URL` | passed to each runner |
+| `GATEWAY_URL`, `INGEST_URL`, `GIT_URL` | passed to each runner |
 | `GIT_PUSH_TOKEN` | from `git-push` |
 | `TICK_SECONDS` | `2` |
 
-The reconciler has no Kubernetes credential.
+The reconciler has no Kubernetes credential. The rest of a runner's env comes from `egress_render.runner_env(rule)` for the attempt's pool, the same function the pool template's shell env is rendered from: `EGRESS_PROXY_URL` for its own proxy port, and `BROKER_URL` and `BROKER_CA_FILE` only where the rule allows the broker. [RUNNER-PROTOCOL.md](RUNNER-PROTOCOL.md) lists the runner's env.
 
 ### dispatch-attach
 | Var | Example |
 |---|---|
 | `DATABASE_URL` | `postgresql://aidlc_attach:<pw>@postgres:5432/aidlc` |
 | `OPENSANDBOX_URL`, `OPENSANDBOX_API_KEY_FILE` | as for the reconciler |
+
+### credential-broker
+| Var | Example |
+|---|---|
+| `DATABASE_URL` | `postgresql://aidlc_broker:<pw>@postgres:5432/aidlc` |
+| `BROKER_KEK_FILE` | `/etc/broker-kek/kek` |
+| `GRANT_VERIFY_KEY_FILE` | `/etc/grant/grant-verify.pem` |
+| `BROKER_TLS_CERT`, `BROKER_TLS_KEY` | `/etc/broker-tls/tls.crt`, `/etc/broker-tls/tls.key`; unset = plain HTTP |
+| `BROKER_PORT` | `8083` |
+| `BROKER_CORS_ORIGINS` | comma-separated origins allowed to post a deposit from a browser; unset on kind |
 
 ### llm-gateway
 | Var | Example |
@@ -89,23 +103,50 @@ The reconciler has no Kubernetes credential.
 
 ## Public API (port 8080, `Authorization: Bearer <tenant token>`)
 
+`X-Actor: <person>` names the person behind a call, and `X-Actor-Admin: true` marks a tenant admin. Without `X-Actor` the caller is the app itself. A subscription task obeys owner-only rules (`domain.SUBSCRIPTION_RULES`): follow-up, interrupt, resume and every terminal act are the owner's alone, close and cancel are the owner's or an admin's, and reads are open to the tenant. Others get 403 `not_owner`.
+
 | Call | Returns |
 |---|---|
 | `POST /v1/runs` + `Idempotency-Key` | 201 run (200 on replay, 422 on a changed body or an unavailable agent) |
-| `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `state`, `turns`, `branch`, `terminal`, `caps`, `result` |
-| `POST /v1/tasks/{id}/turns` + `Idempotency-Key`, `{instruction, actor, interrupt}` | 202 `{turn_no, task}`; 409 for batch or closing tasks |
+| `GET /v1/runs/{id}`, `GET /v1/tasks/{id}` | views; a task carries `owner`, `state`, `turns`, `branch`, `terminal`, `caps`, `result`, `blocker` |
+| `POST /v1/tasks/{id}/turns` + `Idempotency-Key`, `{instruction, interrupt}` | 202 `{turn_no, task}`; 409 for batch or closing tasks; 422 for a body `actor` |
+| `POST /v1/tasks/{id}/resume` | 202; the owner re-runs a blocked turn now; 409 once the task is finished |
 | `POST /v1/tasks/{id}/close` | 202; graceful |
 | `POST /v1/tasks/{id}/cancel`, `POST /v1/runs/{id}/cancel` | 202; hard stop |
-| `POST /v1/tasks/{id}/terminal`, `{actor, mode: control or view, takeover}` | 201 `{url, ticket, expires_in_s}`; 409 without a live sandbox, 403 control for a view-only tenant |
+| `POST /v1/tasks/{id}/terminal`, `{mode: control or view, takeover}` | 201 `{url, ticket, expires_in_s}`; 409 without a live sandbox, 403 control for a view-only tenant |
 | `GET /v1/tasks/{id}/patch` | the newest cumulative patch |
 | `GET /v1/runs/{id}/events`, `GET /v1/tasks/{id}/events` | SSE: `state` snapshots, then runner events with `turn_no`; `Last-Event-ID` resumes |
+| `PUT /v1/admin/subscriptions/{agent}`, `{enabled, allow_batch, attest_anthropic_commercial_terms}` | 200; admin only. Enabling `claude_code` needs the attestation |
+| `GET /v1/subscriptions` | the actor's card per agent: connect method, whether the tenant enabled it, consent, seat state, generation, the last four characters of a pasted key. Never a value |
+| `GET /v1/subscriptions/{agent}/disclosure` | `{version, bullets, vendor_terms_url, stored, batch, max_live}` |
+| `PUT /v1/subscriptions/{agent}/consent`, `{version}` | 200; 409 `stale_disclosure` for an old version |
+| `POST /v1/subscriptions/{agent}/enroll` + `Idempotency-Key` | 201 task; a session with no repo and no turn where the owner runs the vendor's login (Codex, stub) |
+| `POST /v1/subscriptions/{agent}/deposit-ticket` | 201 `{url, ticket, expires_in_s: 300}`; the browser posts `{ticket, value}` to `url` (Copilot, Kiro) |
+| `DELETE /v1/subscriptions/{agent}[?owner=]` | 202 `{shredded, cancelled}`; shreds the sealed row and hard-cancels the owner's live tasks of that agent. An admin names any `owner` |
+| `GET /v1/subscriptions/{agent}/audit[?owner=]` | the seat's `credential_audit` rows, never values |
 
-Task states: `queued`, `starting`, `working`, `idle`, `closing`, then `succeeded`, `failed`, `timed_out`, `cancelled`.
+A subscription task the API refuses to start gets `{"error": code}`: 422 `subscription_needs_user`, 403 `subscription_disabled` or `batch_disabled`, 409 `consent_required`, `seat_not_connected` or `seat_expired`.
+
+Task states: `queued`, `starting`, `awaiting_credential`, `working`, `blocked`, `idle`, `closing`, then `succeeded`, `failed`, `timed_out`, `cancelled`. `awaiting_credential` and `blocked` occur only on a subscription.
 
 ## Terminal WebSocket (port 8082)
 
-First frame `{"type": "auth", "ticket": "<ticket>"}`. Then execd's PTY protocol unchanged: binary `0x01` stdout, `0x02` stderr, `0x03` replay (8-byte offset, then bytes) out; JSON `stdin`, `resize`, `signal` (or binary `0x00` stdin) in. Close codes: 4401 bad ticket, 4403 view only, 4404 no live sandbox, 4409 controlled by someone else (reason names them), 4410 evicted by a takeover.
+First frame `{"type": "auth", "ticket": "<ticket>"}`. Then execd's PTY protocol unchanged: binary `0x01` stdout, `0x02` stderr, `0x03` replay (8-byte offset, then bytes) out; JSON `stdin`, `resize`, `signal` (or binary `0x00` stdin) in. Close codes: 4401 bad ticket, 4403 view only or not allowed for this person (attach runs `authorize` again at redeem), 4404 no live sandbox, 4409 controlled by someone else (reason names them), 4410 evicted by a takeover.
 
 ## llm-gateway
 
-`POST /v1/messages` (and `/count_tokens`) and `POST /v1/responses`, with the grant as `x-api-key` or `Authorization: Bearer`. A grant may call only its agent's wire API. `GET /v1/vendor-credentials/kiro` returns the Kiro key to a grant with `agent=kiro` and `vendor_key=true`. `GET /healthz` returns `GatewayHealth`: `{"ok", "upstreams": {wire: bool}, "vendor_keys": {agent: bool}}`.
+`POST /v1/messages` (and `/count_tokens`) and `POST /v1/responses`, with the grant as `x-api-key` or `Authorization: Bearer`. A grant may call only its agent's wire API. `GET /v1/vendor-credentials/kiro` returns the Kiro key to a grant with `agent=kiro` and `vendor_key=true`. The gateway refuses every grant with `auth=subscription`, so a seat never spends a company key. `GET /healthz` returns `GatewayHealth`: `{"ok", "upstreams": {wire: bool}, "vendor_keys": {agent: bool}}`.
+
+## credential-broker (port 8083, TLS)
+
+The only process that can decrypt a stored seat credential. It never calls a vendor. The seat always comes from the grant or the deposit ticket, never from a parameter.
+
+| Call | Auth | Returns |
+|---|---|---|
+| `POST /v1/seat/checkout` | the attempt grant as `Authorization: Bearer` | `{generation, state, material}`; 409 `seat_busy`, `seat_not_connected`, `seat_expired` or `seat_revoked`; 410 `attempt_not_live` |
+| `POST /v1/seat/checkin`, `{base_generation, material}` | grant | `{generation}`; 409 `stale_generation` or `not_holder` |
+| `POST /v1/seat/expired`, `{generation}` | grant | `{generation, state}` |
+| `POST /v1/deposit`, `{ticket, value}` | the single-use deposit ticket | 201 `{agent, state, generation}`; 401 `invalid_ticket`, 410 `ticket_used` or `ticket_expired` |
+| `GET /healthz` | none | `{"ok": true}` |
+
+It refuses a grant for `claude_code`, or for any profile whose storage is not `sealed`, before it touches the database.

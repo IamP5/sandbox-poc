@@ -6,6 +6,7 @@ This PoC runs coding agents for the AIDLC app in isolated OpenSandbox sandboxes 
 - Names, ports, Secrets, env vars and the API: [docs/design/RUNTIME.md](docs/design/RUNTIME.md)
 - The sandbox's side of the protocol: [docs/design/RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md)
 - Research and spikes: [docs/research/](docs/research/). `08` covers the agent CLIs, and `09` covers OpenSandbox as measured on this cluster.
+- Agents on each developer's own vendor plan: [docs/design/SUBSCRIPTIONS.md](docs/design/SUBSCRIPTIONS.md)
 - The design arena and how the shape was picked: [docs/design/arena-opensandbox/](docs/design/arena-opensandbox/)
 - Decision log for the build: [decisions.tsv](decisions.tsv)
 
@@ -56,6 +57,14 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
 
    The last line reads `all checks passed`. To run one scenario, name it: `uv run --with websockets python scripts/e2e.py interactive`.
 
+   To run only the subscription checks, name their scenarios. They need no vendor account:
+
+   ```bash
+   uv run --with websockets python scripts/e2e.py broker_tls sub_enroll sub_work sub_in_session sub_revoke
+   ```
+
+   Each run uses a new person as the seat owner. `sub_work`, `sub_in_session` and `sub_revoke` run `sub_enroll` first when that person has no connected seat, so each one also runs alone.
+
 4. Run the unit tests. The Postgres-backed tests need a database on port 55432:
 
    ```bash
@@ -102,11 +111,53 @@ curl -s -X POST localhost:8080/v1/tasks/<task-id>/close -H "Authorization: Beare
 
 Leave out `interactive` for a batch task: it closes itself after turn 1 and publishes only if that turn succeeded.
 
+## Run a task on a subscription with the stub
+
+The stub has two subscription profiles. With `"auth": "subscription"` it is a stored, enrolled seat, like Codex. With `"stub_in_session": true` as well, it signs in at the terminal and stores nothing, like Claude. Every call names a person in `X-Actor`.
+
+1. Switch the stub on as a tenant admin:
+
+   ```bash
+   curl -s -X PUT localhost:8080/v1/admin/subscriptions/stub -H "Authorization: Bearer $TOKEN" -H "X-Actor: admin" -H "X-Actor-Admin: true" -H 'Content-Type: application/json' -d '{"enabled":true}'
+   ```
+
+2. Read the disclosure version, then accept it as the owner:
+
+   ```bash
+   curl -s localhost:8080/v1/subscriptions/stub/disclosure -H "Authorization: Bearer $TOKEN" -H "X-Actor: alice"
+   ```
+
+   ```bash
+   curl -s -X PUT localhost:8080/v1/subscriptions/stub/consent -H "Authorization: Bearer $TOKEN" -H "X-Actor: alice" -H 'Content-Type: application/json' -d '{"version":"<version>"}'
+   ```
+
+3. Start an enrollment. The response is a task that waits in `awaiting_credential`:
+
+   ```bash
+   curl -s -X POST localhost:8080/v1/subscriptions/stub/enroll -H "Authorization: Bearer $TOKEN" -H "X-Actor: alice" -H "Idempotency-Key: enroll-1"
+   ```
+
+4. Open that task's terminal as `alice`, as in the section above, and sign in with a fake token. The enrollment ends itself once credential-broker has sealed it:
+
+   ```bash
+   echo stub-rt-FAKE-1234 | aidlc-stub-login --enroll
+   ```
+
+5. Start work on the seat with `"agent": {"kind": "stub", "auth": "subscription"}` and `X-Actor: alice`. The markers `[stub:limit]`, `[stub:401]` and `[stub:rotate]` make the stub hit its plan's limit, refuse the sign-in, or rotate its credential.
+
+For the Claude-shaped profile, do steps 1 and 2, skip the enrollment, and start the task with `"agent": {"kind": "stub", "auth": "subscription", "stub_in_session": true}`. Turn 1 waits in `awaiting_credential` until you sign in at the task's terminal:
+
+```bash
+echo sk-ant-oat-FAKE-1234 | aidlc-stub-login
+```
+
+Revoke the seat with `curl -s -X DELETE localhost:8080/v1/subscriptions/stub -H "Authorization: Bearer $TOKEN" -H "X-Actor: alice"`.
+
 ## Agents and keys
 
 `agent.kind` accepts `stub`, `claude_code`, `copilot`, `codex` and `kiro`.
 
-- The **stub** is a fake CLI that prints Claude's event stream. It needs no key. Markers in the instruction pick its behaviour: `[stub:fail]`, `[stub:hang]`, `[stub:infra]`.
+- The **stub** is a fake CLI that prints Claude's event stream. It needs no key. Markers in the instruction pick its behaviour: `[stub:fail]`, `[stub:hang]`, `[stub:infra]`, and on a subscription `[stub:limit]`, `[stub:401]` and `[stub:rotate]`.
 - **Claude Code, Copilot and Codex** reach the model only through `llm-gateway`, using a per-attempt grant as their key. The gateway holds the provider keys. Copilot uses BYOK in offline mode, so no GitHub token is involved.
   - Without keys, on kind, the gateway answers with canned responses (`GATEWAY_CANNED_AVAILABLE=true`). The real CLIs still run end to end that way.
   - To use real models, export the keys before `up.sh`:
@@ -126,7 +177,10 @@ Leave out `interactive` for a batch task: it closes itself after turn 1 and publ
 | `src/aidlc/dispatch/` | `store.py`, `api.py` (public API and ingest), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
 | `src/aidlc/runner/` | The sandbox daemon, the subprocess driver, the agent adapters, and the stub CLI |
 | `src/aidlc/gateway/` | The LLM gateway: Anthropic Messages, OpenAI Responses, and vendor credentials |
-| `src/aidlc/egress_proxy.py` | The allowlisting CONNECT proxy for vendor-key agents |
+| `src/aidlc/egress_proxy.py` | The allowlisting CONNECT proxy, one listener per vendor pool |
+| `src/aidlc/egress_render.py` | Renders pools, their NetworkPolicies and the proxy Service from `EGRESS` |
+| `src/aidlc/seats.py` | Seat rules as pure functions: the start gate, checkout, check-in, expiry, deposit |
+| `src/aidlc/broker/` | credential-broker: sealing, the seat store, and its HTTP doors |
 | `db/schema.sql` | Tables, plus one Postgres role per writer |
 | `deploy/` | kind config, gVisor installer, Dockerfiles, OpenSandbox values and pools, manifests |
 | `scripts/` | `up.sh`, `check-isolation.sh`, `e2e.py`, and the OpenSandbox spikes |
