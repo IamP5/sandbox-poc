@@ -94,6 +94,12 @@ def test_a_verified_agent_streamed_text_and_asked_before_its_shell_ran(kind):
     assert result(record, "prompt_after_model") is not None
 
 
+def test_codex_offers_no_edits_mode_since_its_edit_preset_runs_commands_unasked():
+    from aidlc.contracts import AgentSpec
+    caps = AgentSpec(kind=AgentKind.CODEX).live_caps
+    assert caps is not None and "edits" not in caps.modes and {"auto", "ask", "plan"} <= caps.modes
+
+
 def test_only_kiro_is_unverified_and_its_turn_failed_on_the_fake_key():
     assert [k for k, d in DIALECTS.items() if not d.verified] == [AgentKind.KIRO]
     error = fixture(AgentKind.KIRO)["prompt"]["error"]

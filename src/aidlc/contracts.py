@@ -376,8 +376,8 @@ LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
                               reload=True, deny_reason="steer", subscription=False),
     # codex-acp 2.2.2. Its only reject option on an escalation or a file change is "cancel", which ends the turn, so
     # a deny reason has no turn left to reach; the runner reports that turn interrupted, naming the deny.
-    # questions and diffs are read from its source, not observed.
-    AgentKind.CODEX: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
+    # questions and diffs are read from its source, not observed. No edits: see its Dialect.
+    AgentKind.CODEX: _L(modes=frozenset({"auto", "ask", "plan"}), steer=True, model_switch=True, questions=True, diffs=True, usage=True,
                         reload=True, deny_reason="none", subscription=True),
     # deploy/images/copilot-acp over @github/copilot-sdk 1.0.26; `copilot --acp` auto-approves (#4537). A reject
     # carries the reason as the SDK's feedback, which reaches the model. No elicitation, no diffs, no session/load.

@@ -237,7 +237,7 @@ async def _kiro_prepare(ctx: SessionContext) -> dict[str, str]:
 
 _D = Dialect
 _CODEX_PLAN: dict[Mode, dict[str, str]] = {m: {"collaboration_mode": "plan" if m == "plan" else "default"}
-                                            for m in ("auto", "ask", "edits", "plan")}
+                                            for m in ("auto", "ask", "plan")}
 # Every mapping below except the stub's was observed against the pinned build: tests/fixtures/acp/<kind>.json,
 # captured by scripts/capture_acp.sh, and pinned by tests/test_dialects.py.
 DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
@@ -252,10 +252,12 @@ DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
            hide_auth_methods=("claude-ai-login",), verified=True),
         # codex-acp 2.2.2 over the image's codex: the mode is an approval and sandbox preset, and plan is the separate
         # collaboration_mode option. read-only runs read-only commands in Codex's own sandbox without asking.
+        # No edits: its only edit preset, workspace-write, also runs every shell command in that sandbox without
+        # asking, where every other vendor's edits asks before a command.
         # It titles every shell request "Run command", so a rule is keyed by rawInput.command; its file-change
         # requests were never captured, so they get no rule.
         _D(AgentKind.CODEX, lambda ctx: ["codex-acp"], _codex_env,
-           native_mode={"auto": "agent-full-access", "ask": "read-only", "edits": "workspace-write", "plan": "read-only"},
+           native_mode={"auto": "agent-full-access", "ask": "read-only", "plan": "read-only"},
            mode_via="config_option", mode_config_id="mode", mode_extras=_CODEX_PLAN, classify=classify_by(CODEX_INFRA),
            prepare=_codex_prepare, rule_key=command_key, verified=True),
         # Our shim over @github/copilot-sdk, not `copilot --acp` (#4537). It forwards every permission request, so
