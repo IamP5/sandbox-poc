@@ -15,7 +15,7 @@ import os
 import time
 from datetime import UTC, datetime
 
-from aidlc.contracts import GRANT_ENV, Credential
+from aidlc.contracts import GRANT_ENV, Credential, EgressRule
 from aidlc.dispatch.backend import BackendUnavailable, PoolBusy, SandboxBackend
 from aidlc.dispatch.domain import (
     Action,
@@ -42,6 +42,7 @@ from aidlc.dispatch.domain import (
 )
 from aidlc.dispatch.publisher import Publisher, PublishError
 from aidlc.dispatch.store import LoadedTask, ReconcilerStore, create_pool, listen_forever
+from aidlc.egress_render import SANDBOX_HOME, runner_env
 from aidlc.grant import AttemptGrant, sign
 
 log = logging.getLogger(__name__)
@@ -49,23 +50,22 @@ SANDBOX_TTL_SLACK_S = 300  # the provider's own expiry, a backstop behind decide
 
 
 class RunnerEnv:
-    """The env a runner daemon starts with. The grant is the only credential."""
+    """The env a runner daemon starts with. The grant is the only credential; the pool's proxy port and broker
+    reach come from EGRESS, the same table its NetworkPolicy is rendered from."""
 
-    def __init__(self, ingest_url: str, gateway_url: str, git_url: str, egress_proxy_url: str) -> None:
-        self.ingest_url, self.gateway_url, self.git_url, self.egress_proxy_url = ingest_url, gateway_url, git_url, egress_proxy_url
+    def __init__(self, ingest_url: str, gateway_url: str, git_url: str) -> None:
+        self.ingest_url, self.gateway_url, self.git_url = ingest_url, gateway_url, git_url
 
-    def for_attempt(self, grant: str, vendor_egress: bool) -> dict[str, str]:
-        env = {
+    def for_attempt(self, grant: str, rule: EgressRule) -> dict[str, str]:
+        return {
             GRANT_ENV: grant,
             "INGEST_URL": self.ingest_url,
             "GATEWAY_URL": self.gateway_url,
             "GIT_URL": self.git_url,
-            "HOME": "/workspace/home",
+            "HOME": SANDBOX_HOME,
             "WORKSPACE": "/workspace/repo",
+            **runner_env(rule),
         }
-        if vendor_egress:
-            env["EGRESS_PROXY_URL"] = self.egress_proxy_url
-        return env
 
 
 def snapshots(loaded: list[LoadedTask], observed: list[SandboxObservation]) -> list[TaskSnapshot]:
@@ -193,7 +193,7 @@ class Reconciler:
             vendor_key=route.credential is Credential.VENDOR_KEY, max_budget_usd=spec.agent.max_budget_usd,
             exp=int(time.time()) + grant_ttl_s(spec),
         )
-        env = self.runner_env.for_attempt(sign(grant, self.signing_key), vendor_egress=route.rule.proxy_port is not None)
+        env = self.runner_env.for_attempt(sign(grant, self.signing_key), route.rule)
         await self.backend.start_runner(sandbox_id, env)
         await self.store.set_runner_started(ref)
 
@@ -247,7 +247,7 @@ async def main() -> None:
         OpenSandboxBackend(OpenSandboxConfig.from_env()),
         Publisher(env["GIT_URL"], env["GIT_PUSH_TOKEN"]),
         signing_key,
-        RunnerEnv(env["INGEST_URL"], env["GATEWAY_URL"], env["GIT_URL"], env.get("EGRESS_PROXY_URL", "")),
+        RunnerEnv(env["INGEST_URL"], env["GATEWAY_URL"], env["GIT_URL"]),
     )
     wake = asyncio.Event()
     listener = asyncio.create_task(listen_forever(dsn, ["task_changed"], lambda _ch, _p: wake.set(), wake.set))

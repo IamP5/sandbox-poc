@@ -24,6 +24,15 @@ else
   pass "pod without runtimeClassName gvisor rejected by admission policy"
 fi
 
+# The gateway scales to zero when idle, and an absent gateway would make "unreachable" pass for the wrong reason:
+# hold one replica for the duration of the checks, with the company pool as the positive control.
+kubectl -n aidlc-system annotate scaledobject llm-gateway autoscaling.keda.sh/paused-replicas=1 --overwrite >/dev/null
+trap 'kubectl -n aidlc-system annotate scaledobject llm-gateway autoscaling.keda.sh/paused-replicas- >/dev/null 2>&1' EXIT
+for _ in $(seq 60); do
+  [[ $(kubectl -n aidlc-system get deploy llm-gateway -o jsonpath='{.status.readyReplicas}') == 1 ]] && break
+  sleep 2
+done
+
 # A warm pool pod is the target: its execd and task-executor must answer only OpenSandbox.
 target=$(kubectl -n $NS get pods -l sandbox.opensandbox.io/pool-name=aidlc-runner -o jsonpath='{.items[0].status.podIP}')
 [[ -n $target ]] && pass "a warm aidlc-runner pool pod exists ($target)" || bad "no warm aidlc-runner pool pod"
@@ -64,6 +73,8 @@ expect() { grep -qx "$1" <<<"$out" && pass "$2" || bad "$2 (got: $(grep "^${1%% 
 out=$(run_probe $NS net-probe '{aidlc.io/egress: sandbox}' gvisor "
 try git-server http://git-server.aidlc-system:8080/healthz
 try ingest http://dispatch-api.aidlc-system:8081/healthz
+try gateway http://llm-gateway.aidlc-system:8080/healthz
+port broker credential-broker.aidlc-system 8083
 try internet http://example.com
 try apiserver https://kubernetes.default.svc
 try dispatch-public http://dispatch-api.aidlc-system:8080/healthz
@@ -76,6 +87,8 @@ ls /var/run/secrets/kubernetes.io/serviceaccount 2>/dev/null && echo 'satoken pr
 dmesg 2>/dev/null | grep -q gVisor && echo 'kernel gvisor' || echo 'kernel host'")
 expect "git-server open" "sandbox can clone from git-server"
 expect "ingest open" "sandbox can reach ingest"
+expect "gateway open" "the company pool reaches llm-gateway (positive control for the subscription pools)"
+expect "broker closed" "the company pool cannot reach credential-broker"
 expect "internet closed" "sandbox cannot reach the internet"
 expect "apiserver closed" "sandbox cannot reach the kube-apiserver"
 expect "dispatch-public closed" "sandbox cannot reach the public dispatch API"
@@ -89,9 +102,11 @@ expect "kernel gvisor" "sandbox runs under gVisor"
 
 out=$(run_probe aidlc-system sys-probe '{app: probe}' "" "
 try opensandbox-server http://opensandbox-server.opensandbox-system/health
-port pool-execd $target 44772")
+port pool-execd $target 44772
+port broker credential-broker.aidlc-system 8083")
 expect "opensandbox-server closed" "an aidlc-system pod other than reconciler/attach cannot reach the OpenSandbox server"
 expect "pool-execd closed" "an aidlc-system pod cannot reach a sandbox's execd directly"
+expect "broker closed" "an aidlc-system pod cannot reach credential-broker"
 
 out=$(run_probe aidlc-system rec-probe '{app: dispatch-reconciler}' "" "
 try opensandbox-server http://opensandbox-server.opensandbox-system/health")
@@ -104,4 +119,37 @@ printf 'CONNECT cli.kiro.dev:443 HTTP/1.1\r\nHost: cli.kiro.dev\r\n\r\n' | nc -w
 expect "internet closed" "vendor pool cannot reach the internet directly"
 expect "proxy-denies other" "egress-proxy refuses hosts outside the Kiro allowlist"
 expect "proxy-allows kiro" "egress-proxy tunnels to an allowlisted Kiro host"
+
+# One pool per vendor, each rendered from EGRESS: its own proxy port only, the broker only where the credential is
+# stored, and no llm-gateway for a subscription pool (the Kiro pool keeps it: company Kiro fetches its key there).
+ports="3128 3129 3130 3131"
+# label own-port broker gateway allowed-host refused-host
+while read -r label own broker gateway allow refuse; do
+  script="try gateway http://llm-gateway.aidlc-system:8080/healthz
+port broker credential-broker.aidlc-system 8083
+try internet http://example.com"
+  for p in $ports; do script+=$'\n'"port p$p egress-proxy.aidlc-system $p"; done
+  if [[ $own != - ]]; then
+    script+=$'\n'"printf 'CONNECT $refuse:443 HTTP/1.1\r\nHost: $refuse\r\n\r\n' | nc -w 6 egress-proxy.aidlc-system $own | head -1 | grep -q ' 403 ' && echo 'refuse ok' || echo 'refuse broken'"
+    script+=$'\n'"printf 'CONNECT $allow:443 HTTP/1.1\r\nHost: $allow\r\n\r\n' | nc -w 6 egress-proxy.aidlc-system $own | head -1 | grep -q ' 200 ' && echo 'allow ok' || echo 'allow broken'"
+  fi
+  out=$(run_probe $NS "${label}-probe" "{aidlc.io/egress: $label}" gvisor "$script")
+  expect "gateway $gateway" "$label pool: llm-gateway $gateway"
+  expect "broker $broker" "$label pool: credential-broker $broker"
+  expect "internet closed" "$label pool: no direct internet"
+  for p in $ports; do
+    want=$([[ $p == "$own" ]] && echo open || echo closed)
+    expect "p$p $want" "$label pool: egress-proxy :$p $want"
+  done
+  if [[ $own != - ]]; then
+    expect "refuse ok" "$label pool: its proxy refuses CONNECT to $refuse"
+    expect "allow ok" "$label pool: its proxy tunnels to $allow"
+  fi
+done <<'POOLS'
+sandbox-vendor 3128 open open cli.kiro.dev api.anthropic.com
+sandbox-anthropic 3129 closed closed api.anthropic.com api.github.com
+sandbox-openai 3130 open closed chatgpt.com api.anthropic.com
+sandbox-github 3131 open closed api.github.com chatgpt.com
+sandbox-stub - open closed - -
+POOLS
 exit $fail

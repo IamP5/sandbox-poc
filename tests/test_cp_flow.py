@@ -229,7 +229,7 @@ async def world(api_pool, reconciler_pool, repo, tmp_path, clean):
     deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, health, poll_wait_s=0.05)
     backend = FakeOpenSandbox()
     reconciler = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(git_url, "unused"), PRIVATE,
-                            RunnerEnv("http://ingest", "http://gw", git_url, "http://proxy:3128"))
+                            RunnerEnv("http://ingest", "http://gw", git_url))
     api = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_public_app(deps)), base_url="http://api")
     ingest = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest")
     db = await asyncpg.connect(clean["admin"])
@@ -386,7 +386,7 @@ async def test_two_reconcilers_racing_bind_one_sandbox_and_reap_the_other(world,
     import asyncio
 
     second = Reconciler(ReconcilerStore(reconciler_pool), world.backend, Publisher(world.git_url, "unused"), PRIVATE,
-                        RunnerEnv("http://ingest", "http://gw", world.git_url, "http://proxy:3128"))
+                        RunnerEnv("http://ingest", "http://gw", world.git_url))
     [tid] = await world.post("orders")
     await world.reconciler.tick()  # inserts attempt 1
     real_ensure = world.backend.ensure

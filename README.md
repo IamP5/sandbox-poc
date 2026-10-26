@@ -23,7 +23,8 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - Creates the `agent-sandbox` cluster.
    - Installs KEDA 2.21.0, gVisor, and OpenSandbox 1.1.1 from its pinned Helm chart.
    - Builds and loads the images. The agent image carries all four CLIs.
-   - Generates Secrets into `.local/` and deploys the stack with two warm sandbox pools.
+   - Generates Secrets into `.local/`, including credential-broker's KEK and a TLS CA only this cluster trusts.
+   - Deploys the stack with one sandbox pool per egress profile. Pools, their NetworkPolicies and the proxy ports are rendered from `EGRESS` in `src/aidlc/contracts.py`. After changing `EGRESS` or `deploy/opensandbox/pool-template.yaml`, run `uv run python -m aidlc.egress_render`; `up.sh` refuses to deploy files that drifted.
    - Prints the API URL, the terminal URL, and the demo tenant token.
 
 2. Check the sandbox guardrails:
@@ -37,6 +38,7 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - A sandbox reaches only DNS, git-server, the LLM gateway and ingest. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
    - Only the reconciler can reach the OpenSandbox server.
    - The Kiro pool gets out only through the allowlisting egress proxy.
+   - Each subscription pool reaches only its own proxy port, and only that vendor's hosts through it. The anthropic pool cannot reach credential-broker, and no subscription pool but the shared Kiro pool can reach `llm-gateway`.
 
 3. Run the end-to-end suite:
 
@@ -50,6 +52,7 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - A full interactive session: live events, a follow-up, a terminal with a viewer, takeover and audit, then close.
    - Interrupt, cancel, timeout, agent and infra failures, a reconciler crash, and a sandbox lost mid-turn.
    - The real Claude Code, Copilot and Codex CLIs in the sandbox, the Kiro opt-in gate, and KEDA scaling the gateway back to zero.
+   - Subscriptions with the stub profiles: enroll at the terminal, checkout and rotation through credential-broker, a limit and an expired sign-in that block and re-run, owner-only rules, the Claude-shaped sign-in that must reach nothing of ours, and revoke.
 
    The last line reads `all checks passed`. To run one scenario, name it: `uv run --with websockets python scripts/e2e.py interactive`.
 

@@ -25,6 +25,8 @@ spec:
             - {name: GRANT_VERIFY_KEY_FILE, value: /etc/grant/grant-verify.pem}
             - {name: GATEWAY_CAPABILITIES_FILE, value: /etc/gateway/capabilities.json}
             - {name: ATTACH_URL, value: "ws://localhost:8082/v1/terminal"}
+            # Where the browser posts a pasted key. On kind: kubectl -n aidlc-system port-forward svc/credential-broker 8083
+            - {name: BROKER_DEPOSIT_URL, value: "https://localhost:8083/v1/deposit"}
           ports: [{containerPort: 8080, name: public}, {containerPort: 8081, name: ingest}]
           readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 3}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
@@ -75,7 +77,6 @@ spec:
             - {name: GATEWAY_URL, value: "http://llm-gateway.aidlc-system:8080"}
             - {name: INGEST_URL, value: "http://dispatch-api.aidlc-system:8081"}
             - {name: GIT_URL, value: "http://git-server.aidlc-system:8080"}
-            - {name: EGRESS_PROXY_URL, value: "http://egress-proxy.aidlc-system:3128"}
             - {name: GIT_PUSH_TOKEN, valueFrom: {secretKeyRef: {name: git-push, key: token}}}
             - {name: TICK_SECONDS, value: "2"}
             - {name: HOME, value: /tmp}
@@ -130,7 +131,8 @@ spec:
   selector: {app: dispatch-attach}
   ports: [{port: 8082, targetPort: 8082, nodePort: 30082}]
 ---
-# The only way out of the vendor pool: CONNECT to the hosts Kiro needs, TLS left untouched.
+# The only way out of a vendor pool: one listener per pool, CONNECT to that vendor's hosts only, TLS left untouched.
+# Its Service, with one port per listener, is rendered from EGRESS into deploy/opensandbox/30-egress.yaml.
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: egress-proxy, namespace: aidlc-system, labels: {app: egress-proxy}}
@@ -147,12 +149,6 @@ spec:
           image: aidlc/dispatch:dev
           imagePullPolicy: Never
           command: [python, -m, aidlc.egress_proxy]
-          ports: [{containerPort: 3128}]
           readinessProbe: {tcpSocket: {port: 3128}, periodSeconds: 5}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: {requests: {cpu: 20m, memory: 48Mi}, limits: {memory: 128Mi}}
----
-apiVersion: v1
-kind: Service
-metadata: {name: egress-proxy, namespace: aidlc-system}
-spec: {selector: {app: egress-proxy}, ports: [{port: 3128}]}

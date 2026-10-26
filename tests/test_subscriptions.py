@@ -32,7 +32,18 @@ from aidlc.contracts import (
 from aidlc.disclosures import DISCLOSURES
 from aidlc.dispatch.domain import Act, Actor, SeatKey, TaskSpec, authorize, authorize_seat
 from aidlc.egress_proxy import listeners
-from aidlc.egress_render import network_policy, pool_meta
+from aidlc.egress_render import (
+    BROKER_CA_DIR,
+    DEPLOY,
+    EGRESS_LABEL,
+    SANDBOX_HOME,
+    broker_clients,
+    network_policy,
+    pool_meta,
+    proxy_service,
+    render,
+    runner_env,
+)
 from aidlc.seats import (
     GrantFacts,
     Holder,
@@ -375,7 +386,56 @@ def test_subscription_pools_never_reach_the_gateway_except_the_shared_kiro_pool(
         assert EGRESS[profile.egress].gateway is (kind is AgentKind.KIRO)
 
 
-def test_the_gateway_only_policy_renders_as_deployed():
-    deployed = [d for d in yaml.safe_load_all((Path(__file__).parents[1] / "deploy/opensandbox/10-sandboxes.yaml").read_text())
-                if d and d.get("kind") == "NetworkPolicy" and d["metadata"]["name"] == "sandbox-egress"]
-    assert deployed == [network_policy(EgressProfile.GATEWAY_ONLY)]
+def test_deploy_files_match_egress():
+    """Fails when deploy/opensandbox drifts from EGRESS: re-render with `uv run python -m aidlc.egress_render`."""
+    assert {name: (DEPLOY / name).read_text() for name in render()} == render()
+
+
+def test_no_hand_written_manifest_defines_a_pool_or_a_pool_policy():
+    rendered = set(render())
+    hand_written = [p for d in (DEPLOY, DEPLOY.parents[0] / "k8s") for p in d.glob("*.yaml")
+                    if p.name not in rendered and p.name != "values.yaml" and p.name != "pool-template.yaml"]
+    for path in hand_written:
+        for doc in yaml.safe_load_all(path.read_text()):
+            if not doc:
+                continue
+            kinds = [d["kind"] for d in doc.get("items", [doc])]
+            assert "Pool" not in kinds, path
+            selector = doc.get("spec", {}).get("podSelector", {}).get("matchLabels", {})
+            assert EGRESS_LABEL not in selector, f"{path}: pool egress is rendered from EGRESS"
+
+
+@pytest.mark.parametrize("profile", list(EgressProfile))
+def test_each_pool_gives_the_shell_and_the_runner_the_same_proxy_and_broker(profile):
+    rule = EGRESS[profile]
+    pools = {d["metadata"]["name"]: d for d in yaml.safe_load_all(render()["20-pools.yaml"]) if d}
+    pod = pools[rule.pool]["spec"]["template"]
+    assert pod["metadata"]["labels"] == pool_meta(profile)["labels"]
+    env = {e["name"]: e.get("value") for e in pod["spec"]["containers"][0]["env"]}
+    assert env["HOME"] == SANDBOX_HOME and env["CLAUDE_CONFIG_DIR"] == f"{SANDBOX_HOME}/.claude"
+    assert env["CODEX_HOME"] == f"{SANDBOX_HOME}/.codex"
+    assert env.get("HTTPS_PROXY") == runner_env(rule).get("EGRESS_PROXY_URL")
+    assert (env.get("HTTPS_PROXY") or "").endswith(f":{rule.proxy_port}") or rule.proxy_port is None
+    mounts = {m["mountPath"] for m in pod["spec"]["containers"][0]["volumeMounts"]}
+    assert (BROKER_CA_DIR in mounts) is rule.broker
+    assert ("BROKER_URL" in runner_env(rule)) is rule.broker
+
+
+def test_only_the_broker_pools_may_reach_the_broker_and_the_proxy_serves_every_port():
+    allowed = broker_clients()["spec"]["ingress"][0]["from"][0]["podSelector"]["matchExpressions"][0]["values"]
+    assert set(allowed) == {p.value for p, r in EGRESS.items() if r.broker}
+    assert EgressProfile.ANTHROPIC.value not in allowed
+    assert [p["port"] for p in proxy_service()["spec"]["ports"]] == sorted(listeners())
+
+def test_the_reconciler_hands_each_runner_its_own_proxy_port_and_the_broker_only_where_stored():
+    from aidlc.dispatch.reconciler import RunnerEnv
+
+    env = RunnerEnv("http://ingest", "http://gw", "http://git").for_attempt
+    claude_like = env("g", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION, stub_in_session=True).route.rule)
+    assert claude_like["EGRESS_PROXY_URL"].endswith(":3129") and "BROKER_URL" not in claude_like
+    codex = env("g", AgentSpec(kind=AgentKind.CODEX, auth=AuthMode.SUBSCRIPTION).route.rule)
+    assert codex["EGRESS_PROXY_URL"].endswith(":3130") and codex["BROKER_URL"].startswith("https://credential-broker.")
+    stub = env("g", AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION).route.rule)
+    assert "EGRESS_PROXY_URL" not in stub and "BROKER_CA_FILE" in stub
+    company = env("g", AgentSpec(kind=AgentKind.CLAUDE_CODE).route.rule)
+    assert not {"EGRESS_PROXY_URL", "BROKER_URL"} & set(company)

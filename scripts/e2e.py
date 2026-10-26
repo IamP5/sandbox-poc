@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import statistics
 import subprocess
@@ -19,6 +20,8 @@ from pathlib import Path
 
 import httpx
 import websockets
+
+from aidlc.grant import AttemptGrant, sign
 
 ROOT = Path(__file__).resolve().parent.parent
 API = "http://localhost:8080"
@@ -233,6 +236,31 @@ def s_idempotency() -> None:
     check(v["state"] == "succeeded" and v["attempt"] == 1, "idempotency: the one task ran once and succeeded", (v["state"], v["attempt"]))
 
 
+async def ws_connect(url: str, ticket: str):
+    ws = await websockets.connect(url)
+    await ws.send(json.dumps({"type": "auth", "ticket": ticket}))
+    return ws
+
+
+async def read_until(ws, needle: str, timeout: float = 15) -> str:
+    buf = ""
+    async with asyncio.timeout(timeout):
+        async for frame in ws:
+            if isinstance(frame, bytes) and frame[:1] in (b"\x01", b"\x02", b"\x03"):
+                buf += (frame[9:] if frame[:1] == b"\x03" else frame[1:]).decode(errors="replace")
+            if needle in buf:
+                return buf
+    return buf
+
+
+async def close_code(ws, timeout: float = 10) -> int | None:
+    with contextlib.suppress(TimeoutError, websockets.ConnectionClosed):
+        async with asyncio.timeout(timeout):
+            async for _ in ws:
+                pass
+    return ws.close_code
+
+
 async def _terminal_checks(task_id: str, url: str) -> None:
 
     def ticket(mode: str, takeover: bool = False) -> str:
@@ -242,26 +270,7 @@ async def _terminal_checks(task_id: str, url: str) -> None:
         return r.json()["ticket"]
 
     async def connect(t: str):
-        ws = await websockets.connect(url)
-        await ws.send(json.dumps({"type": "auth", "ticket": t}))
-        return ws
-
-    async def read_until(ws, needle: str, timeout: float = 15) -> str:
-        buf = ""
-        async with asyncio.timeout(timeout):
-            async for frame in ws:
-                if isinstance(frame, bytes) and frame[:1] in (b"\x01", b"\x02", b"\x03"):
-                    buf += (frame[9:] if frame[:1] == b"\x03" else frame[1:]).decode(errors="replace")
-                if needle in buf:
-                    return buf
-        return buf
-
-    async def close_code(ws, timeout: float = 10) -> int | None:
-        with contextlib.suppress(TimeoutError, websockets.ConnectionClosed):
-            async with asyncio.timeout(timeout):
-                async for _ in ws:
-                    pass
-        return ws.close_code
+        return await ws_connect(url, t)
 
     ctl_ticket = ticket("control")
     ctl = await connect(ctl_ticket)
@@ -429,10 +438,295 @@ def s_gateway_idle() -> None:
     check(replicas() == 0, "keda: llm-gateway scaled back to 0 when no session is live")
 
 
+# --------------------------------------------------------------------------- subscriptions (the stub profiles)
+
+OWNER = f"dev-{uuid.uuid4().hex[:6]}"  # a fresh person per suite run, so the seat starts empty
+MATE = "teammate"
+CLAUDE_FAKE = "sk-ant-oat-FAKE-1234"  # the in-session (Claude-shaped) sign-in; must reach nothing of ours
+ENROLL_FAKE = "stub-rt-FAKE-1234"  # the enrolled (Codex-shaped) sign-in; stored only sealed
+
+
+def actor(who: str, admin: bool = False) -> dict:
+    return {**HEADERS, "X-Actor": who, **({"X-Actor-Admin": "true"} if admin else {})}
+
+
+def sub_task(key: str, instruction: str, in_session: bool = False, **limits) -> dict:
+    return {"key": key, "repo": {"name": "demo", "base_ref": "main"}, "instruction": instruction, "interactive": True,
+            "agent": {"kind": "stub", "auth": "subscription", "stub_sleep_s": 1, "stub_in_session": in_session},
+            "limits": {"idle_timeout_s": 600, **limits}}
+
+
+def post_sub(task_body: dict, who: str = OWNER) -> httpx.Response:
+    return httpx.post(f"{API}/v1/runs", headers={**actor(who), "Idempotency-Key": uuid.uuid4().hex},
+                      json={"labels": {"suite": "e2e"}, "tasks": [task_body]}, timeout=30)
+
+
+def seat_card(who: str = OWNER) -> dict:
+    cards = httpx.get(f"{API}/v1/subscriptions", headers=actor(who), timeout=10).json()["subscriptions"]
+    return next(c for c in cards if c["agent"] == "stub")
+
+
+def seat_audit(who: str = OWNER) -> list[dict]:
+    return httpx.get(f"{API}/v1/subscriptions/stub/audit", headers=actor(who), timeout=10).json()["audit"]
+
+
+def owner_turn(task_id: str, text: str, who: str = OWNER) -> httpx.Response:
+    return httpx.post(f"{API}/v1/tasks/{task_id}/turns", headers={**actor(who), "Idempotency-Key": uuid.uuid4().hex},
+                      json={"instruction": text}, timeout=10)
+
+
+def terminal_ticket(task_id: str, who: str = OWNER) -> httpx.Response:
+    return httpx.post(f"{API}/v1/tasks/{task_id}/terminal", headers=actor(who), json={"mode": "control"}, timeout=10)
+
+
+def at_terminal(task_id: str, line: str, marker: str, who: str = OWNER) -> str:
+    """Types one line in the session terminal as `who` and returns the output up to `marker`."""
+    async def go(url: str) -> str:
+        ws = await ws_connect(url, terminal_ticket(task_id, who).json()["ticket"])
+        try:
+            await ws.send(json.dumps({"type": "stdin", "data": line + "\n"}))
+            return await read_until(ws, marker, timeout=30)
+        finally:
+            await ws.close()
+
+    with attach_url() as url:
+        return asyncio.run(go(url))
+
+
+def ensure_stub_seat() -> None:
+    """A connected seat for the owner, for scenarios run on their own."""
+    if seat_card()["state"] != "connected":
+        s_sub_enroll()
+
+
+def s_sub_enroll() -> None:
+    """Admin enables the stub, the owner consents, enrolls at the terminal, and the seat is connected and sealed."""
+    off = httpx.put(f"{API}/v1/admin/subscriptions/stub", headers=actor(OWNER), json={"enabled": True}, timeout=10)
+    check(off.status_code == 403, "sub enroll: only a tenant admin switches a vendor on", off.status_code)
+    on = httpx.put(f"{API}/v1/admin/subscriptions/stub", headers=actor("admin", admin=True), json={"enabled": True}, timeout=10)
+    check(on.status_code == 200 and on.json()["enabled"], "sub enroll: admin enables the stub subscription", on.text[:200])
+    early = httpx.post(f"{API}/v1/subscriptions/stub/enroll", headers={**actor(OWNER), "Idempotency-Key": uuid.uuid4().hex},
+                       timeout=10)
+    check(early.status_code == 409 and early.json().get("error") == "consent_required",
+          "sub enroll: enrolling before consent is refused (409 consent_required)", (early.status_code, early.text[:120]))
+    version = httpx.get(f"{API}/v1/subscriptions/stub/disclosure", headers=actor(OWNER), timeout=10).json()["version"]
+    agreed = httpx.put(f"{API}/v1/subscriptions/stub/consent", headers=actor(OWNER), json={"version": version}, timeout=10)
+    check(agreed.status_code == 200 and agreed.json()["consented"], "sub enroll: owner consents to the disclosure", agreed.text[:200])
+    r = httpx.post(f"{API}/v1/subscriptions/stub/enroll", headers={**actor(OWNER), "Idempotency-Key": uuid.uuid4().hex}, timeout=10)
+    check(r.status_code == 201, "sub enroll: enrollment session created", r.text[:200])
+    tid = r.json()["id"]
+    v = wait_tasks([tid], 180, until=lambda t: t["state"] in {"awaiting_credential", *TERMINAL})[tid]
+    check(v["state"] == "awaiting_credential", "sub enroll: the session waits for the owner's sign-in", (v["state"], v["reason"]))
+    shell = at_terminal(tid, "echo home=$HOME claude=$CLAUDE_CONFIG_DIR codex=$CODEX_HOME proxy=${HTTPS_PROXY:-none}-$((6*7))",
+                        "-42")
+    check("home=/workspace/home claude=/workspace/home/.claude codex=/workspace/home/.codex proxy=none-42" in shell,
+          "sub enroll: the terminal shell has the runner's HOME and CLI dirs, and the stub pool has no proxy", shell[-160:])
+    out = at_terminal(tid, f"echo {ENROLL_FAKE} | aidlc-stub-login --enroll && echo enrolled-$((40+2))", "enrolled-42")
+    check("enrolled-42" in out, "sub enroll: aidlc-stub-login --enroll ran at the terminal", out[-160:])
+    v = wait_tasks([tid], 120)[tid]
+    check(v["state"] == "succeeded", "sub enroll: the enrollment ends itself once the broker sealed the capture", (v["state"], v["reason"]))
+    card = seat_card()
+    check(card["state"] == "connected" and card["generation"] >= 1, "sub enroll: GET /v1/subscriptions shows the seat connected",
+          (card["state"], card["generation"]))
+    check("enrolled" in [a["action"] for a in seat_audit()], "sub enroll: the broker audited the enrollment",
+          [a["action"] for a in seat_audit()])
+    sealed = psql(f"SELECT state, sealed IS NOT NULL FROM seat_credential WHERE owner = '{OWNER}' AND agent = 'stub'")
+    check(sealed == ["connected|t"], "sub enroll: the credential is stored sealed", sealed)
+
+
+def s_sub_work() -> None:
+    """A work session on the sealed stub: checkout, a rotation checked in, a limit waited out, a 401 signed in again."""
+    ensure_stub_seat()
+    gen0 = seat_card()["generation"]
+    r = post_sub(sub_task("sub-work", "[stub:rotate] write the module"))
+    check(r.status_code == 201, "sub work: POST /v1/runs on the owner's subscription -> 201", r.text[:200])
+    tid = r.json()["tasks"][0]["id"]
+    v = wait_tasks([tid], 180, until=lambda t: t["state"] in {"idle", *TERMINAL})[tid]
+    check(v["state"] == "idle" and v["turns"][0]["state"] == "succeeded", "sub work: turn 1 ran on the checked-out seat",
+          (v["state"], v["reason"], v["turns"]))
+    deadline = time.time() + 30
+    while time.time() < deadline and seat_card()["generation"] <= gen0:
+        time.sleep(1)
+    actions = [a["action"] for a in seat_audit()]
+    check("checked_out" in actions, "sub work: the broker audited the checkout", actions)
+    check(seat_card()["generation"] > gen0 and "checked_in" in actions,
+          "sub work: [stub:rotate] was checked in and the generation went up", (gen0, seat_card()["generation"], actions))
+
+    owner_only(tid)
+
+    owner_turn(tid, "[stub:limit] spend the plan")
+    v = wait_tasks([tid], 120, until=lambda t: len(t["turns"]) == 2 and t["turns"][1]["state"] in {"succeeded", "agent_failed", "infra"})[tid]
+    tries = psql(f"SELECT tries FROM turn_run WHERE task_id = '{tid}' AND turn_no = 2")
+    blocked = psql(f"SELECT count(*) FROM event WHERE task_id = '{tid}' AND type = 'turn.finished' AND data->>'status' = 'blocked'")
+    check(v["turns"][1]["state"] == "succeeded" and blocked != ["0"] and tries and int(tries[0]) >= 2,
+          "sub work: [stub:limit] blocked turn 2, which re-ran after resets_at and succeeded", (v["turns"][1], blocked, tries))
+    check(v["attempt"] == 1, "sub work: the limit cost no new attempt", v["attempt"])
+
+    owner_turn(tid, "[stub:401] the vendor refuses the sign-in")
+    v = wait_tasks([tid], 120, until=lambda t: (t.get("blocker") or {}).get("kind") == "credential_expired")[tid]
+    check((v.get("blocker") or {}).get("kind") == "credential_expired", "sub work: [stub:401] blocks turn 3 credential_expired",
+          (v["state"], v.get("blocker")))
+    deadline = time.time() + 30
+    while time.time() < deadline and seat_card()["state"] != "expired":
+        time.sleep(1)
+    check(seat_card()["state"] == "expired", "sub work: the seat shows expired", seat_card()["state"])
+    out = at_terminal(tid, "echo stub-rt-FAKE-5678 | aidlc-stub-login --enroll && echo again-$((40+2))", "again-42")
+    check("again-42" in out, "sub work: the owner signs in again at the session terminal", out[-120:])
+    deadline = time.time() + 60
+    while time.time() < deadline and seat_card()["state"] != "connected":
+        time.sleep(1)
+    check(seat_card()["state"] == "connected", "sub work: the new sign-in is checked in and the seat reconnects", seat_card()["state"])
+    resumed = httpx.post(f"{API}/v1/tasks/{tid}/resume", headers=actor(OWNER), timeout=10)
+    check(resumed.status_code == 202, "sub work: the owner's resume is accepted", (resumed.status_code, resumed.text[:120]))
+    v = wait_tasks([tid], 120, until=lambda t: len(t["turns"]) == 3 and t["turns"][2]["state"] in {"succeeded", "agent_failed", "infra"})[tid]
+    check(v["turns"][2]["state"] == "succeeded" and v["attempt"] == 1, "sub work: turn 3 re-ran after resume, same attempt",
+          (v["turns"][2], v["attempt"]))
+    httpx.post(f"{API}/v1/tasks/{tid}/close", headers=actor(OWNER), timeout=10)
+    v = wait_tasks([tid], 120)[tid]
+    check(v["state"] == "succeeded", "sub work: the owner closes the session", (v["state"], v["reason"]))
+
+
+def owner_only(tid: str) -> None:
+    """A teammate reads the task but cannot drive it, resume it or open its terminal; attach refuses a ticket in their name."""
+    check(httpx.get(f"{API}/v1/tasks/{tid}", headers=actor(MATE), timeout=10).status_code == 200,
+          "sub owner: a teammate may read the task")
+    turn = owner_turn(tid, "do something else", who=MATE)
+    check(turn.status_code == 403, "sub owner: a teammate's turn -> 403", (turn.status_code, turn.text[:120]))
+    resume = httpx.post(f"{API}/v1/tasks/{tid}/resume", headers=actor(MATE), timeout=10)
+    check(resume.status_code == 403, "sub owner: a teammate's resume -> 403", resume.status_code)
+    ticket = terminal_ticket(tid, who=MATE)
+    check(ticket.status_code == 403, "sub owner: a teammate's terminal ticket -> 403", ticket.status_code)
+    # A ticket naming the teammate, written past the API as a stolen or forged one would be: attach re-runs authorize.
+    planted = uuid.uuid4().hex
+    digest = hashlib.sha256(planted.encode()).hexdigest()
+    psql(f"INSERT INTO attach_ticket (ticket_sha256, task_id, tenant_id, actor, mode, expires_at) "
+         f"VALUES ('{digest}', '{tid}', 'demo', '{MATE}', 'control', now() + interval '60 seconds') RETURNING 1")
+
+    async def redeem(url: str) -> int | None:
+        return await close_code(await ws_connect(url, planted))
+
+    with attach_url() as url:
+        code = asyncio.run(redeem(url))
+    check(code == 4403, "sub owner: attach refuses at redeem a ticket naming a teammate (4403)", code)
+    denied = psql(f"SELECT count(*) FROM terminal_audit WHERE task_id = '{tid}' AND actor = '{MATE}' AND action = 'denied'")
+    check(denied != ["0"], "sub owner: the refused redeem is audited", denied)
+
+
+def s_sub_in_session() -> None:
+    """The Claude-shaped stub in the anthropic pool: it waits for the owner's terminal sign-in, which reaches nothing of ours."""
+    ensure_stub_seat()
+    r = post_sub(sub_task("sub-claude", "write the module", in_session=True))
+    check(r.status_code == 201, "sub in-session: POST /v1/runs -> 201", r.text[:200])
+    tid = r.json()["tasks"][0]["id"]
+    v = wait_tasks([tid], 180, until=lambda t: t["state"] in {"awaiting_credential", *TERMINAL})[tid]
+    check(v["state"] == "awaiting_credential" and v["turns"][0]["state"] == "pending",
+          "sub in-session: turn 1 waits awaiting_credential", (v["state"], v["turns"]))
+    time.sleep(5)
+    check(get_task(tid)["state"] == "awaiting_credential", "sub in-session: still waiting while nobody signs in")
+    probe = ("python3 -c \"import socket; socket.create_connection(('credential-broker.aidlc-system', 8083), 3)\" "
+             "2>/dev/null && echo broker-open-$((40+2)) || echo broker-closed-$((40+2)); echo proxy=$HTTPS_PROXY-$((7*7))")
+    shell = at_terminal(tid, probe, "-49")
+    check("broker-closed-42" in shell, "sub in-session: from inside its sandbox the broker is unreachable", shell[-200:])
+    check("proxy=http://egress-proxy.aidlc-system:3129-49" in shell, "sub in-session: it runs in the anthropic pool (proxy :3129)",
+          shell[-200:])
+    out = at_terminal(tid, f"echo {CLAUDE_FAKE} | aidlc-stub-login && echo signed-$((40+2))", "signed-42")
+    check("signed-42" in out, "sub in-session: the owner signs in at the terminal", out[-120:])
+    v = wait_tasks([tid], 120, until=lambda t: t["turns"][0]["state"] in {"succeeded", "agent_failed", "infra"})[tid]
+    check(v["turns"][0]["state"] == "succeeded", "sub in-session: the turn runs once the owner signed in", v["turns"])
+    httpx.post(f"{API}/v1/tasks/{tid}/close", headers=actor(OWNER), timeout=10)
+    v = wait_tasks([tid], 120)[tid]
+    check(v["state"] == "succeeded", "sub in-session: the session closes", (v["state"], v["reason"]))
+    leaks(tid)
+
+
+def leaks(tid: str) -> None:
+    """The fake sign-ins appear in no event, report, patch, log or database dump. The owner's id is the positive control."""
+    dump = kubectl("-n", "aidlc-system", "exec", "deploy/postgres", "--", "pg_dump", "-U", "postgres", "aidlc")
+    logs = ""
+    for app in ("dispatch-api", "dispatch-reconciler", "dispatch-attach", "credential-broker", "llm-gateway", "egress-proxy"):
+        with contextlib.suppress(subprocess.CalledProcessError):
+            logs += kubectl("-n", "aidlc-system", "logs", "-l", f"app={app}", "--tail=-1", "--prefix")
+    patch = httpx.get(f"{API}/v1/tasks/{tid}/patch", headers=HEADERS, timeout=10).text
+    events = "\n".join(psql(f"SELECT data::text FROM event WHERE task_id = '{tid}'"))
+    check(OWNER in dump and "credential-broker" in logs and events, "sub leaks: the dump, logs and events were read (positive control)")
+    for name, text in (("events", events), ("patch", patch), ("pg_dump", dump), ("kubectl logs", logs)):
+        check("sk-ant-oat-FAKE" not in text, f"sub leaks: sk-ant-oat-FAKE appears in no {name}")
+        check("stub-rt-FAKE" not in text, f"sub leaks: the enrolled stub-rt-FAKE appears in no {name}")
+    print(f"INFO  sub leaks: grep -c sk-ant-oat-FAKE  pg_dump={dump.count('sk-ant-oat-FAKE')} logs={logs.count('sk-ant-oat-FAKE')} "
+          f"events={events.count('sk-ant-oat-FAKE')} patch={patch.count('sk-ant-oat-FAKE')} "
+          f"(pg_dump {len(dump)} bytes, logs {len(logs)} bytes)")
+
+
+def s_sub_revoke() -> None:
+    """Revoking during a live session cancels it and shreds the sealed row; the next checkout is refused 409."""
+    ensure_stub_seat()
+    r = post_sub(sub_task("sub-revoke", "write the module"))
+    tid = r.json()["tasks"][0]["id"]
+    v = wait_tasks([tid], 180, until=lambda t: t["state"] in {"idle", *TERMINAL})[tid]
+    check(v["state"] == "idle", "sub revoke: a live session on the seat", (v["state"], v["reason"]))
+    gone = httpx.delete(f"{API}/v1/subscriptions/stub", headers=actor(OWNER), timeout=10)
+    check(gone.status_code == 202 and gone.json()["cancelled"] >= 1 and gone.json()["shredded"],
+          "sub revoke: DELETE /v1/subscriptions/stub shreds and cancels the live session", gone.text[:200])
+    v = wait_tasks([tid], 120)[tid]
+    check(v["state"] == "cancelled", "sub revoke: the live session ends cancelled", (v["state"], v["reason"]))
+    row = psql(f"SELECT state, sealed IS NULL, wrapped_dek IS NULL FROM seat_credential WHERE owner = '{OWNER}' AND agent = 'stub'")
+    check(row == ["revoked|t|t"], "sub revoke: the sealed row is shredded", row)
+    check(no_sandboxes([tid]), "sub revoke: its sandbox is deleted")
+    r = post_sub(sub_task("sub-after-revoke", "write the module"))
+    check(r.status_code == 409 and r.json().get("error") == "seat_not_connected",
+          "sub revoke: the next work session is refused at the API (409 seat_not_connected)", (r.status_code, r.text[:120]))
+    # The broker's own refusal: a work grant, signed with the cluster's grant key, for a live attempt on the revoked
+    # seat. The only live attempt a revoked seat can have is an enrollment (the API refuses work), so name that one.
+    e = httpx.post(f"{API}/v1/subscriptions/stub/enroll", headers={**actor(OWNER), "Idempotency-Key": uuid.uuid4().hex}, timeout=10)
+    eid = e.json()["id"]
+    wait_tasks([eid], 180, until=lambda t: t["state"] in {"awaiting_credential", *TERMINAL})
+    [bound] = psql(f"SELECT attempt_no || '|' || sandbox_id FROM attempt WHERE task_id = '{eid}' AND outcome IS NULL")
+    attempt_no, sandbox_id = bound.split("|")
+    grant = sign(AttemptGrant(task_id=eid, attempt_no=int(attempt_no), sandbox_id=sandbox_id, tenant="demo", owner=OWNER,
+                              agent="stub", auth="subscription", purpose="work", storage="sealed", max_budget_usd=5,
+                              exp=int(time.time()) + 300), (ROOT / ".local" / "grant-signing.pem").read_bytes())
+    with broker_url() as base:
+        out = httpx.post(f"{base}/v1/seat/checkout", headers={"Authorization": f"Bearer {grant}"},
+                         verify=str(ROOT / ".local" / "broker-ca.pem"), timeout=10)
+    check(out.status_code == 409 and out.json() == {"error": "seat_revoked"},
+          "sub revoke: the next checkout of the revoked seat is 409 seat_revoked at the broker", (out.status_code, out.text[:120]))
+    audited = [a for a in seat_audit() if a["task_id"] == eid and a["detail"].get("code") == "seat_revoked"]
+    check(bool(audited), "sub revoke: the refused checkout is audited denied", audited)
+    httpx.post(f"{API}/v1/tasks/{eid}/cancel", headers=actor(OWNER), timeout=10)
+    check(wait_tasks([eid], 60)[eid]["state"] == "cancelled", "sub revoke: the owner cancels the enrollment")
+
+
+@contextlib.contextmanager
+def broker_url():
+    """The browser's door to credential-broker on kind: a port-forward (production puts an ingress there)."""
+    pf = subprocess.Popen(["kubectl", "-n", "aidlc-system", "port-forward", "svc/credential-broker", "58184:8083"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            with contextlib.suppress(httpx.HTTPError, OSError):
+                httpx.get("https://localhost:58184/healthz", verify=False, timeout=1)
+                break
+            time.sleep(0.2)
+        yield "https://localhost:58184"
+    finally:
+        pf.terminate()
+
+
+def s_broker_tls() -> None:
+    """The browser's deposit door: credential-broker serves TLS from the CA up.sh made (on kind, via a port-forward)."""
+    ca = str(ROOT / ".local" / "broker-ca.pem")
+    with broker_url() as base:
+        ok = httpx.get(f"{base}/healthz", verify=ca, timeout=5)
+        check(ok.status_code == 200, "broker: serves TLS verified against the up.sh CA", ok.status_code)
+        bad = httpx.post(f"{base}/v1/deposit", verify=ca, json={"ticket": "nope", "value": "x"}, timeout=5)
+        check(bad.status_code == 401, "broker: an unknown deposit ticket -> 401", bad.status_code)
+
+
 SCENARIOS = {
     "fanout": s_fanout, "latency": s_latency, "idempotency": s_idempotency, "interactive": s_interactive,
     "interrupt": s_interrupt, "cancel": s_cancel, "timeout": s_timeout, "failures": s_failures, "crash": s_crash,
-    "lost": s_lost, "agents": s_agents, "kiro_gate": s_kiro_gate, "gateway_idle": s_gateway_idle,
+    "lost": s_lost, "agents": s_agents, "kiro_gate": s_kiro_gate, "broker_tls": s_broker_tls, "sub_enroll": s_sub_enroll,
+    "sub_work": s_sub_work, "sub_in_session": s_sub_in_session, "sub_revoke": s_sub_revoke, "gateway_idle": s_gateway_idle,
 }
 
 if __name__ == "__main__":
