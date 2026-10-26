@@ -77,6 +77,7 @@ from aidlc.contracts import (
     TurnBrief,
     TurnDirective,
     TurnReport,
+    paused,
 )
 from aidlc.live_protocol import (
     DenialCode,
@@ -1108,21 +1109,11 @@ def initial_settings(spec: TaskSpec) -> LiveSettings:
 
 
 def turn_deadline(run: TurnRunRow, requests: Iterable[PermissionRequestRow], turn_timeout_s: int, now: datetime) -> datetime:
-    """The run's soft deadline. Its clock stops while the agent waits on a person: each of the run's requests adds
-    its wait, an open one up to now, none past its own deadline (the runner denies it there), and none before the
-    run started (an earlier try of a blocked turn). Overlapping waits count once."""
-    spans = sorted(
-        (max(r.opened_at, run.started_at), min(t for t in (r.resolved_at or now, r.deadline) if t is not None))
-        for r in requests
-        if (r.attempt_no, r.turn_no) == (run.attempt_no, run.turn_no)
-    )
-    paused, until = timedelta(), run.started_at
-    for start, end in spans:
-        start = max(start, until)
-        if end > start:
-            paused += end - start
-            until = end
-    return run.started_at + timedelta(seconds=turn_timeout_s) + paused
+    """The run's soft deadline: its clock stops while the agent waits on a person (contracts.paused) on one of the
+    run's own requests."""
+    waits = [(r.opened_at, r.resolved_at, r.deadline) for r in requests
+             if (r.attempt_no, r.turn_no) == (run.attempt_no, run.turn_no)]
+    return run.started_at + timedelta(seconds=turn_timeout_s) + paused(waits, run.started_at, now)
 
 
 # --------------------------------------------------------------------------- read-side views
