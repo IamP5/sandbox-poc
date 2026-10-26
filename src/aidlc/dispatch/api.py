@@ -29,6 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import HTTPConnection
 
 from aidlc.contracts import (
+    LINK_PATH,
     SUBSCRIPTIONS,
     AgentKind,
     AgentSpec,
@@ -36,7 +37,6 @@ from aidlc.contracts import (
     Blocker,
     Connect,
     FinalReport,
-    LINK_PATH,
     GatewayHealth,
     LiveCaps,
     Purpose,
@@ -620,7 +620,10 @@ def build_public_app(deps: Deps) -> FastAPI:
         refusal's status with it."""
         tenant, actor = await caller(request)
         try:
-            frame = CommandFrame.model_validate({**(await request.json()), "type": "command"})
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("send {id, cmd}")
+            frame = CommandFrame.model_validate({**body, "type": "command"})
         except ValueError as exc:
             return _invalid(exc)
         receipt = await submit(tenant, task_id, actor, None, frame.id, frame.cmd)

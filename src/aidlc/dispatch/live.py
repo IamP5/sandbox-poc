@@ -107,9 +107,15 @@ class _Link:
         self.ws, self.store, self.task_id, self.attempt_no, self.epoch = ws, store, task_id, attempt_no, epoch
         self.current = hello.current
         self.sent: DirectiveSet | None = None
-        self.touched = asyncio.get_running_loop().time()
+        self.touched = self.checked = asyncio.get_running_loop().time()
+
+    def due(self) -> float:
+        """Seconds until the next liveness check, which a busy link must not postpone."""
+        return max(0.0, self.checked + LINK_CHECK_S - asyncio.get_running_loop().time())
 
     async def push(self, always: bool = False) -> None:
+        """Recompute the set, which also checks liveness and the epoch, and send it if it changed."""
+        self.checked = asyncio.get_running_loop().time()
         dset = await self.store.link_directives(self.task_id, self.attempt_no, self.epoch, self.current, datetime.now(UTC))
         if always or dset != self.sent:
             await self.ws.send_text(Directives(set=dset).model_dump_json())
@@ -174,10 +180,10 @@ async def serve_link(ws: WebSocket, store: ApiStore, hub, task_id: str, attempt_
             frames = asyncio.create_task(ws.receive())
             notes = asyncio.create_task(queue.get())
             while True:
-                done, _ = await asyncio.wait({frames, notes}, timeout=LINK_CHECK_S, return_when=asyncio.FIRST_COMPLETED)
-                recompute, always = not done, False
+                done, _ = await asyncio.wait({frames, notes}, timeout=link.due(), return_when=asyncio.FIRST_COMPLETED)
+                recompute, always = link.due() == 0, False
                 if notes in done:
-                    recompute = _wakes(notes.result(), task_id)
+                    recompute |= _wakes(notes.result(), task_id)
                     while not queue.empty():
                         recompute |= _wakes(queue.get_nowait(), task_id)
                     notes = asyncio.create_task(queue.get())

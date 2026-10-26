@@ -703,3 +703,20 @@ async def test_attach_reads_the_driver_lease(api, admin, attach_pool):
     await admin.execute("INSERT INTO driver_lease (task_id, actor, lease_until) VALUES ($1, 'ana', now() + interval '30 s')",
                         task["id"])
     assert (await store.driver_lease(task["id"])).actor == "ana"
+
+
+async def test_a_busy_link_still_notices_its_attempt_ended(link_url, api, rec, monkeypatch):
+    monkeypatch.setattr(live, "LINK_CHECK_S", 0.3)
+    task = await new_task(api)
+    ref = await bound(rec, task["id"])
+    async with linked(link_url, task["id"]) as runner:
+        await runner.directives()
+        await rec.finalize(ref, Outcome(kind=OutcomeKind.LOST))
+        sent = 0
+        with contextlib.suppress(websockets.ConnectionClosed):
+            while sent < 60:
+                await runner.send(Delta(turn_no=1, stream="m:1", kind="text", offset=sent, text="x"))
+                sent += 1
+                await asyncio.sleep(0.05)
+        assert sent < 60, "the link closed while deltas kept coming"
+        assert await runner.closed() == LINK_GONE
