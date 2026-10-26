@@ -160,3 +160,14 @@ def test_a_durable_chunk_wins_over_a_delta_parked_at_the_same_offset():
     t.apply(frame(type="synced", high_water=0))
     shown(t, event(1, "agent.text", stream="m:1", offset=0, text="ab"))
     assert shown(t, delta(5, "a draft"), event(3, "agent.text", stream="m:1", offset=5, text="the final")) == "… the final"
+
+
+def test_offsets_count_code_points_so_emoji_across_deltas_and_chunks_merge_once():
+    t = Transcript()
+    t.apply(snapshot(0))
+    t.apply(frame(type="synced", high_water=0))
+    out = shown(t, delta(0, "Ship it 🚀"), delta(9, " then 👋🏽"),
+                event(1, "agent.text", stream="m:1", offset=0, text="Ship it 🚀 then 👋"),
+                event(2, "agent.text", stream="m:1", offset=16, text="🏽 bye", final=True),
+                delta(21, "!"))
+    assert out == "Ship it 🚀 then 👋🏽 bye!"
