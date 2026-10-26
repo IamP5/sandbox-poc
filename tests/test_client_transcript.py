@@ -103,14 +103,14 @@ def test_history_marks_only_the_first_catch_up():
     t.apply(frame(type="synced", high_water=1))
     t.apply(snapshot(1))
     [caught_up] = t.apply(event(2, "agent.text", stream="m:1", offset=3, text=" new"))
-    assert (old.history, caught_up.history) == (True, False)
+    assert (old.first_catch_up, caught_up.first_catch_up) == (True, False)
 
 
 def test_a_request_resolved_before_the_snapshot_replays_as_history_not_a_prompt():
     t = Transcript()
     t.apply(snapshot(2))
     [opened] = t.apply(event(1, "request.opened", request_id="r-1", kind="permission", title="Write", options=OPTIONS))
-    assert (opened.pending, opened.history) == (False, True)
+    assert (opened.pending, opened.first_catch_up) == (False, True)
     assert t.pending == []
 
 

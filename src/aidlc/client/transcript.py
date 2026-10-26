@@ -53,33 +53,33 @@ class Text:
     kind: TextKind
     turn_no: int | None
     added: str
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class Tool:
     call: AgentToolCall
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class Plan:
     plan: AgentPlan
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class UserText:
     turn_no: int | None
     message: UserMessage
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class Prompt:
     request: RequestView
     pending: bool
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,13 +92,13 @@ class Choice:
 class PromptClosed:
     request_id: str
     resolved: RequestResolved | None
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class TurnStarted:
     turn_no: int
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,19 +107,19 @@ class TurnFinished:
     status: str
     reason: str
     files_changed: int
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class Settings:
     applied: SessionSettingsApplied
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
 class Notice:
     text: str
-    history: bool = False
+    first_catch_up: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,8 +159,8 @@ class Block:
     end: int = 0
     ahead: dict[int, str] = field(default_factory=dict)
 
-    def merge(self, offset: int, piece: str, jump: bool = False) -> str:
-        if offset > self.end and not jump:
+    def merge(self, offset: int, piece: str, holes_never_fill: bool = False) -> str:
+        if offset > self.end and not holes_never_fill:
             if len(piece) > len(self.ahead.get(offset, "")):
                 self.ahead[offset] = piece
             return ""
@@ -257,7 +257,7 @@ class Transcript:
         return []
 
     @property
-    def _history(self) -> bool:
+    def _in_first_catch_up(self) -> bool:
         return self._catching_up and not self.synced_once
 
     def _snapshot(self, snap: SessionSnapshot) -> list[Change]:
@@ -275,7 +275,7 @@ class Transcript:
         return out
 
     def _event(self, e: EventFrame) -> list[Change]:
-        h, data = self._history, e.data
+        h, data = self._in_first_catch_up, e.data
         try:
             match e.event:
                 case "agent.text" | "agent.thought":
@@ -337,12 +337,12 @@ class Transcript:
             self.requests.setdefault(opened.request_id, request)
             if self._catching_up:
                 return []
-        return [Prompt(request, pending, self._history)]
+        return [Prompt(request, pending, self._in_first_catch_up)]
 
-    def _text(self, stream: str, kind, turn_no: int | None, offset: int, piece: str, history: bool,
+    def _text(self, stream: str, kind, turn_no: int | None, offset: int, piece: str, first_catch_up: bool,
               durable: bool) -> list[Change]:
         block = self.blocks.get(stream)
         if block is None:
             block = self.blocks[stream] = Block(kind, turn_no)
-        added = block.merge(offset, piece, jump=durable or self._lagged)
-        return [Text(stream, kind, turn_no, added, history)] if added else []
+        added = block.merge(offset, piece, holes_never_fill=durable or self._lagged)
+        return [Text(stream, kind, turn_no, added, first_catch_up)] if added else []

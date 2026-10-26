@@ -332,7 +332,7 @@ class View:
                 reason = f" · {change.reason}" if change.reason and change.status != "succeeded" else ""
                 color = "32" if change.status == "succeeded" else "33"
                 return [s(f"── turn {change.turn_no} {change.status}{reason}", color)]
-            case Settings(history=False):
+            case Settings(first_catch_up=False):
                 a = change.applied
                 if a.applied:
                     return [s.dim(f"mode {a.settings.mode}" + (f" · model {a.settings.model}" if a.settings.model else ""))]

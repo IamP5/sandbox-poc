@@ -158,7 +158,7 @@ class Bridge:
         self.client: LiveClient | None = None
         self.session_id: str | None = None
         self.work: list[asyncio.Task] = []
-        self.history = False
+        self.replay_history = False
         self.synced = asyncio.Event()
         self.ready = asyncio.Event()
         self.failed: str | None = None
@@ -184,7 +184,7 @@ class Bridge:
                 return await self._new(params)
             case "session/load":
                 task_id = str(params.get("sessionId", ""))
-                await self._attach(task_id, history=True)
+                await self._attach(task_id, replay_history=True)
                 return Reply(self._session_info(with_id=False), then=self._opened)
             case "session/prompt":
                 return await self._prompt(params)
@@ -212,7 +212,7 @@ class Bridge:
         meta = (params.get("_meta") or {}).get("aidlc") or {}
         task_id = meta.get("task_id") or self.task_id
         if task_id:
-            await self._attach(str(task_id), history=False)
+            await self._attach(str(task_id), replay_history=False)
             return Reply(self._session_info(with_id=True), then=self._opened)
         if self.new_task is None:
             raise AcpError(INVALID_PARAMS, "name the task: `aidlc acp <task>`, or _meta.aidlc.task_id in session/new; "
@@ -255,16 +255,16 @@ class Bridge:
             raise AcpError(REFUSED, f"the server refused the new task ({r.status_code}): {r.text[:300]}")
         task_id = r.json()["tasks"][0]["id"]
         session_id = self.session_id
-        await self._attach(task_id, history=False)
+        await self._attach(task_id, replay_history=False)
         self.ready.set()
         self.session_id = session_id
         await self._say(f"Started AIDLC task {task_id}. `aidlc attach {task_id}` follows it in a terminal.\n\n")
         return 1
 
 
-    async def _attach(self, task_id: str, history: bool) -> None:
+    async def _attach(self, task_id: str, replay_history: bool) -> None:
         await self._detach()
-        self.task_id, self.session_id, self.history = task_id, task_id, history
+        self.task_id, self.session_id, self.replay_history = task_id, task_id, replay_history
         self.synced.clear()
         self.ready.clear()
         self.failed = None
@@ -301,7 +301,7 @@ class Bridge:
     async def _consume(self, client: LiveClient) -> None:
         while True:
             change = await client.events.get()
-            history = getattr(change, "history", False)
+            first_catch_up = getattr(change, "first_catch_up", False)
             if isinstance(change, Caught):
                 self.synced.set()
                 continue
@@ -315,7 +315,7 @@ class Bridge:
                 for future in self.waiters.values():
                     if not future.done():
                         future.set_result("end_turn")
-            if history and not self.history:
+            if first_catch_up and not self.replay_history:
                 continue
             for update in self._updates(change):
                 await self.peer.notify("session/update", {"sessionId": self.session_id, "update": update})
