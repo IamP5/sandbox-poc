@@ -38,7 +38,7 @@ STATUS = {
     "subscription_needs_user": 403,
     "attempt_not_live": 410, "ticket_used": 410, "ticket_expired": 410,
     "seat_busy": 409, "not_holder": 409, "stale_generation": 409, "not_rotating": 409,
-    "seat_not_connected": 409, "seat_expired": 409, "seat_revoked": 409,
+    "seat_not_connected": 409, "seat_expired": 409, "seat_revoked": 409, "identity_changed": 409,
     "bad_request": 422, "bad_material": 422, "not_pasted": 422,
     "unseal_failed": 500,
 }
@@ -82,11 +82,13 @@ async def _parse[M: BaseModel](request: Request, model: type[M]) -> M | None:
 
 
 def material_ok(agent: AgentKind, material: Material) -> bool:
-    """Boundary check before anything is sealed: exactly the profile's artifact keys, non-empty values, bounded size.
-    Whether the credential works is the vendor's business."""
-    keys = {a.key for a in SUBSCRIPTIONS[agent].artifacts}
+    """Boundary check before anything is sealed: exactly the profile's artifact keys, non-empty values, bounded size,
+    and an account where the profile reads one. Whether the credential works is the vendor's business."""
+    sub = SUBSCRIPTIONS[agent]
+    keys = {a.key for a in sub.artifacts}
     size = sum(len(k.encode()) + len(v.encode()) for k, v in material.items())
-    return set(material) == keys and all(material.values()) and size <= MAX_MATERIAL_BYTES
+    named = not any(a.identity for a in sub.artifacts) or sub.identity(material) is not None
+    return set(material) == keys and all(material.values()) and size <= MAX_MATERIAL_BYTES and named
 
 
 def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: bytes,
@@ -179,7 +181,13 @@ def build_broker_app(store: BrokerStore, keys: KeyProvider, grant_verify_key: by
             seat, sealed = await tx.lock_seat(g.key)
             if body is None or not material_ok(g.key.agent, body.material):
                 return await deny(tx, g, "checkin", "bad_request" if body is None else "bad_material", seat.generation)
-            step = checkin(g, seat, body.base_generation)
+            stored = None
+            if g.purpose is Purpose.WORK and sealed is not None:
+                current = await opened(tx, g, "checkin", seat, sealed)
+                if isinstance(current, JSONResponse):
+                    return current
+                stored = SUBSCRIPTIONS[g.key.agent].identity(current)
+            step = checkin(g, seat, body.base_generation, stored, SUBSCRIPTIONS[g.key.agent].identity(body.material))
             if step == "stale_generation" and await _replay(g, seat, sealed, body):
                 return _ok({"generation": seat.generation})
             if isinstance(step, str):

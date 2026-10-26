@@ -69,6 +69,7 @@ from aidlc.seats import GrantFacts, Seat, SeatEvent, SeatState, Step, checkin, c
 TASK = "01jbx3k9q2w8e5r7t6y4u1i0p9"
 T0 = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 OWNER = "u-17"
+OWNER_ACCOUNT = ("acct-FAKE-u-17", None, None)
 SUB = AgentSpec(kind=AgentKind.STUB, auth=AuthMode.SUBSCRIPTION)  # rotating, one live attempt per seat
 
 
@@ -539,7 +540,7 @@ class SeatWorld:
                 self.sign_in(r)  # the owner signs in at the enrollment's terminal
             return None
         if r.unsaved:
-            step = checkin(g, seat, r.base)
+            step = checkin(g, seat, r.base, OWNER_ACCOUNT, OWNER_ACCOUNT)  # every sign-in here is the owner's
             if isinstance(step, str):
                 return self.end(r)
             self.apply(r, g, step, r.token)

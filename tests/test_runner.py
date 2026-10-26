@@ -454,7 +454,8 @@ SUB = {"auth": "subscription"}
 IN_SESSION = {"auth": "subscription", "stub_in_session": True}
 RT = "stub-rt-FAKE-0123456789abcdef"
 AT = "stub-at-FAKE-fedcba9876543210"
-SEALED = {"file:.stub/auth.json": json.dumps({"auth_mode": "stub", "tokens": {"access_token": AT, "refresh_token": RT}})}
+SEALED = {"file:.stub/auth.json": json.dumps({"auth_mode": "stub", "tokens": {"access_token": AT, "refresh_token": RT,
+                                                                             "account_id": "stub-acct-FAKE"}})}
 
 
 def stub_login(home: Path, token: str, *args: str) -> None:
@@ -579,6 +580,8 @@ def test_sealed_seat_installs_rotates_blocks_and_expires(tmp_path, git_url, gate
     checkin = broker.calls[1][1]
     rotated = json.loads(checkin["material"]["file:.stub/auth.json"])["tokens"]["refresh_token"]
     assert checkin["base_generation"] == 3 and rotated != RT
+    stub = SUBSCRIPTIONS[AgentKind.STUB]
+    assert stub.identity(checkin["material"]) == stub.identity(SEALED), "a rotation signs in as the same account"
     assert broker.calls[2][1] == {"generation": 4}, "the generation the vendor refused, after the write-back"
     assert ing.turns[1].status == "succeeded"
     limit = ing.turns[2].blocker
@@ -591,9 +594,10 @@ def test_sealed_seat_installs_rotates_blocks_and_expires(tmp_path, git_url, gate
     assert not (tmp_path / "repo" / ".stub").exists()
 
 
-def test_watcher_stops_writing_back_once_the_baton_moved(tmp_path, git_url, gateway):
+@pytest.mark.parametrize("code", ["stale_generation", "identity_changed"])
+def test_watcher_stops_writing_back_once_the_broker_refuses_it(tmp_path, git_url, gateway, code):
     broker = FakeBroker(SEALED)
-    broker.refuse["checkin"] = "stale_generation"
+    broker.refuse["checkin"] = code
 
     def script(f, cur):
         if cur:
@@ -604,7 +608,7 @@ def test_watcher_stops_writing_back_once_the_baton_moved(tmp_path, git_url, gate
     assert h.run() == 0
     assert broker.ops() == ["checkout", "checkin"], "one refused write-back, then no more"
     errors = [e.data for e in h.ingest.events.values() if e.type == "runner.error"]
-    assert errors == [{"seat": "stale_generation", "op": "checkin"}]
+    assert errors == [{"seat": code, "op": "checkin"}]
     assert h.ingest.turns[2].status == "succeeded"
 
 
@@ -625,6 +629,7 @@ def test_enrollment_checks_in_then_reports_signed_in_and_ends_itself(tmp_path, g
     assert broker.ops() == ["checkout", "checkin"]
     assert broker.calls[1][1]["base_generation"] == 0
     assert token in broker.calls[1][1]["material"]["file:.stub/auth.json"]
+    assert SUBSCRIPTIONS[AgentKind.STUB].identity(broker.calls[1][1]["material"]) is not None, "the broker stores it"
     trail = broker.trail
     assert trail.index(("checkin", 0)) < trail.index(("poll", 1)), "signed_in=1 only after the broker took it"
     final = h.ingest.final

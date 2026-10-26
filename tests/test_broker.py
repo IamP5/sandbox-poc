@@ -3,6 +3,7 @@ generation fence, expiry, revoke, deposit tickets, and that no value leaks into 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -25,8 +26,9 @@ pytest_plugins = ["test_cp_pg"]
 OWNER, MATE = "u-17", "u-42"
 CODEX = SeatKey("acme", OWNER, AgentKind.CODEX)
 KIRO = SeatKey("acme", OWNER, AgentKind.KIRO)
-AUTH_V1 = '{"tokens": {"refresh_token": "rt_FAKE_SECRET_v1"}}'
-AUTH_V2 = '{"tokens": {"refresh_token": "rt_FAKE_SECRET_v2"}}'
+AUTH_V1 = '{"tokens": {"account_id": "acct-FAKE-owner", "refresh_token": "rt_FAKE_SECRET_v1"}}'
+AUTH_V2 = '{"tokens": {"account_id": "acct-FAKE-owner", "refresh_token": "rt_FAKE_SECRET_v2"}}'
+STRANGER = '{"tokens": {"account_id": "acct-FAKE-stranger", "refresh_token": "rt_FAKE_SECRET_v3"}}'
 KIRO_KEY = "ksk_FAKE_SECRET_kiro_0001"
 PRIVATE, PUBLIC = new_keypair()
 
@@ -222,7 +224,7 @@ async def test_a_zombie_check_in_fails_the_generation_cas(broker, api, rec, admi
     r = await broker.post("/v1/seat/checkin", headers=a.headers(), json={"base_generation": 1, "material": codex(AUTH_V2)})
     assert r.json() == {"generation": 2}
     r = await broker.post("/v1/seat/checkin", headers=a.headers(),
-                          json={"base_generation": 1, "material": codex('{"tokens": "rt_FAKE_SECRET_old"}')})
+                          json={"base_generation": 1, "material": codex(AUTH_V1.replace("v1", "old"))})
     assert (r.status_code, r.json()) == (409, {"error": "stale_generation"})
     assert (await audit(admin))[-1] == ("stale_checkin", {"op": "checkin", "code": "stale_generation"})
     # A runner retrying the check-in whose response it lost gets the generation it produced, not a refusal.
@@ -285,6 +287,54 @@ async def test_the_holder_signing_in_again_after_expiry_reconnects(broker, api, 
     r = await broker.post("/v1/seat/checkin", headers=a.headers(), json={"base_generation": 1, "material": codex(AUTH_V2)})
     assert r.json() == {"generation": 2}
     assert (await seat_row(admin))["state"] == "connected"
+
+
+def jwt(claims: dict) -> str:
+    """An unsigned JWT: the broker reads claims, it never verifies them."""
+    def b64(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+    return f"{b64({'alg': 'none'})}.{b64(claims)}.sig"
+
+
+def id_only(sub: str, refresh: str) -> str:
+    return json.dumps({"tokens": {"id_token": jwt({"sub": sub}), "refresh_token": refresh}})
+
+
+@pytest.mark.parametrize(("signed_in", "swapped"), [
+    (AUTH_V1, STRANGER),
+    (id_only("user-FAKE-owner", "rt_FAKE_SECRET_v1"), id_only("user-FAKE-stranger", "rt_FAKE_SECRET_v2")),
+    (AUTH_V1, json.dumps({"tokens": {"account_id": "acct-FAKE-owner", "access_token": jwt({"sub": "user-FAKE-stranger"}),
+                                     "refresh_token": "rt_FAKE_SECRET_v2"}})),
+], ids=["account_id", "id_token_sub", "forged_account_id"])
+async def test_a_work_check_in_that_swaps_the_account_is_refused(broker, api, rec, admin, signed_in, swapped):
+    await enrolled(broker, api, rec, signed_in)
+    a = await attempt(api, rec)
+    await broker.post("/v1/seat/checkout", headers=a.headers())
+    r = await broker.post("/v1/seat/checkin", headers=a.headers(), json={"base_generation": 1, "material": codex(swapped)})
+    assert (r.status_code, r.json()) == (409, {"error": "identity_changed"})
+    assert (await audit(admin))[-1] == ("denied", {"op": "checkin", "code": "identity_changed"})
+    await ended(rec, a)
+    w = await attempt(api, rec)
+    assert (await broker.post("/v1/seat/checkout", headers=w.headers())).json()["material"] == codex(signed_in)
+
+
+async def test_a_rotation_keeps_the_account_and_an_enrollment_may_change_it(broker, api, rec, admin):
+    await enrolled(broker, api, rec)
+    a = await attempt(api, rec)
+    await broker.post("/v1/seat/checkout", headers=a.headers())
+    r = await broker.post("/v1/seat/checkin", headers=a.headers(), json={"base_generation": 1, "material": codex(AUTH_V2)})
+    assert r.json() == {"generation": 2}
+    await ended(rec, a)
+    await enrolled(broker, api, rec, STRANGER)
+    assert (await seat_row(admin))["generation"] == 3, "the owner at an enrollment terminal may sign in as anyone"
+
+
+async def test_a_sign_in_that_names_no_account_is_not_stored(broker, api, rec, admin):
+    e = await attempt(api, rec, purpose=Purpose.ENROLL)
+    r = await broker.post("/v1/seat/checkin", headers=e.headers(),
+                          json={"base_generation": 0, "material": codex('{"tokens": {"refresh_token": "rt_FAKE_SECRET"}}')})
+    assert (r.status_code, r.json()) == (422, {"error": "bad_material"})
+    assert await seat_row(admin) is None
 
 
 async def test_checkout_after_revoke_is_409_and_a_new_enrollment_reconnects(broker, api, rec, admin):

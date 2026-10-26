@@ -10,7 +10,9 @@ The sandbox never pushes. The control plane publishes each checkpoint as a commi
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+import base64
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import IntEnum, StrEnum
@@ -186,6 +188,32 @@ class ArtifactKind(StrEnum):
     ENV = "env"  # variable in the agent child's env only, never the runner's
 
 
+Identity = tuple[str | None, ...]
+
+
+def _jwt_sub(token: object) -> str | None:
+    """A JWT's sub claim, decoded without verification."""
+    try:
+        payload = str(token).split(".")[1]
+        sub = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"]
+    except (ValueError, IndexError, KeyError, TypeError):
+        return None
+    return str(sub) if sub else None
+
+
+def chatgpt_identity(text: str) -> Identity | None:
+    """Who a ChatGPT-style auth.json (Codex's, and the stub's copy of its shape) signs in as: tokens.account_id and
+    the id and access tokens' sub claims. The access token's counts because the vendor honors that token, so a file
+    that keeps the owner's account_id around a stranger's access token still reads as the stranger. None = no account."""
+    try:
+        tokens = json.loads(text)["tokens"]
+        found = (str(tokens["account_id"]) if tokens.get("account_id") else None,
+                 _jwt_sub(tokens.get("id_token")), _jwt_sub(tokens.get("access_token")))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return found if any(found) else None
+
+
 @dataclass(frozen=True)
 class Artifact:
     """One piece of a vendor credential as it exists in a sandbox. Install, capture and redact read this list."""
@@ -193,6 +221,7 @@ class Artifact:
     kind: ArtifactKind
     name: str
     readable: bool = True  # False = the runner may stat it, never read it: we must not collect it
+    identity: Callable[[str], Identity | None] | None = None  # who its content signs in as; a rotation must keep it
 
     @property
     def key(self) -> str:
@@ -234,6 +263,13 @@ class SubscriptionProfile:
             raise ValueError("paste prefixes go with the paste connect method, and only with it")
         if self.max_live_per_owner < 1:
             raise ValueError("max_live_per_owner must be at least 1")
+        if self.rotates and not any(a.identity for a in self.artifacts):
+            raise ValueError("a rotating credential names who it signs in as, so a write-back cannot swap the account")
+
+    def identity(self, material: Mapping[str, str]) -> Identity | None:
+        """Who the stored material signs in as, from the artifacts that say. None = it names no one."""
+        parts = [a.identity(material.get(a.key, "")) for a in self.artifacts if a.identity is not None]
+        return None if not parts or None in parts else tuple(x for p in parts for x in p)
 
     @property
     def batch_allowed(self) -> bool:
@@ -251,7 +287,7 @@ SUBSCRIPTIONS: Mapping[AgentKind, SubscriptionProfile] = MappingProxyType({
         tenant_attestation="anthropic_commercial_terms"),
     AgentKind.CODEX: _S(
         Connect.ENROLL, Storage.SEALED, rotates=True, max_live_per_owner=1, egress=EgressProfile.OPENAI,
-        artifacts=(Artifact(ArtifactKind.FILE, ".codex/auth.json"),),
+        artifacts=(Artifact(ArtifactKind.FILE, ".codex/auth.json", identity=chatgpt_identity),),
         terms_url="https://learn.chatgpt.com/docs/auth/ci-cd-auth", disclosure_version=_DISCLOSURE),
     AgentKind.COPILOT: _S(
         Connect.PASTE, Storage.SEALED, rotates=False, max_live_per_owner=3, egress=EgressProfile.GITHUB,
@@ -264,7 +300,7 @@ SUBSCRIPTIONS: Mapping[AgentKind, SubscriptionProfile] = MappingProxyType({
         terms_url="https://kiro.dev/license/", disclosure_version=_DISCLOSURE, paste_prefixes=("ksk_",)),
     AgentKind.STUB: _S(
         Connect.ENROLL, Storage.SEALED, rotates=True, max_live_per_owner=1, egress=EgressProfile.STUB,
-        artifacts=(Artifact(ArtifactKind.FILE, ".stub/auth.json"),),
+        artifacts=(Artifact(ArtifactKind.FILE, ".stub/auth.json", identity=chatgpt_identity),),
         terms_url="https://example.invalid/stub-terms", disclosure_version=_DISCLOSURE),
 })
 

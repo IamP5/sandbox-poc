@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
-from aidlc.contracts import SUBSCRIPTIONS, AgentKind, Connect, Purpose, Storage
+from aidlc.contracts import SUBSCRIPTIONS, AgentKind, Connect, Identity, Purpose, Storage
 from aidlc.dispatch.domain import APP_ACTOR, Actor, SeatKey, TaskSpec
 
 # --------------------------------------------------------------------------- state
@@ -206,14 +206,20 @@ def checkout(g: GrantFacts, seat: Seat) -> Step | str:
     return Step(replace(seat, holder=_lease(g, seat)), "checked_out")
 
 
-def checkin(g: GrantFacts, seat: Seat, base_generation: int) -> Step | str:
+def checkin(g: GrantFacts, seat: Seat, base_generation: int, stored: Identity | None, written: Identity | None) -> Step | str:
     """The holder's write-back, compare-and-set on the generation. The winner of an empty seat takes the lease in the
     same write. A work attempt never writes a revoked seat back; an enrollment started after the revoke reconnects it
-    (revoke hard-cancels the live ones, so those are not live)."""
+    (revoke hard-cancels the live ones, so those are not live).
+
+    A work attempt's write-back must sign in as the stored credential does: anything in its sandbox can rewrite the
+    file, and the owner's later tasks would run on whatever account it names. An enrollment runs no agent, only the
+    owner at the terminal, so it may sign in as anyone."""
     if (code := may_checkin(g, base_generation, seat.generation, seat.holder)) is not None:
         return code
     if g.purpose is Purpose.WORK and seat.state is SeatState.REVOKED:
         return "seat_revoked"
+    if g.purpose is Purpose.WORK and (stored is None or stored != written):
+        return "identity_changed"
     audit = "enrolled" if g.purpose is Purpose.ENROLL and seat.state is not SeatState.CONNECTED else "checked_in"
     return Step(Seat(next_state(seat.state, SeatEvent.CHECKIN, True), seat.generation + 1, _lease(g, seat)), audit, wrote=True)
 

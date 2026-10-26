@@ -82,7 +82,8 @@ def signed_in(credential: Path, profile: str) -> bool:
 
 def rotate(credential: Path) -> None:
     data = json.loads(credential.read_text())
-    data["tokens"] = {"access_token": f"stub-at-{uuid.uuid4().hex}", "refresh_token": f"stub-rt-{uuid.uuid4().hex}"}
+    data["tokens"] = {**data["tokens"], "access_token": f"stub-at-{uuid.uuid4().hex}",
+                      "refresh_token": f"stub-rt-{uuid.uuid4().hex}"}
     write_private(credential, json.dumps(data))
 
 
@@ -227,6 +228,7 @@ def login_main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="aidlc-stub-login")
     parser.add_argument("--enroll", action="store_true", help="the stored, enrolled profile instead of in-session")
+    parser.add_argument("--account", default="stub-acct-FAKE", help="the account an enrolled sign-in names")
     args = parser.parse_args(argv)
     if sys.stdin.isatty():
         print("Paste a fake token: ", end="", file=sys.stderr, flush=True)
@@ -238,7 +240,7 @@ def login_main(argv: list[str] | None = None) -> int:
     if args.enroll:
         path = home / SUBSCRIPTIONS[AgentKind.STUB].artifacts[0].name
         content = json.dumps({"auth_mode": "stub", "tokens": {"access_token": f"stub-at-{uuid.uuid4().hex}",
-                                                               "refresh_token": token}})
+                                                               "refresh_token": token, "account_id": args.account}})
     else:
         path = home / STUB_IN_SESSION.artifacts[0].name
         content = json.dumps({"token": token})
