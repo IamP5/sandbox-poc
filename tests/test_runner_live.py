@@ -815,6 +815,25 @@ async def test_live_a_denied_write_is_skipped_and_the_reason_reaches_the_agent(t
     assert "not written: use the ledger module" in "".join(h.texts(1).values())
 
 
+async def test_live_a_deny_that_ends_the_turn_is_an_interrupt_with_the_partial_patch(tmp_path, git_url, gateway,
+                                                                                       monkeypatch):
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 in f.turns:
+            return dset(Close(reason="user"), mode="ask")
+        opened = f.of("request.opened")
+        answers = tuple(answer(e.data["request_id"], "allow_once" if i == 0 else "deny") for i, e in enumerate(opened))
+        return dset(run(1, "Add refunds [stub:ask2] [stub:cancel]"), mode="ask", answers=answers)
+
+    h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask")
+    assert await h.run(monkeypatch) == 0
+    report = h.link.turns[1]
+    denied = h.link.of("request.opened", 1)[1].data
+    assert report.status == "interrupted", report.reason
+    assert denied["request_id"] in report.reason and denied["title"] in report.reason and "alice" in report.reason
+    assert report.files_changed == 1 and "src/aidlc_01jbx3live_t1.py" in report.patch, "the allowed write is kept"
+    assert report.verification_passed is None
+
+
 async def test_live_a_question_answer_reaches_the_agent(tmp_path, git_url, gateway, monkeypatch):
     h = LiveHarness(tmp_path, git_url, gateway, answering("answer", values={"name": "refunds"}), mode="ask")
     assert await h.run(monkeypatch) == 0

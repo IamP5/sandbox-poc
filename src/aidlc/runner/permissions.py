@@ -126,6 +126,21 @@ class Wait:
     resolved: float | None = None
 
 
+@dataclass(frozen=True)
+class Denial:
+    """A deny this turn's agent heard: Codex can only answer one by ending the turn."""
+
+    request_id: str | None  # None: the policy declined it before anyone was asked
+    title: str
+    by: ResolvedBy
+    actor: str | None
+
+    def ended_turn(self) -> str:
+        who = self.actor or {"policy": "the mode policy", "timeout": "the request timeout"}.get(self.by, self.by)
+        asked = f"{self.request_id} " if self.request_id else ""
+        return f'{asked}"{self.title}" denied by {who}; the agent ended the turn'
+
+
 @dataclass
 class PermissionBroker:
     attempt_no: int
@@ -135,6 +150,7 @@ class PermissionBroker:
     rules: tuple[AllowRule, ...] = ()
     open: dict[str, Pending] = field(default_factory=dict)
     waits: dict[int, dict[str, Wait]] = field(default_factory=dict)  # per turn, for the turn's clock
+    denials: dict[int, Denial] = field(default_factory=dict)  # per turn, the latest
     _n: int = 0
 
     async def ask(self, turn_no: int, req: AgentRequest, turn_left_s: float) -> Reply:
@@ -142,6 +158,7 @@ class PermissionBroker:
             case "allow":
                 return allowed(req, ALLOW_STICKY if self.mode == "auto" else ALLOW_ONCE)
             case "decline":
+                self.denials[turn_no] = Denial(None, req.title, "policy", None)
                 return denied(req)
         self._n += 1
         request_id = f"r{self.attempt_no}-{self._n}"
@@ -210,6 +227,8 @@ class PermissionBroker:
         if p.timer is not None:
             p.timer.cancel()
         self.waits[p.turn_no][p.request_id].resolved = asyncio.get_running_loop().time()
+        if outcome == "denied":
+            self.denials[p.turn_no] = Denial(p.request_id, p.request.title, by, a.actor if a else None)
         resolved = RequestResolved(request_id=p.request_id, outcome=outcome, option_id=reply.option_id, by=by,
                                    answer_id=a.answer_id if a else None, actor=a.actor if a else None)
         self.emit("request.resolved", resolved.model_dump(mode="json"), p.turn_no)

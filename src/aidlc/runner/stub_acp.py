@@ -15,6 +15,7 @@ Markers in the current instruction (history briefs never count):
   slow        streams for about 30 s; honours session/cancel
   ask         one permission request before the write: allowed writes both files, rejected writes none
   ask2        one permission request per file
+  cancel      with ask or ask2, a rejected request ends the turn cancelled, as Codex's only reject option does
   question    an elicitation; the answer is echoed in the reply
   steer       waits for a steer before the write
   secret      a Claude-shaped token split across two chunks
@@ -317,11 +318,13 @@ class StubAgent:
             return " ".join(said)
         groups = [list(files)] if "ask2" not in markers else [[p] for p in files]
         for i, paths in enumerate(groups):
-            await self.write(s, f"tc-{turn}-{i}", paths, files, ask="ask" in markers or "ask2" in markers)
+            await self.write(s, f"tc-{turn}-{i}", paths, files, ask="ask" in markers or "ask2" in markers,
+                             cancel="cancel" in markers)
         await self.say(s, f"stub agent wrote {args.slug}_t{turn}", 1)
         return " ".join(said)
 
-    async def write(self, s: Session, tid: str, paths: list[str], files: dict[str, str], ask: bool) -> None:
+    async def write(self, s: Session, tid: str, paths: list[str], files: dict[str, str], ask: bool,
+                    cancel: bool) -> None:
         def content(path: str) -> str:
             body = files[path]
             return body + "".join(f"# steered: {t}\n" for t in s.steers) if path.startswith("src/") else body
@@ -339,6 +342,8 @@ class StubAgent:
             if outcome.get("outcome") != "selected" or not str(outcome.get("optionId")).startswith("allow"):
                 reason = ((got.get("_meta") or {}).get("aidlc") or {}).get("reason")
                 self.update(s, {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "failed"})
+                if cancel:
+                    raise Cancelled
                 await self.say(s, f"not written: {reason or 'denied'}\n", 1)
                 return
         self.update(s, {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "in_progress"})

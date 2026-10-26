@@ -603,7 +603,7 @@ class LiveSession(Session):
             self.turn_no = None
             for steer_id in [k for k, s in self.stashed.items() if s.turn_no == n]:
                 del self.stashed[steer_id]  # missed: the turn ended before the agent heard it
-        outcome = TurnOutcome("infra", infra) if infra else self.outcome(result, exited, stopped_by, turn.timeout_s)
+        outcome = TurnOutcome("infra", infra) if infra else self.outcome(n, result, exited, stopped_by, turn.timeout_s)
         # plan edits nothing, so there is nothing to verify, and failing the turn for it would be wrong
         report = await self.finish_turn(n, outcome, verify=self.broker.mode != "plan")
         if report.status != "blocked":
@@ -650,9 +650,9 @@ class LiveSession(Session):
         except AgentExited as exc:
             return None, str(exc).strip()[-500:] or "no output"
 
-    def outcome(self, result: PromptResult | None, exited: str | None, stopped_by: str | None,
+    def outcome(self, n: int, result: PromptResult | None, exited: str | None, stopped_by: str | None,
                 timeout_s: int) -> TurnOutcome:
-        assert self.driver
+        assert self.driver and self.broker
         common = {"summary": self.streams.last_text, "session_ref": self.driver.session_id, "cost_usd": self.cost_usd}
         if stopped_by == "deadline":
             return TurnOutcome("timed_out", f"turn soft deadline of {timeout_s:.0f}s reached", **common)
@@ -669,6 +669,8 @@ class LiveSession(Session):
             return TurnOutcome("succeeded", **common)
         if result.stop == "max_turn_requests":
             return TurnOutcome("capped", "max_turn_requests", **common)
+        if result.stop == "cancelled" and (denial := self.broker.denials.get(n)) is not None:
+            return TurnOutcome("interrupted", denial.ended_turn(), **common)
         return TurnOutcome("agent_failed", f"the agent stopped: {result.stop}", **common)
 
     async def pump_steers(self, n: int) -> None:
