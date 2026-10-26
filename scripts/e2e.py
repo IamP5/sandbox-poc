@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -1319,6 +1320,162 @@ def s_live_leaks() -> None:
     asyncio.run(_live_leaks())
 
 
+async def aidlc_cli(*args: str, who: str = "alice") -> asyncio.subprocess.Process:
+    """The local `aidlc` client as a person runs it, against the kind API."""
+    return await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "aidlc.client.cli", *args, "--server", API, "--token", TOKEN, "--actor", who,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"})
+
+
+class Plain:
+    """`aidlc attach --plain`: lines to its stdin, its stdout collected with arrival times."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self.proc, self.out = proc, ""
+        self.reader = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        while chunk := await self.proc.stdout.read(4096):
+            self.out += chunk.decode()
+
+    async def until(self, text: str, timeout: float = 120) -> float:
+        deadline = time.monotonic() + timeout
+        while text not in self.out:
+            if self.proc.returncode is not None or time.monotonic() > deadline:
+                raise AssertionError(f"aidlc attach never printed {text!r}:\n{self.out[-2000:]}")
+            await asyncio.sleep(0.05)
+        return time.monotonic()
+
+    async def line(self, text: str) -> float:
+        self.proc.stdin.write(text.encode() + b"\n")
+        await self.proc.stdin.drain()
+        return time.monotonic()
+
+
+async def _live_local_client() -> None:
+    tid = post_live(live_task("live-local", "Say hello."))
+    await wait_idle(tid, 1)
+    c = Plain(await aidlc_cli("attach", tid, "--plain"))
+    try:
+        await c.until(f"aidlc · task {tid}", 30)
+        await c.line("[stub:ask] write the module")
+        shown = await c.until("press 1-", 180)
+        check("? permission" in c.out, "local client: aidlc attach shows the agent's permission prompt", c.out[-600:])
+        await c.line("1")
+        resolved = await c.until("allowed by alice", 30)
+        timing("aidlc attach: prompt shown -> answer resolved (keypress 1)", resolved - shown)
+        await c.until("turn 2 succeeded", 120)
+        check(f"+++ b/{module(tid, 2)}" in c.out, "local client: the write's diff shows under its tool call", c.out[-1500:])
+        await c.line("/quit")
+        code = await asyncio.wait_for(c.proc.wait(), 15)
+        check(code == 0, "local client: /quit leaves with exit 0", code)
+    finally:
+        if c.proc.returncode is None:
+            c.proc.kill()
+    await wait_idle(tid, 2)
+    show = await asyncio.to_thread(turn_commit, tid, 2)
+    check(f"+++ b/{module(tid, 2)}" in show, "local client: the file allowed from aidlc attach is in the turn's commit", show[:300])
+    await cancel(tid)
+
+
+def s_live_local_client() -> None:
+    """aidlc attach --plain drives a [stub:ask] turn: the prompt shows, a keypress answers it, the file lands."""
+    asyncio.run(_live_local_client())
+
+
+class AcpEditor:
+    """A small ACP client driving `aidlc acp` over its stdio, as Zed would."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self.proc = proc
+        self.next = 0
+        self.calls: dict[int, asyncio.Future] = {}
+        self.updates: list[tuple[float, dict]] = []
+        self.asked: asyncio.Queue[dict] = asyncio.Queue()
+        self.reader = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        while line := await self.proc.stdout.readline():
+            msg = json.loads(line)
+            if "method" not in msg:
+                self.calls.pop(msg["id"]).set_result(msg)
+            elif msg["method"] == "session/update":
+                self.updates.append((time.monotonic(), msg["params"]["update"]))
+            else:
+                self.asked.put_nowait(msg)
+
+    def _send(self, obj: dict) -> None:
+        self.proc.stdin.write(json.dumps(obj).encode() + b"\n")
+
+    async def call(self, method: str, params: dict, timeout: float = 180) -> dict:
+        self.next += 1
+        future = asyncio.get_running_loop().create_future()
+        self.calls[self.next] = future
+        self._send({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params})
+        return await asyncio.wait_for(future, timeout)
+
+    def reply(self, request: dict, result: dict) -> None:
+        self._send({"jsonrpc": "2.0", "id": request["id"], "result": result})
+
+    def said(self, since: int = 0, kind: str = "agent_message_chunk") -> str:
+        return "".join(u["content"]["text"] for _, u in self.updates[since:] if u["sessionUpdate"] == kind)
+
+
+async def _live_acp_bridge() -> None:
+    tid = post_live(live_task("live-acp", "Say hello."))
+    await wait_idle(tid, 1)
+    editor = AcpEditor(await aidlc_cli("acp", tid))
+    try:
+        init = (await editor.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}}))["result"]
+        check(init["protocolVersion"] == 1 and init["agentCapabilities"]["loadSession"], "acp bridge: initialize offers loadSession", init)
+        loaded = await editor.call("session/load", {"sessionId": tid, "cwd": "/tmp", "mcpServers": []})
+        check("result" in loaded and editor.said(kind="user_message_chunk") == "Say hello." and "Stub reply" in editor.said(),
+              "acp bridge: session/load replays turn 1 as session/update before it answers",
+              (loaded, editor.said(kind="user_message_chunk"), editor.said()[:120]))
+        check(loaded["result"]["modes"]["currentModeId"] == "ask", "acp bridge: the session's mode is ask", loaded["result"].get("modes"))
+
+        before = len(editor.updates)
+        sent = time.monotonic()
+        prompt = asyncio.ensure_future(editor.call("session/prompt", {"sessionId": tid, "prompt": [
+            {"type": "text", "text": "[stub:stream] stream a long reply"}]}))
+        answer = await prompt
+        done = time.monotonic()
+        chunks = [(t, u) for t, u in editor.updates[before:] if u["sessionUpdate"] == "agent_message_chunk"]
+        check(answer.get("result") == {"stopReason": "end_turn"}, "acp bridge: a [stub:stream] prompt ends end_turn", answer)
+        check(len(chunks) > 1 and chunks[0][0] < done, "acp bridge: the reply streamed in several chunks before the prompt answered",
+              (len(chunks), round(chunks[0][0] - sent, 3) if chunks else None, round(done - sent, 3)))
+        check(editor.said(before).count("of a long streamed reply") == 200, "acp bridge: the streamed text came whole, once",
+              editor.said(before).count("of a long streamed reply"))
+        if chunks:
+            timing("aidlc acp: session/prompt -> first agent_message_chunk", chunks[0][0] - sent)
+
+        prompt = asyncio.ensure_future(editor.call("session/prompt", {"sessionId": tid, "prompt": [
+            {"type": "text", "text": "[stub:ask] write the module"}]}))
+        asked = await asyncio.wait_for(editor.asked.get(), 180)
+        shown = time.monotonic()
+        options = {o["kind"]: o["optionId"] for o in asked["params"]["options"]}
+        check(asked["method"] == "session/request_permission" and "allow_once" in options,
+              "acp bridge: the agent's permission request reaches the editor", asked)
+        editor.reply(asked, {"outcome": {"outcome": "selected", "optionId": options.get("allow_once")}})
+        answer = await prompt
+        timing("aidlc acp: request_permission shown -> prompt answered", time.monotonic() - shown)
+        check(answer.get("result") == {"stopReason": "end_turn"}, "acp bridge: the allowed turn ends end_turn", answer)
+        check(editor.asked.empty(), "acp bridge: the editor was asked once")
+    finally:
+        if editor.proc.returncode is None:
+            editor.proc.kill()
+    await wait_idle(tid, 3)
+    show = await asyncio.to_thread(turn_commit, tid, 3)
+    check(f"+++ b/{module(tid, 3)}" in show, "acp bridge: the file the editor allowed is in the turn's commit", show[:300])
+    await cancel(tid)
+
+
+def s_live_acp_bridge() -> None:
+    """aidlc acp under a small ACP client: initialize, session/load replays, a prompt streams, a permission round trip."""
+    asyncio.run(_live_acp_bridge())
+
+
 def print_timings() -> None:
     for name, xs in TIMINGS.items():
         print(f"INFO  timing: {name}: n={len(xs)} median {statistics.median(xs):.3f}s min {min(xs):.3f}s max {max(xs):.3f}s")
@@ -1333,6 +1490,7 @@ SCENARIOS = {
     "live_steer": s_live_steer, "live_settings": s_live_settings, "live_driver": s_live_driver,
     "live_cp_restart": s_live_cp_restart, "live_lost": s_live_lost, "live_batch": s_live_batch,
     "live_timeout": s_live_timeout, "live_leaks": s_live_leaks, "gateway_idle": s_gateway_idle,
+    "live_local_client": s_live_local_client, "live_acp_bridge": s_live_acp_bridge,
 }
 
 if __name__ == "__main__":
