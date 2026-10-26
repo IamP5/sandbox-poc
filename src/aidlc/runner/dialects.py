@@ -18,7 +18,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
-from aidlc.contracts import LIVE_CAPS, AgentKind, Blocker, LiveCaps, Mode, RunnerInput, SubscriptionProfile, TurnStatus
+from aidlc.contracts import (
+    LIVE_CAPS,
+    AgentKind,
+    AgentToolCall,
+    Blocker,
+    LiveCaps,
+    Mode,
+    RunnerInput,
+    SubscriptionProfile,
+    TurnStatus,
+)
 
 from .adapters import (
     CLAUDE_UNREACHABLE,
@@ -90,10 +100,38 @@ def classify_by(unreachable: re.Pattern[str] | None) -> Classify:
 classify_claude_shaped = classify_by(CLAUDE_UNREACHABLE)
 
 
-def first_word(title: str) -> str | None:
-    """The title prefix an "allow always" remembers: the tool's verb, e.g. "Write" of "Write src/a.py"."""
-    word = title.split(maxsplit=1)[0] if title.strip() else ""
-    return word or None
+# Anything that chains, pipes, redirects, substitutes or expands: behind it a harmless first command can run a second.
+SHELL_META = re.compile(r"[;&|`$<>\n\r]")
+PATH_KINDS = frozenset({"read", "edit", "delete", "move"})
+RuleKey = Callable[[AgentToolCall], str | None]
+"""What an "allow always" for this tool call remembers, and what an allow rule is matched against: the tool's own
+command or path, as the agent will run it. None = nothing safe to key, so no rule is offered or matched."""
+
+
+def command_key(call: AgentToolCall) -> str | None:
+    """An execute request's command, when it is one plain command."""
+    command = call.input.get("command")
+    if call.kind != "execute" or not isinstance(command, str) or SHELL_META.search(command):
+        return None
+    return " ".join(command.split()) or None
+
+
+def tool_key(call: AgentToolCall) -> str | None:
+    """command_key, the one path a file tool touches, or the URL a fetch reads."""
+    if call.kind == "execute":
+        return command_key(call)
+    if call.kind == "fetch":
+        found = {call.input.get("url")}
+    elif call.kind in PATH_KINDS:
+        found = {*call.locations, call.input.get("file_path"), call.input.get("path")}
+    else:
+        return None
+    keys = {v for v in found if isinstance(v, str) and v.strip()}
+    return keys.pop() if len(keys) == 1 and len(next(iter(keys)).split()) == 1 else None
+
+
+def no_key(call: AgentToolCall) -> str | None:
+    return None
 
 
 @dataclass(frozen=True)
@@ -108,7 +146,7 @@ class Dialect:
     model_config_id: str | None = "model"  # ACP config option id for the model; None = no model switch
     steer_method: str | None = "_session/steering"
     hide_auth_methods: tuple[str, ...] = ()  # never offered to anyone: the runner does not run an auth flow
-    rule_prefix: Callable[[str], str | None] = first_word
+    rule_key: RuleKey = tool_key
     classify: Classify = classify_claude_shaped
     prepare: Prepare | None = None
     verified: bool = False  # mappings checked against a real run of the pinned build
@@ -214,19 +252,22 @@ DIALECTS: Mapping[AgentKind, Dialect] = MappingProxyType({
            hide_auth_methods=("claude-ai-login",), verified=True),
         # codex-acp 2.2.2 over the image's codex: the mode is an approval and sandbox preset, and plan is the separate
         # collaboration_mode option. read-only runs read-only commands in Codex's own sandbox without asking.
+        # It titles every shell request "Run command", so a rule is keyed by rawInput.command; its file-change
+        # requests were never captured, so they get no rule.
         _D(AgentKind.CODEX, lambda ctx: ["codex-acp"], _codex_env,
            native_mode={"auto": "agent-full-access", "ask": "read-only", "edits": "workspace-write", "plan": "read-only"},
            mode_via="config_option", mode_config_id="mode", mode_extras=_CODEX_PLAN, classify=classify_by(CODEX_INFRA),
-           prepare=_codex_prepare, verified=True),
+           prepare=_codex_prepare, rule_key=command_key, verified=True),
         # Our shim over @github/copilot-sdk, not `copilot --acp` (#4537). It forwards every permission request, so
         # the runner's broker applies ask versus edits.
         _D(AgentKind.COPILOT, lambda ctx: ["node", "/opt/aidlc/copilot-acp/index.js"], _copilot_env,
            native_mode={"auto": "auto", "ask": "ask", "edits": "ask"}, classify=classify_by(COPILOT_UNREACHABLE),
            verified=True),
         # kiro-cli 2.34.0 acp: its "modes" are agents (kiro_default, kiro_planner, kiro_guide), not permission modes,
-        # so the broker applies ours. Steering and the model option are not advertised; a turn needs a real key.
+        # so the broker applies ours. Steering and the model option are not advertised; a turn needs a real key, so
+        # its permission requests were never captured and get no rule.
         _D(AgentKind.KIRO, lambda ctx: ["kiro-cli", "acp"], _kiro_env,
            native_mode={"auto": "kiro_default", "ask": "kiro_default"}, model_config_id=None, steer_method=None,
-           classify=classify_by(None), prepare=_kiro_prepare),
+           classify=classify_by(None), prepare=_kiro_prepare, rule_key=no_key),
     )
 })

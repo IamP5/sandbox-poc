@@ -38,7 +38,7 @@ class AgentRequest:
     tool_call_id: str | None = None
     options: tuple[RequestOption, ...] = ()
     question_schema: dict | None = None
-    rule_prefix: str | None = None
+    rule_prefix: str | None = None  # the dialect's rule key for the tool call; None = no rule covers it
 
 
 @dataclass(frozen=True)
@@ -64,10 +64,13 @@ Verdict = Literal["allow", "decline", "ask"]
 
 
 def verdict(mode: Mode, rules: Iterable[AllowRule], req: AgentRequest) -> Verdict:
-    """The policy, before any person. A question in auto is declined: batch has nobody to ask."""
+    """The policy, before any person. A question in auto is declined: batch has nobody to ask. Plan changes
+    nothing on its own, so no allow rule lets a change through there."""
     if req.kind == "question":
         return "decline" if mode == "auto" else "ask"
-    if mode == "auto" or req.tool_kind in FREE[mode] or any(r.matches(req.tool_kind, req.title) for r in rules):
+    if mode == "auto" or req.tool_kind in FREE[mode]:
+        return "allow"
+    if mode != "plan" and any(r.matches(req.tool_kind, req.rule_prefix) for r in rules):
         return "allow"
     return "ask"
 

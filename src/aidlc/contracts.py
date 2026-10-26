@@ -747,7 +747,9 @@ class RequestOpened(BaseModel):
     title: str
     tool_call_id: str | None = None  # permission only
     tool_kind: ToolKind | None = None  # permission only; with rule_prefix, what an "allow always" remembers
-    rule_prefix: str | None = Field(None, min_length=1)  # the title prefix an allow rule matches; None = no rule
+    # The exact key an "allow always" stores as AllowRule.title_prefix: the tool's own command or path, never its
+    # title. None = no rule can cover this request, so an allow always is only an allow once.
+    rule_prefix: str | None = Field(None, min_length=1)
     options: tuple[RequestOption, ...] = ()  # permission only
     question_schema: dict | None = None  # question only: the ACP form elicitation schema
     timeout_s: int | None = Field(None, ge=1)  # the runner denies it by itself this long after asking
@@ -808,14 +810,17 @@ EVENT_PAYLOADS: Mapping[str, type[BaseModel]] = MappingProxyType({
 
 
 class AllowRule(BaseModel):
-    """A person's "allow always", kept for the task so a retried attempt does not ask again."""
+    """A person's "allow always", kept for the task so a retried attempt does not ask again. title_prefix is the
+    rule_prefix of the request it answered. It covers a later request of the same kind whose key starts with it
+    word for word: "npm test" covers "npm test --watch", never "npm testing"."""
 
     model_config = ConfigDict(frozen=True)
     tool_kind: ToolKind
     title_prefix: str = Field(min_length=1)
 
-    def matches(self, tool_kind: str | None, title: str) -> bool:
-        return tool_kind == self.tool_kind and title.startswith(self.title_prefix)
+    def matches(self, tool_kind: str | None, key: str | None) -> bool:
+        words = self.title_prefix.split()
+        return bool(words) and key is not None and tool_kind == self.tool_kind and key.split()[:len(words)] == words
 
 
 class ApplySettings(BaseModel):

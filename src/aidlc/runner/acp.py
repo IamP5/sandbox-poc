@@ -486,7 +486,7 @@ class AcpDriver:
     async def _permission(self, params: dict) -> dict:
         call = self._merge_tool(params.get("toolCall") or {})
         req = AgentRequest("permission", call.title, call.kind, call.tool_call_id, _options(params.get("options")),
-                           rule_prefix=self.dialect.rule_prefix(call.title))
+                           rule_prefix=self.dialect.rule_key(call))
         reply = await self._on_request(req)
         result: dict = {"outcome": {"outcome": "selected", "optionId": reply.option_id}
                         if reply.outcome == "selected" else {"outcome": "cancelled"}}
