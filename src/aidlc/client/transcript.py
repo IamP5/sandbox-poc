@@ -230,6 +230,10 @@ class Transcript:
             out.append(Choice(o, text))
         return out
 
+    def mode_accepted(self, mode: str) -> None:
+        if self.settings is not None:
+            self.settings = self.settings.model_copy(update={"mode": mode})
+
     def apply(self, frame: ServerFrame) -> list[Change]:
         match frame:
             case SnapshotFrame():

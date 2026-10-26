@@ -192,8 +192,8 @@ class Controls:
         if mode not in offered:
             return f"mode {mode} is not offered; pick one of {', '.join(offered)}"
         receipt = await self.client.command(Configure(mode=mode))
-        if receipt.ok and current is not None:
-            self.t.settings = current.model_copy(update={"mode": mode})
+        if receipt.ok:
+            self.t.mode_accepted(mode)
         return refusal(receipt, self.t)
 
     def finished(self, turn_no: int) -> None:
