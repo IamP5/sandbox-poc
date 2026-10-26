@@ -9,6 +9,10 @@ POST /v1/tasks/{id}/commands takes one CommandFrame's {id, cmd} and answers a Re
 Catch-up: the server subscribes to notifications first, then sends one Snapshot as of high_water, every durable
 event with after < id <= high_water, then Synced, then live frames. A client drops any EventFrame whose id is at or
 below its cursor, and merges DeltaFrame with agent.text and agent.thought by (stream, offset).
+
+Text offsets (DeltaFrame.offset, agent.text and agent.thought offsets) count Unicode code points of the redacted
+text, the way Python's len counts them. A JavaScript client must not use UTF-16 indices (String.length, slice):
+count with Array.from(text), or an emoji shifts every later offset by one.
 """
 from __future__ import annotations
 
