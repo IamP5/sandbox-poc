@@ -1,0 +1,929 @@
+"""The live runner: the ACP driver against the real stub agent, the permission broker, streaming redaction, and the
+daemon over the link against an in-process fake ingest."""
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from pydantic import TypeAdapter
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.datastructures import Headers
+from websockets.http11 import Response
+
+from aidlc.contracts import (
+    DELTA_MAX_CHARS,
+    LINK_GONE,
+    LIVE_CAPS,
+    AgentKind,
+    AllowRule,
+    Answer,
+    ApplySettings,
+    Close,
+    Delta,
+    Directives,
+    DirectiveSet,
+    Events,
+    FinalReport,
+    Hello,
+    Interrupt,
+    LinkState,
+    LiveSettings,
+    RequestOption,
+    RunnerEvent,
+    RunnerFrame,
+    RunnerInput,
+    RunTurn,
+    Steer,
+    TurnReport,
+)
+from aidlc.dispatch.domain import PermissionRequestRow, TurnRunRow, turn_deadline
+from aidlc.grant import AttemptGrant, new_keypair, sign
+from aidlc.runner import daemon as daemon_mod
+from aidlc.runner.acp import AcpDriver, PlanUpdate, TextChunk, ToolUpdate
+from aidlc.runner.daemon import Config, daemon
+from aidlc.runner.dialects import DIALECTS, SessionContext
+from aidlc.runner.events import Gone
+from aidlc.runner.link import Link, link_url, split_delta
+from aidlc.runner.permissions import AgentRequest, PermissionBroker, Reply, paused_s, verdict
+from aidlc.runner.seat import CLAUDE_TOKEN, Redactor
+from aidlc.runner.streams import StreamRedactor
+
+PRIV, _PUB = new_keypair()
+TASK_ID = "01JBX3LIVE"
+GRANT = sign(AttemptGrant(task_id=TASK_ID, attempt_no=1, sandbox_id="sb-1", tenant="acme", agent=AgentKind.STUB,
+                          max_budget_usd=5, exp=int(time.time()) + 3600), PRIV)
+BASE = f"/internal/v1/attempts/{TASK_ID}/1"
+VERIFY = f"{sys.executable} -m pytest -q -p no:cacheprovider tests"
+STUB_SECRET = "sk-ant-oat01-STUBSECRETSTUBSECRET2"
+GONE = object()
+RUNNER_FRAME = TypeAdapter(RunnerFrame)
+OPTIONS = (RequestOption(option_id="allow", kind="allow_once", label="Allow"),
+           RequestOption(option_id="always", kind="allow_always", label="Always"),
+           RequestOption(option_id="reject", kind="reject_once", label="Reject"))
+
+
+def sh(*args: str, cwd: Path | None = None) -> str:
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+class FakeGateway:
+    """llm-gateway's canned /v1/messages."""
+
+    def __init__(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                body = json.dumps({"content": [{"type": "text", "text": "canned"}]}).encode()
+                self.send_response(200)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture(scope="module")
+def gateway():
+    gw = FakeGateway()
+    yield gw
+    gw.server.shutdown()
+
+
+@pytest.fixture
+def git_url(tmp_path: Path) -> str:
+    src = tmp_path / "src-repo"
+    src.mkdir()
+    sh("git", "init", "-q", "-b", "main", cwd=src)
+    (src / "README.md").write_text("demo\n")
+    sh("git", "add", "-A", cwd=src)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=src)
+    root = tmp_path / "git"
+    root.mkdir()
+    sh("git", "clone", "-q", "--bare", str(src), str(root / "demo.git"))
+    return f"file://{root}"
+
+
+# --------------------------------------------------------------------------- the driver against stub_acp
+
+
+class Host:
+    """The runner's side of the driver: collects updates and answers what the agent asks."""
+
+    def __init__(self, answer: Callable[[AgentRequest], Reply] = lambda r: Reply("selected", "allow")) -> None:
+        self.updates: list = []
+        self.requests: list[AgentRequest] = []
+        self.answer = answer
+
+    async def on_request(self, req: AgentRequest) -> Reply:
+        self.requests.append(req)
+        return self.answer(req)
+
+    def text(self) -> str:
+        return "".join(u.text for u in self.updates if isinstance(u, TextChunk))
+
+
+async def start_driver(tmp_path: Path, gateway: FakeGateway, host: Host, mode: str = "ask") -> AcpDriver:
+    inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": "stub"})
+    (tmp_path / "ws").mkdir(exist_ok=True)
+    ctx = SessionContext(inp=inp, workspace=tmp_path / "ws", home=tmp_path / "home", grant=GRANT,
+                         gateway_url=gateway.url, path=os.environ["PATH"], gateway_wait_s=5)
+    driver = AcpDriver(DIALECTS[AgentKind.STUB], ctx, host.updates.append, host.on_request)
+    applied = await driver.start(LiveSettings(mode=mode))
+    assert applied.applied, applied.reason
+    return driver
+
+
+def written(tmp_path: Path) -> list[str]:
+    return sorted(str(p.relative_to(tmp_path / "ws")) for p in (tmp_path / "ws").rglob("*.py"))
+
+
+async def test_driver_streams_a_long_reply_in_order(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        result = await driver.prompt("Explain it. [stub:stream]", 1)
+    finally:
+        await driver.close()
+    assert result.stop == "end_turn"
+    chunks = [u for u in host.updates if isinstance(u, TextChunk)]
+    assert len(chunks) > 100
+    assert "".join(f"Line {i} of a long streamed reply.\n" for i in range(200)) in host.text()
+    statuses = [u.call.status for u in host.updates if isinstance(u, ToolUpdate)]
+    assert statuses == ["pending", "in_progress", "completed"]
+    assert written(tmp_path) == ["src/aidlc_01jbx3live_t1.py", "tests/test_aidlc_01jbx3live_t1.py"]
+
+
+@pytest.mark.parametrize("option, files", [("allow", 2), ("reject", 0)])
+async def test_driver_permission_answer_decides_the_write(tmp_path, gateway, option, files):
+    host = Host(lambda r: Reply("selected", option))
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        assert (await driver.prompt("Add refunds [stub:ask]", 1)).stop == "end_turn"
+    finally:
+        await driver.close()
+    [req] = host.requests
+    assert (req.kind, req.tool_kind, req.rule_prefix) == ("permission", "edit", "Write")
+    assert {o.kind for o in req.options} == {"allow_once", "allow_always", "reject_once"}
+    assert len(written(tmp_path)) == files
+
+
+async def test_driver_two_requests_each_gate_their_own_file(tmp_path, gateway):
+    host = Host(lambda r: Reply("selected", "allow" if r.title.startswith("Write src/") else "reject"))
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        await driver.prompt("Add refunds [stub:ask2]", 1)
+    finally:
+        await driver.close()
+    assert len(host.requests) == 2
+    assert written(tmp_path) == ["src/aidlc_01jbx3live_t1.py"]
+
+
+async def test_driver_question_answer_reaches_the_agent(tmp_path, gateway):
+    host = Host(lambda r: Reply("accepted", values={"name": "refunds"}))
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        await driver.prompt("Name it [stub:question]", 1)
+    finally:
+        await driver.close()
+    [req] = host.requests
+    assert req.kind == "question" and req.question_schema["properties"]["name"]["type"] == "string"
+    assert "answer: refunds" in host.text()
+
+
+async def test_driver_cancel_ends_a_slow_turn_and_the_session_goes_on(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        prompt = asyncio.ensure_future(driver.prompt("Think hard [stub:slow]", 1))
+        while "tick 3" not in host.text():
+            await asyncio.sleep(0.05)
+        started = time.monotonic()
+        await driver.cancel()
+        assert (await prompt).stop == "cancelled"
+        assert time.monotonic() - started < 2
+        session = driver.session_id
+        assert (await driver.prompt("Next", 2)).stop == "end_turn"
+        assert driver.session_id == session
+    finally:
+        await driver.close()
+
+
+async def test_driver_restart_loads_the_session_back(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host, mode="edits")
+    try:
+        await driver.prompt("First", 1)
+        session = driver.session_id
+        prompt = asyncio.ensure_future(driver.prompt("Stuck [stub:stuck]", 2))
+        await asyncio.sleep(0.5)
+        await driver.cancel()
+        await asyncio.sleep(0.5)
+        assert not prompt.done(), "the stub ignores session/cancel"
+        replayed = len(host.updates)
+        assert await driver.restart() is True
+        assert prompt.done()
+        assert len(host.updates) == replayed, "session/load's replay is not news"
+        assert driver.session_id == session
+        assert (await driver.prompt("After", 3)).stop == "end_turn"
+    finally:
+        await driver.close()
+
+
+async def test_driver_steer_joins_the_running_turn(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        assert await driver.steer("too early") is False, "no turn runs"
+        prompt = asyncio.ensure_future(driver.prompt("Wait for me [stub:steer]", 1))
+        await driver.prompting.wait()
+        assert await driver.steer("call it refunds") is True
+        assert (await prompt).stop == "end_turn"
+    finally:
+        await driver.close()
+    assert "steered: call it refunds" in host.text()
+    assert "# steered: call it refunds" in (tmp_path / "ws/src/aidlc_01jbx3live_t1.py").read_text()
+
+
+async def test_driver_answers_fs_calls_method_not_found(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        await driver.prompt("Read it [stub:fsread]", 1)
+    finally:
+        await driver.close()
+    assert "fs/read_text_file answered -32601" in host.text()
+
+
+async def test_driver_plan_mode_describes_and_writes_nothing(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host, mode="plan")
+    try:
+        assert (await driver.prompt("Add refunds", 1)).stop == "end_turn"
+        bad = await driver.configure(LiveSettings(mode="plan", model="gpt-nope"))
+    finally:
+        await driver.close()
+    assert written(tmp_path) == []
+    [plan] = [u.plan for u in host.updates if isinstance(u, PlanUpdate)]
+    assert [e.content for e in plan.entries] == ["Write src/aidlc_01jbx3live_t1.py",
+                                                 "Write tests/test_aidlc_01jbx3live_t1.py"]
+    assert not bad.applied and "gpt-nope" in bad.reason and "claude-opus-5-5" in bad.available_models
+
+
+async def test_driver_failure_is_an_error_result_the_dialect_classifies(tmp_path, gateway):
+    host = Host()
+    driver = await start_driver(tmp_path, gateway, host)
+    try:
+        failed = await driver.prompt("[stub:fail]", 1)
+        infra = await driver.prompt("[stub:infra]", 2)
+    finally:
+        await driver.close()
+    classify = DIALECTS[AgentKind.STUB].classify
+    assert classify(failed.error.message, failed.error.status, "", driver.ctx)[0] == "agent_failed"
+    assert classify(infra.error.message, infra.error.status, "", driver.ctx)[0] == "infra"
+
+
+# --------------------------------------------------------------------------- the dialect table
+
+
+def test_dialects_cover_every_agent_and_map_exactly_their_modes():
+    assert set(DIALECTS) == set(AgentKind) == set(LIVE_CAPS)
+    for kind, d in DIALECTS.items():
+        assert set(d.native_mode) == set(LIVE_CAPS[kind].modes), kind
+    assert [k for k, d in DIALECTS.items() if d.verified] == [AgentKind.STUB]
+
+
+@pytest.mark.parametrize("kind", list(AgentKind))
+def test_the_grant_reaches_a_live_agent_only_as_its_gateway_key(kind, tmp_path):
+    inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None, agent={"kind": kind})
+    ctx = SessionContext(inp=inp, workspace=tmp_path, home=tmp_path, grant=GRANT, gateway_url="http://gw")
+    env = DIALECTS[kind].env(ctx)
+    assert "AIDLC_GRANT" not in env
+    assert {k for k, v in env.items() if v == GRANT} <= {"ANTHROPIC_AUTH_TOKEN", "GW_TOKEN",
+                                                         "COPILOT_PROVIDER_BEARER_TOKEN"}
+
+
+# --------------------------------------------------------------------------- the permission broker
+
+
+def req(tool_kind: str | None = "edit", kind: str = "permission", title: str = "Write src/a.py") -> AgentRequest:
+    return AgentRequest(kind, title, tool_kind, "tc1", OPTIONS if kind == "permission" else ())
+
+
+@pytest.mark.parametrize("mode, tool_kind, want", [
+    ("auto", "execute", "allow"), ("auto", "edit", "allow"), ("auto", None, "allow"),
+    ("ask", "read", "allow"), ("ask", "search", "allow"), ("ask", "think", "allow"),
+    ("ask", "edit", "ask"), ("ask", "execute", "ask"), ("ask", "fetch", "ask"), ("ask", None, "ask"),
+    ("edits", "edit", "allow"), ("edits", "read", "allow"), ("edits", "execute", "ask"), ("edits", "delete", "ask"),
+    ("plan", "read", "allow"), ("plan", "edit", "ask"), ("plan", "execute", "ask"),
+])
+def test_mode_policy(mode, tool_kind, want):
+    assert verdict(mode, (), req(tool_kind)) == want
+
+
+def test_questions_ask_a_person_unless_nobody_is_there():
+    assert [verdict(m, (), req(None, "question")) for m in ("auto", "ask", "edits", "plan")] == \
+        ["decline", "ask", "ask", "ask"]
+
+
+def test_an_allow_rule_lets_its_kind_and_prefix_through_in_any_mode():
+    rules = (AllowRule(tool_kind="execute", title_prefix="Run npm"),)
+    assert verdict("ask", rules, req("execute", title="Run npm test")) == "allow"
+    assert verdict("plan", rules, req("execute", title="Run rm -rf")) == "ask"
+    assert verdict("ask", rules, req("edit", title="Run npm test")) == "ask"
+
+
+class Emitted(list):
+    def __call__(self, type_, data, turn_no):
+        self.append((type_, data, turn_no))
+
+    def types(self):
+        return [t for t, _, _ in self]
+
+
+def answer(request_id: str, decision: str = "allow_once", **kw) -> Answer:
+    return Answer(answer_id=f"cmd-{request_id}-{decision}", request_id=request_id, decision=decision,
+                  actor="alice", **kw)
+
+
+async def test_batch_never_asks_and_picks_allow_always():
+    emitted = Emitted()
+    broker = PermissionBroker(1, "auto", emitted)
+    assert await broker.ask(1, req("execute"), 60) == Reply("selected", "always")
+    assert await broker.ask(1, req(None, "question"), 60) == Reply("declined")
+    assert emitted == []
+
+
+async def test_a_person_answers_once_and_the_resolution_names_them():
+    emitted = Emitted()
+    broker = PermissionBroker(3, "ask", emitted)
+    asked = asyncio.ensure_future(broker.ask(2, req(), 120))
+    await asyncio.sleep(0)
+    [(type_, opened, turn_no)] = emitted
+    assert (type_, turn_no, opened["request_id"], opened["timeout_s"]) == ("request.opened", 2, "r3-1", 120)
+    assert (opened["tool_kind"], [o["option_id"] for o in opened["options"]]) == ("edit", ["allow", "always", "reject"])
+    broker.answer(answer("r3-1", "deny", reason="not that file"))
+    broker.answer(answer("r3-1", "allow_once"))
+    assert await asked == Reply("selected", "reject", reason="not that file")
+    assert emitted.types() == ["request.opened", "request.resolved"]
+    resolved = emitted[1][1]
+    assert (resolved["outcome"], resolved["by"], resolved["actor"], resolved["answer_id"]) == \
+        ("denied", "person", "alice", "cmd-r3-1-deny")
+
+
+async def test_switching_to_auto_or_a_new_rule_releases_what_waits():
+    emitted = Emitted()
+    broker = PermissionBroker(1, "ask", emitted)
+    edit = asyncio.ensure_future(broker.ask(1, req("edit"), 120))
+    run = asyncio.ensure_future(broker.ask(1, req("execute", title="Run make"), 120))
+    await asyncio.sleep(0)
+    broker.set_rules((AllowRule(tool_kind="edit", title_prefix="Write"),))
+    assert await edit == Reply("selected", "allow")
+    assert not run.done()
+    broker.set_mode("auto")
+    assert await run == Reply("selected", "always")
+    assert [d["by"] for t, d, _ in emitted if t == "request.resolved"] == ["policy", "policy"]
+
+
+async def test_nobody_answering_denies_at_the_deadline_and_turn_end_cancels():
+    emitted = Emitted()
+    broker = PermissionBroker(1, "ask", emitted, timeout_s=1)
+    started = time.monotonic()
+    assert await broker.ask(1, req(), 600) == Reply("selected", "reject")
+    assert 0.9 < time.monotonic() - started < 3
+    question = asyncio.ensure_future(broker.ask(1, req(None, "question"), 600))
+    await asyncio.sleep(0)
+    broker.end_turn(1)
+    assert await question == Reply("cancelled")
+    assert [(d["outcome"], d["by"]) for t, d, _ in emitted if t == "request.resolved"] == \
+        [("denied", "timeout"), ("cancelled", "turn_end")]
+
+
+waits = st.lists(st.tuples(st.integers(0, 100), st.integers(0, 60), st.one_of(st.none(), st.integers(0, 60)),
+                           st.one_of(st.none(), st.integers(1, 80))), max_size=6)
+
+
+@given(waits, st.integers(0, 50), st.integers(0, 200))
+def test_the_runner_pauses_its_clock_by_the_control_planes_rule(spans, started, now):
+    base = datetime(2026, 10, 26, tzinfo=UTC)
+    at = lambda s: base + timedelta(seconds=s)  # noqa: E731
+    run = TurnRunRow(turn_no=1, attempt_no=1, started_at=at(started))
+    rows, floats = [], []
+    for i, (opened, waited, resolved_after, timeout) in enumerate(spans):
+        resolved = None if resolved_after is None else opened + resolved_after
+        if (resolved if resolved is not None else opened) > now or opened > now:
+            continue
+        rows.append(PermissionRequestRow(attempt_no=1, request_id=f"r{i}", kind="permission", turn_no=1, title="t",
+                                         opened_at=at(opened), deadline=at(opened + timeout) if timeout else None,
+                                         resolved_at=at(resolved) if resolved is not None else None))
+        floats.append((float(opened), None if resolved is None else float(resolved),
+                       None if timeout is None else float(opened + timeout)))
+    want = (turn_deadline(run, rows, 0, at(now)) - at(started)).total_seconds()
+    assert paused_s(floats, float(started), float(now)) == want
+
+
+# --------------------------------------------------------------------------- streaming redaction
+
+
+def learned() -> Redactor:
+    r = Redactor()
+    r.learn({"env:KEY": "stub-key-VALUE-0123456789"})
+    return r
+
+
+FRAGMENTS = ["hello ", "stub-key-VALUE-0123456789", "stub-key-", "VALUE-0123456789", "sk-ant-oat01-", "ABCDEFGH",
+             "IJKLMNOPQRSTUVWXYZ", "sk-ant-", "sk", "-", " ", ".", "\n", '"accessToken": "', '"refreshToken"', ": ",
+             '"', "{", "}", "x", "s", "k", "0123456789abcdef"]
+
+
+@settings(max_examples=400, deadline=None)
+@given(st.lists(st.sampled_from(FRAGMENTS), max_size=30), st.lists(st.integers(0, 400), max_size=12))
+def test_stream_redaction_matches_whole_text_redaction_for_any_chunking(parts, cuts):
+    redactor = learned()
+    text = "".join(parts)
+    marks = sorted({0, len(text), *(c % (len(text) + 1) for c in cuts)})
+    stream = StreamRedactor(redactor)
+    out = [stream.push(text[a:b]) for a, b in zip(marks, marks[1:])] + [stream.end()]
+    joined = "".join(piece for _, piece in out)
+    assert joined == redactor.text(text)
+    assert [offset for offset, _ in out] == [sum(len(p) for _, p in out[:i]) for i in range(len(out))]
+    assert "stub-key-VALUE-0123456789" not in joined
+
+
+def test_a_secret_split_across_chunks_never_shows_its_parts():
+    stream = StreamRedactor(Redactor())
+    emitted = [stream.push("the key is sk-ant-oat01-STUB"), stream.push("SECRETSTUBSECRET2 and more"), stream.end()]
+    assert [text for _, text in emitted] == ["the key is ", "[redacted] and more", ""]
+    assert CLAUDE_TOKEN.search("".join(t for _, t in emitted)) is None
+
+
+def test_ordinary_text_is_never_held_back():
+    stream = StreamRedactor(learned())
+    assert stream.push("plain words.") == (0, "plain words.")
+    assert stream.push(" More.") == (12, " More.")
+
+
+# --------------------------------------------------------------------------- deltas and the link
+
+
+def test_a_long_delta_splits_with_advancing_offsets():
+    text = "".join(chr(65 + i % 26) for i in range(DELTA_MAX_CHARS * 2 + 10))
+    frames = split_delta(4, "m:1", "text", 100, text)
+    assert [len(f.text) for f in frames] == [DELTA_MAX_CHARS, DELTA_MAX_CHARS, 10]
+    assert [f.offset for f in frames] == [100, 100 + DELTA_MAX_CHARS, 100 + 2 * DELTA_MAX_CHARS]
+    assert "".join(f.text for f in frames) == text
+
+
+def test_link_url_follows_the_ingest_scheme():
+    assert link_url("http://dispatch-api.aidlc-system:8081/", "T", 2) == \
+        "ws://dispatch-api.aidlc-system:8081/internal/v1/attempts/T/2/link"
+    assert link_url("https://x", "T", 1).startswith("wss://x/")
+
+
+class FakeLinkServer:
+    """Ingest's side of the link. `script(self)` is the desired DirectiveSet (or GONE); it is pushed after each
+    Hello and whenever it changes, the way directives_for's set is."""
+
+    def __init__(self, script: Callable | None = None, ack: bool = True) -> None:
+        self.script = script or (lambda f: None)
+        self.ack = ack
+        self.events: dict[int, RunnerEvent] = {}
+        self.deltas: list[Delta] = []
+        self.hellos: list[Hello] = []
+        self.states: list[LinkState] = []
+        self.sent_events: list[int] = []  # every seq received, with repeats
+        self.connects = 0
+        self.bad_auth = 0
+        self.refuse: int | None = None  # HTTP status for the next upgrade
+        self.conn: ServerConnection | None = None
+        self.pushed: DirectiveSet | None = None
+        self.turns: dict[int, TurnReport] = {}
+        self.server = None
+
+    async def start(self) -> str:
+        self.server = await serve(self.handle, "127.0.0.1", 0, process_request=self.check)
+        port = self.server.sockets[0].getsockname()[1]
+        return f"ws://127.0.0.1:{port}{BASE}/link"
+
+    async def stop(self) -> None:
+        self.server.close()
+        await self.server.wait_closed()
+
+    def check(self, conn: ServerConnection, request) -> Response | None:
+        if request.headers.get("Authorization") != f"Bearer {GRANT}":
+            self.bad_auth += 1
+        if self.refuse is not None:
+            return Response(self.refuse, "refused", Headers(), b"")
+        return None
+
+    async def handle(self, conn: ServerConnection) -> None:
+        self.connects += 1
+        self.conn, self.pushed = conn, None
+        async for raw in conn:
+            frame = RUNNER_FRAME.validate_json(raw)
+            if isinstance(frame, Hello):
+                self.hellos.append(frame)
+            elif isinstance(frame, LinkState):
+                self.states.append(frame)
+            elif isinstance(frame, Events):
+                for e in frame.events:
+                    self.sent_events.append(e.seq)
+                    self.events.setdefault(e.seq, e)
+                if self.ack:
+                    upto = max(s for s in self.events if all(k in self.events for k in range(s + 1)))
+                    await conn.send(json.dumps({"type": "ack", "upto_seq": upto}))
+            else:
+                self.deltas.append(frame)
+            await self.tick()
+
+    async def tick(self) -> None:
+        want = self.script(self)
+        if want is GONE:
+            await self.conn.close(LINK_GONE, "attempt not live")
+        elif want is not None and want != self.pushed:
+            self.pushed = want
+            await self.conn.send(Directives(set=want).model_dump_json())
+
+    async def push(self, dset: DirectiveSet) -> None:
+        self.pushed = dset
+        await self.conn.send(Directives(set=dset).model_dump_json())
+
+    def of(self, type_: str, turn_no: int | None = None) -> list[RunnerEvent]:
+        return [e for _, e in sorted(self.events.items())
+                if e.type == type_ and (turn_no is None or e.turn_no == turn_no)]
+
+    def types(self, turn_no: int | None = None) -> list[str]:
+        return [e.type for _, e in sorted(self.events.items()) if turn_no is None or e.turn_no == turn_no]
+
+
+async def wait_until(cond: Callable[[], bool], within_s: float = 10) -> None:
+    give_up = time.monotonic() + within_s
+    while not cond():
+        assert time.monotonic() < give_up, "condition not met in time"
+        await asyncio.sleep(0.02)
+
+
+def a_link(url: str) -> Link:
+    link = Link("http://unused", TASK_ID, 1, GRANT, Redactor().scrub, retry_s=3)
+    link.url = url
+    return link
+
+
+async def test_link_resends_every_unacked_event_after_a_reconnect():
+    fake = FakeLinkServer(ack=False)
+    link = a_link(await fake.start())
+    link.start()
+    try:
+        link.emit("runner.started", {})
+        link.emit("turn.started", {}, 1)
+        await wait_until(lambda: len(fake.sent_events) == 2)
+        fake.ack = True
+        await fake.conn.close(1011, "restart")
+        await wait_until(lambda: fake.connects == 2 and len(fake.sent_events) >= 4)
+        await link.flush(5)
+        link.emit("turn.finished", {}, 1)
+        await link.flush(5)
+    finally:
+        link.abort()
+        await fake.stop()
+    assert fake.sent_events[:4] == [0, 1, 0, 1]
+    assert sorted(fake.events) == [0, 1, 2]
+    assert len(fake.hellos) == 2 and fake.bad_auth == 0
+
+
+async def test_link_drops_deltas_while_down_and_coalesces_them_while_up():
+    fake = FakeLinkServer()
+    link = a_link(await fake.start())
+    link.delta(1, "m:a", "text", 0, "lost")
+    link.start()
+    try:
+        await wait_until(lambda: fake.hellos)
+        for i, piece in enumerate(["ab", "cd", "ef"]):
+            link.delta(1, "m:a", "text", 4 + 2 * i, piece)
+        await wait_until(lambda: fake.deltas)
+        await asyncio.sleep(0.1)
+    finally:
+        link.abort()
+        await fake.stop()
+    assert [(d.offset, d.text) for d in fake.deltas] == [(4, "abcdef")]
+
+
+@pytest.mark.parametrize("end", ["http_410", "close_4410"])
+async def test_link_ends_gone_when_the_attempt_is_not_live(end):
+    fake = FakeLinkServer(lambda f: GONE if end == "close_4410" else None)
+    if end == "http_410":
+        fake.refuse = 410
+    link = a_link(await fake.start())
+    link.start()
+    try:
+        with pytest.raises(Gone):
+            await asyncio.wait_for(link.next_set(), 5)
+    finally:
+        link.abort()
+        await fake.stop()
+    assert link.gone.is_set()
+
+
+# --------------------------------------------------------------------------- the daemon, live
+
+
+def dset(turn=None, *, rev: int = 1, mode: str = "auto", model: str | None = None, answers=(), steers=(),
+         rules=()) -> DirectiveSet:
+    return DirectiveSet(settings=ApplySettings(rev=rev, settings=LiveSettings(mode=mode, model=model)), rules=rules,
+                        answers=answers, steers=steers, turn=turn)
+
+
+def run(n: int, instruction: str = "Implement Unit 'orders'.", timeout_s: int = 60) -> RunTurn:
+    return RunTurn(turn_no=n, instruction=instruction, timeout_s=timeout_s)
+
+
+def turns(*instructions: str, mode: str = "auto", timeout_s: int = 60) -> Callable:
+    """Run each instruction as the next turn once the previous one is reported, then close."""
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        for n, instruction in enumerate(instructions, 1):
+            if n not in f.turns:
+                return dset(run(n, instruction, timeout_s), mode=mode)
+        return dset(Close(reason="user"), mode=mode)
+    return script
+
+
+class LiveHarness:
+    """The daemon against FakeLinkServer for the link and a threaded HTTP server for /input and the reports."""
+
+    def __init__(self, tmp_path: Path, git_url: str, gateway: FakeGateway, script: Callable, mode: str = "auto",
+                 verify: tuple[str, ...] = (VERIFY,), permission_timeout_s: int | None = None) -> None:
+        self.link = FakeLinkServer(script)
+        inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None,
+                          verify_commands=verify, agent={"kind": "stub", "stub_sleep_s": 0},
+                          live={"mode": mode, "permission_timeout_s": permission_timeout_s}).model_dump(mode="json")
+        self.final: FinalReport | None = None
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, code: int, body: object = None) -> None:
+                data = json.dumps(body).encode() if body is not None else b""
+                self.send_response(code)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                assert urlparse(self.path).path == f"{BASE}/input"
+                self._reply(200, inp)
+
+            def do_PUT(self):
+                path = urlparse(self.path).path.removeprefix(BASE)
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                if path == "/report":
+                    fake.final = FinalReport.model_validate(body)
+                else:
+                    report = TurnReport.model_validate(body)
+                    fake.link.turns[report.turn_no] = report
+                self._reply(200, {})
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.cfg = Config(
+            grant=GRANT, ingest_url=f"http://127.0.0.1:{self.http.server_port}", gateway_url=gateway.url,
+            git_url=git_url, egress_proxy_url=None, home=tmp_path / "home", workspace=tmp_path / "repo",
+            runner_dir=tmp_path / "runner", path=os.environ["PATH"], lang="C.UTF-8", gateway_wait_s=5,
+            ingest_retry_s=3)
+
+    async def run(self, monkeypatch, timeout: float = 90) -> int:
+        url = await self.link.start()
+
+        class TestLink(Link):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.url = url
+
+        monkeypatch.setattr(daemon_mod, "Link", TestLink)
+        try:
+            return await asyncio.wait_for(daemon(self.cfg), timeout)
+        finally:
+            await self.link.stop()
+            self.http.shutdown()
+
+    def everything(self) -> str:
+        f = self.link
+        parts = [e.model_dump_json() for e in f.events.values()] + [d.model_dump_json() for d in f.deltas]
+        parts += [t.model_dump_json() for t in f.turns.values()]
+        return "\n".join(parts + ([self.final.model_dump_json()] if self.final else []))
+
+    def texts(self, turn_no: int) -> dict[str, str]:
+        """Each stream's durable text, by offset, checked gapless."""
+        out: dict[str, str] = {}
+        for e in self.link.of("agent.text", turn_no) + self.link.of("agent.thought", turn_no):
+            assert e.data["offset"] == len(out.get(e.data["stream"], "")), "durable chunks are gapless"
+            out[e.data["stream"]] = out.get(e.data["stream"], "") + e.data["text"]
+        return out
+
+
+async def test_live_batch_runs_turns_on_one_agent_and_never_asks(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, turns("Add refunds [stub:ask] [stub:stream]", "Add tests"))
+    assert await h.run(monkeypatch) == 0
+    f = h.link
+    t1, t2 = f.turns[1], f.turns[2]
+    assert (t1.status, t1.verification_passed) == (t2.status, t2.verification_passed) == ("succeeded", True)
+    assert t1.agent_session_ref and t2.agent_session_ref == t1.agent_session_ref, "one ACP session for the attempt"
+    assert "src/aidlc_01jbx3live_t1.py" in t1.patch and "tests/test_aidlc_01jbx3live_t2.py" in t2.patch
+    assert "request.opened" not in f.types(), "batch has nobody to ask"
+    assert h.final.digest.status == "closed" and sorted(f.events) == list(range(len(f.events)))
+    assert f.types(1)[:2] == ["user.message", "turn.started"] and f.types(1)[-1] == "turn.finished"
+    [settings_event] = f.of("session.settings")
+    assert settings_event.data["applied"] and settings_event.data["rev"] == 1
+    texts = h.texts(1)
+    assert any("Line 199 of a long streamed reply." in t for t in texts.values())
+    for stream, text in texts.items():
+        deltas = sorted((d for d in f.deltas if d.stream == stream), key=lambda d: d.offset)
+        assert all(text[d.offset:d.offset + len(d.text)] == d.text for d in deltas), "both lanes agree"
+    assert [e.data["status"] for e in f.of("agent.tool_call", 1)] == ["pending", "in_progress", "completed"]
+    assert f.hellos[0].ready is False and f.states[0].ready is True and f.bad_auth == 0
+
+
+def answering(decision: str, mode: str = "ask", **kw) -> Callable:
+    """One turn; once the agent asks, a person answers it, and keeps answering in every later set."""
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 in f.turns:
+            return dset(Close(reason="user"), mode=mode)
+        opened = f.of("request.opened")
+        answers = tuple(answer(e.data["request_id"], decision, **kw) for e in opened)
+        return dset(run(1, "Add refunds [stub:ask]" if decision != "answer" else "Name it [stub:question]"),
+                    mode=mode, answers=answers)
+    return script
+
+
+async def test_live_a_person_allows_the_write_once(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, answering("allow_once"), mode="ask")
+    assert await h.run(monkeypatch) == 0
+    f = h.link
+    assert f.turns[1].status == "succeeded" and "src/aidlc_01jbx3live_t1.py" in f.turns[1].patch
+    [opened] = f.of("request.opened", 1)
+    [resolved] = f.of("request.resolved", 1)
+    assert opened.data["rule_prefix"] == "Write" and opened.data["tool_kind"] == "edit"
+    assert (resolved.data["outcome"], resolved.data["by"], resolved.data["actor"], resolved.data["option_id"]) == \
+        ("allowed", "person", "alice", "allow")
+
+
+async def test_live_a_denied_write_is_skipped_and_the_reason_reaches_the_agent(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, answering("deny", reason="use the ledger module"), mode="ask",
+                    verify=())
+    assert await h.run(monkeypatch) == 0
+    report = h.link.turns[1]
+    assert report.status == "succeeded" and report.patch is None
+    assert "not written: use the ledger module" in "".join(h.texts(1).values())
+
+
+async def test_live_a_question_answer_reaches_the_agent(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, answering("answer", values={"name": "refunds"}), mode="ask")
+    assert await h.run(monkeypatch) == 0
+    [opened] = h.link.of("request.opened", 1)
+    assert opened.data["kind"] == "question"
+    assert "answer: refunds" in "".join(h.texts(1).values())
+
+
+async def test_live_waiting_on_a_person_does_not_count_against_the_turn(tmp_path, git_url, gateway, monkeypatch):
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 in f.turns:
+            return dset(Close(reason="user"), mode="ask")
+        opened = [e for e in f.of("request.opened") if time.monotonic() - asked.setdefault(e.seq, time.monotonic()) > 3]
+        return dset(run(1, "Add refunds [stub:ask]", timeout_s=2), mode="ask",
+                    answers=tuple(answer(e.data["request_id"]) for e in opened))
+
+    asked: dict[int, float] = {}
+    h = LiveHarness(tmp_path, git_url, gateway, script, mode="ask")
+    # LivePolicy allows no request timeout under 30 s; this one outlives the turn's own 2 s.
+    monkeypatch.setattr(daemon_mod, "PermissionBroker", lambda n, mode, emit, _t: PermissionBroker(n, mode, emit, 6))
+
+    async def nudge():  # the fake only recomputes on a frame, so keep it looking while nobody answers
+        while 1 not in h.link.turns:
+            await asyncio.sleep(0.2)
+            if h.link.conn is not None:
+                await h.link.tick()
+
+    nudger = asyncio.ensure_future(nudge())
+    try:
+        assert await h.run(monkeypatch) == 0
+    finally:
+        nudger.cancel()
+    assert h.link.turns[1].status == "succeeded", h.link.turns[1].reason
+    [resolved] = h.link.of("request.resolved", 1)
+    assert resolved.data["by"] == "person"
+
+
+async def test_live_interrupt_stops_the_turn_and_the_next_runs_in_one_session(tmp_path, git_url, gateway, monkeypatch):
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 not in f.turns:
+            ticking = any("tick 2" in d.text for d in f.deltas)
+            return dset(Interrupt(turn_no=1) if ticking else run(1, "Think [stub:slow]"))
+        return turns("unused", "Add tests")(f)
+
+    h = LiveHarness(tmp_path, git_url, gateway, script)
+    assert await h.run(monkeypatch) == 0
+    t1, t2 = h.link.turns[1], h.link.turns[2]
+    assert (t1.status, t1.reason) == ("interrupted", "interrupted by directive")
+    assert t2.status == "succeeded" and t2.agent_session_ref == t1.agent_session_ref
+    assert "agent.restarted" not in h.link.types()
+
+
+async def test_live_an_agent_ignoring_cancel_is_respawned_and_goes_on(tmp_path, git_url, gateway, monkeypatch):
+    monkeypatch.setattr(daemon_mod, "CANCEL_GRACE_S", 1.0)
+
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 not in f.turns:
+            stuck = any("not listening" in d.text for d in f.deltas)
+            return dset(Interrupt(turn_no=1) if stuck else run(1, "Spin [stub:stuck]"))
+        return turns("unused", "Add tests")(f)
+
+    h = LiveHarness(tmp_path, git_url, gateway, script)
+    assert await h.run(monkeypatch) == 0
+    f = h.link
+    [restarted] = f.of("agent.restarted", 1)
+    assert restarted.data == {"reason": "the agent ignored session/cancel for 1s", "reloaded": True}
+    assert f.turns[1].status == "interrupted"
+    assert f.turns[2].status == "succeeded" and f.turns[2].agent_session_ref == f.turns[1].agent_session_ref
+
+
+async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, gateway, monkeypatch):
+    steer = Steer(steer_id="s-1", turn_no=1, text="name it refunds", actor="bob")
+
+    def script(f: FakeLinkServer) -> DirectiveSet:
+        if 1 in f.turns:
+            return dset(Close(reason="user"))
+        delivered = any(e.data.get("steer_id") for e in f.of("user.message"))
+        started = bool(f.of("turn.started"))
+        # A steer stays in the set until ingest records it delivered; resent sets must not deliver it twice.
+        return dset(run(1, "Wait [stub:steer]"), steers=(steer,) if started and not delivered else (),
+                    rules=(AllowRule(tool_kind="read", title_prefix=f"r{len(f.events)}"),) if started else ())
+
+    h = LiveHarness(tmp_path, git_url, gateway, script)
+    assert await h.run(monkeypatch) == 0
+    f = h.link
+    steers = [e.data for e in f.of("user.message", 1) if e.data["source"] == "steer"]
+    assert steers == [{"source": "steer", "steer_id": "s-1", "actor": "bob", "text": "name it refunds"}]
+    assert "# steered: name it refunds" in f.turns[1].patch
+
+
+async def test_live_a_secret_split_across_chunks_leaves_the_pod_redacted(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, turns("Leak it [stub:secret]"))
+    assert await h.run(monkeypatch) == 0
+    assert "STUBSECRET" not in h.everything() and "sk-ant-oat01" not in h.everything()
+    assert "the key is [redacted] and nothing else" in "".join(h.texts(1).values())
+
+
+async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, turns("Add refunds", mode="plan"), mode="plan")
+    assert await h.run(monkeypatch) == 0
+    report = h.link.turns[1]
+    assert (report.status, report.patch, report.verification_passed) == ("succeeded", None, None)
+    assert h.link.of("agent.plan", 1) and "verify.finished" not in h.link.types()
+    assert "A person may answer" in (tmp_path / "repo/.aidlc/TASK.md").read_text()
+
+
+async def test_live_a_resent_set_runs_nothing_twice(tmp_path, git_url, gateway, monkeypatch):
+    first = dset(run(1, "Add refunds"))
+    pushes = {"n": 0}
+
+    def script(f: FakeLinkServer):
+        if 1 in f.turns:
+            return dset(Close(reason="user"))
+        if f.of("turn.finished") and pushes["n"] < 3:
+            pushes["n"] += 1
+            f.pushed = None  # push the same set again
+        return first
+
+    h = LiveHarness(tmp_path, git_url, gateway, script)
+    assert await h.run(monkeypatch) == 0
+    assert len(h.link.of("turn.started")) == 1 and len(h.link.of("session.settings")) == 1
+
+
+async def test_live_link_gone_exits_without_a_final_report(tmp_path, git_url, gateway, monkeypatch):
+    def script(f: FakeLinkServer):
+        return GONE if f.of("turn.started") else dset(run(1, "Think [stub:slow]"))
+
+    h = LiveHarness(tmp_path, git_url, gateway, script)
+    assert await h.run(monkeypatch) == 0
+    assert h.final is None and 1 not in h.link.turns
