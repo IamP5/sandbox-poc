@@ -11,8 +11,12 @@ and dispatch-api (which sandboxes can reach on :8081) must not. It accepts no tr
   4. Frames are execd's PTY protocol, unchanged: binary 0x01 stdout / 0x02 stderr / 0x03 replay out,
      JSON stdin / resize / signal (or binary 0x00 stdin) in.
 
+Control of the terminal follows the live session's driver lease (domain.terminal_control_allowed): a control ticket
+is refused while another person drives, and when the driver changes hands (NOTIFY driver_lease) the old holder's
+controller is evicted. attach reads driver_lease and writes nothing of the live session.
+
 Close codes: 4401 bad ticket, 4403 not this person's terminal or not allowed to control, 4404 no live sandbox, 4409 another
-controller holds the lease (reason = who), 4410 evicted by a takeover.
+controller holds the lease (reason = who), 4410 evicted by a takeover or a driver change.
 """
 from __future__ import annotations
 
@@ -22,14 +26,16 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import httpx
 import uvicorn
 import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-from aidlc.dispatch.domain import Act, Actor, authorize
+from aidlc.dispatch.domain import Act, Actor, authorize, terminal_control_allowed
 from aidlc.dispatch.opensandbox_backend import EXECD_PORT, OpenSandboxConfig
 from aidlc.dispatch.store import AttachStore, create_pool, listen_forever
 
@@ -78,22 +84,36 @@ class Upstream:
 
 
 class Evictions:
-    """terminal_lease notifications ("<task_id>:<conn_id>") -> the evicted connection's event."""
+    """Open connections that must close. A terminal_lease notification names one ("<task_id>:<conn_id>"). A driver
+    change names a task, and every controller whose person may no longer control its terminal goes."""
 
     def __init__(self) -> None:
-        self.waiting: dict[str, asyncio.Event] = {}
+        self.waiting: dict[str, tuple[str | None, asyncio.Event]] = {}  # key -> (the controller's person, event)
 
     def notify(self, _channel: str, payload: str) -> None:
-        if event := self.waiting.get(payload):
-            event.set()
+        if watched := self.waiting.get(payload):
+            watched[1].set()
+
+    def evict_controllers(self, task_id: str, allowed: Callable[[str], bool]) -> None:
+        for key, (actor, event) in self.waiting.items():
+            if key.startswith(f"{task_id}:") and actor is not None and not allowed(actor):
+                event.set()
 
     @contextlib.contextmanager
-    def watch(self, task_id: str, conn_id: str):
-        event = self.waiting.setdefault(f"{task_id}:{conn_id}", asyncio.Event())
+    def watch(self, task_id: str, conn_id: str, controller: str | None = None):
+        """controller = the person, for a controlling connection; None for a viewer."""
+        _, event = self.waiting.setdefault(f"{task_id}:{conn_id}", (controller, asyncio.Event()))
         try:
             yield event
         finally:
             self.waiting.pop(f"{task_id}:{conn_id}", None)
+
+
+async def driver_changed(store: AttachStore, evictions: Evictions, task_id: str) -> None:
+    """driver_lease changed hands: control of the terminal follows the driver, so close the old holder's
+    controller with 4410. Viewers stay."""
+    lease, now = await store.driver_lease(task_id), datetime.now(UTC)
+    evictions.evict_controllers(task_id, lambda actor: terminal_control_allowed(lease, Actor(actor), now))
 
 
 @dataclass
@@ -170,6 +190,10 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
                 await audit("denied", {"why": "tenant is view-only"})
                 await ws.close(4403, "view only")
                 return
+            if not terminal_control_allowed(await store.driver_lease(ticket.task_id), Actor(ticket.actor), datetime.now(UTC)):
+                await audit("denied", {"why": "not_driver"})
+                await ws.close(4403, "another person drives this session")
+                return
             ok, holder = await store.take_lease(ticket.task_id, conn_id, ticket.actor, ticket.takeover)
             if not ok:
                 await audit("denied", {"holder": holder})
@@ -183,7 +207,7 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
         try:
             pty_id = await shared_pty(ticket.task_id, attempt_no, sandbox_id)
             url = deps.upstream.ws_url(sandbox_id, pty_id, viewer=not control)
-            with deps.evictions.watch(ticket.task_id, conn_id) as evicted:
+            with deps.evictions.watch(ticket.task_id, conn_id, ticket.actor if control else None) as evicted:
                 async with websockets.connect(url, additional_headers=deps.upstream.headers, max_size=2**22) as up:
                     await _relay(ws, up, control, counts, evicted, lambda: store.renew_lease(ticket.task_id, conn_id))
         except _Evicted:
@@ -258,7 +282,15 @@ async def main() -> None:
     pool = await create_pool(dsn, min_size=1, max_size=10)
     evictions = Evictions()
     deps = AttachDeps(AttachStore(pool), Upstream(OpenSandboxConfig.from_env()), evictions)
-    listener = asyncio.create_task(listen_forever(dsn, ["terminal_lease"], evictions.notify, lambda: None))
+    loop = asyncio.get_running_loop()
+
+    def on_notify(channel: str, payload: str) -> None:
+        if channel == "driver_lease":
+            loop.create_task(driver_changed(deps.store, evictions, payload))
+        else:
+            evictions.notify(channel, payload)
+
+    listener = asyncio.create_task(listen_forever(dsn, ["terminal_lease", "driver_lease"], on_notify, lambda: None))
     server = uvicorn.Server(uvicorn.Config(build_attach_app(deps), host="0.0.0.0", port=8082, proxy_headers=False, ws_ping_interval=20))
     try:
         await server.serve()

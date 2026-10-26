@@ -2,10 +2,13 @@
 role, and db/schema.sql's column grants make every other write fail.
 
   ApiStore         aidlc_api         runs, tasks, turns, cancel/close/resume requests, tickets, tenant switches,
-                                     consent, seat status (never a blob), deposit tickets, the revoke; ingest:
-                                     events, turn runs and reports, final reports, runner heartbeat and signed_in
+                                     consent, seat status (never a blob), deposit tickets, the revoke, a person's
+                                     live commands and the driver lease; ingest: events and the rows they project,
+                                     turn runs and reports, final reports, the runner link (heartbeat, signed_in,
+                                     link_epoch)
   ReconcilerStore  aidlc_reconciler  attempts, turn.published_sha, task.phase / phase_reason / terminal_at
-  AttachStore      aidlc_attach      ticket redemption, the shared PTY, the controller lease, the audit
+  AttachStore      aidlc_attach      ticket redemption, the shared PTY, the controller lease, the audit; reads the
+                                     driver lease
 """
 from __future__ import annotations
 
@@ -1341,6 +1344,10 @@ class AttachStore:
 
     async def release_lease(self, task_id: str, conn_id: str) -> None:
         await self.pool.execute("DELETE FROM terminal_lease WHERE task_id = $1 AND conn_id = $2", task_id, conn_id)
+
+    async def driver_lease(self, task_id: str) -> DriverLease | None:
+        row = await self.pool.fetchrow("SELECT actor, lease_until FROM driver_lease WHERE task_id = $1", task_id)
+        return DriverLease(row["actor"], row["lease_until"]) if row else None
 
     async def tenant_allows_control(self, tenant_id: str) -> bool:
         return bool(await self.pool.fetchval("SELECT terminal_control FROM tenant WHERE id = $1", tenant_id))

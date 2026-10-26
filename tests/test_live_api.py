@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from datetime import UTC, datetime, timedelta
 from contextlib import asynccontextmanager
 
 import pytest
@@ -30,13 +31,15 @@ from test_api import (  # noqa: F401 - fixtures
     rec,
     sub_task,
     turn_report,
+    websocket_session,
 )
 
 from aidlc.contracts import LINK_GONE, LINK_PATH, LINK_SUPERSEDED, Delta, LinkState, TurnReport
 from aidlc.dispatch import live
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
-from aidlc.dispatch.domain import CloseReason, Outcome, OutcomeKind
-from aidlc.dispatch.store import ApiStore
+from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed
+from aidlc.dispatch.domain import CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
+from aidlc.dispatch.store import ApiStore, AttachStore, Ticket
 from aidlc.live_protocol import PROTOCOL
 
 pytest_plugins = ["test_cp_pg"]
@@ -646,3 +649,57 @@ async def test_a_teammate_may_watch_a_subscription_task_but_not_drive_it(api_poo
         assert snapshot["driver"]["you"] == "watcher"
         assert (await mate.command({"kind": "send", "text": "x"}, "m-1"))["error"] == "not_owner"
         await mate.close()
+
+
+# --------------------------------------------------------------------------- the terminal follows the driver
+
+
+class _DrivenAttachStore:
+    """attach's store for one gateway task whose driver lease ben holds."""
+
+    def __init__(self, driver: str = "ben") -> None:
+        self.lease = DriverLease(driver, datetime.now(UTC) + timedelta(seconds=30))
+        self.audits: list[tuple] = []
+
+    async def redeem(self, ticket: str) -> Ticket:
+        return Ticket("t1", "acme", "ana", "control", False)
+
+    async def live_attempt(self, task_id: str) -> tuple[int, str]:
+        return 1, "sb-1"
+
+    async def task_spec(self, task_id: str) -> TaskSpec:
+        return TaskSpec(key="k", repo={"name": "demo"}, instruction="go", interactive=True)
+
+    async def tenant_allows_control(self, tenant_id: str) -> bool:
+        return True
+
+    async def driver_lease(self, task_id: str) -> DriverLease:
+        return self.lease
+
+    async def audit(self, task_id, attempt_no, actor, mode, action, detail=None) -> None:
+        self.audits.append((actor, action, detail))
+
+
+async def test_attach_refuses_terminal_control_while_another_person_drives():
+    store = _DrivenAttachStore()
+    sent = await websocket_session(build_attach_app(AttachDeps(store, upstream=None, evictions=Evictions())),
+                                   json.dumps({"type": "auth", "ticket": "t"}))
+    assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == 4403
+    assert store.audits == [("ana", "denied", {"why": "not_driver"})]
+
+
+async def test_a_driver_change_evicts_only_the_old_holders_terminal_controller():
+    evictions = Evictions()
+    with evictions.watch("t1", "c-ana", "ana") as ana, evictions.watch("t1", "c-ben", "ben") as ben, \
+            evictions.watch("t1", "c-view", None) as viewer, evictions.watch("t2", "c-ana2", "ana") as elsewhere:
+        await driver_changed(_DrivenAttachStore("ben"), evictions, "t1")
+        assert (ana.is_set(), ben.is_set(), viewer.is_set(), elsewhere.is_set()) == (True, False, False, False)
+
+
+async def test_attach_reads_the_driver_lease(api, admin, attach_pool):
+    task = await new_task(api)
+    store = AttachStore(attach_pool)
+    assert await store.driver_lease(task["id"]) is None
+    await admin.execute("INSERT INTO driver_lease (task_id, actor, lease_until) VALUES ($1, 'ana', now() + interval '30 s')",
+                        task["id"])
+    assert (await store.driver_lease(task["id"])).actor == "ana"
