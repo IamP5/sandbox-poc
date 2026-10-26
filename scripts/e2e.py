@@ -415,8 +415,10 @@ def s_lost() -> None:
 
 
 def s_agents() -> None:
-    """The real Claude Code, Copilot and Codex CLIs run in the sandbox against the gateway's canned answers."""
-    r = post_run([task(f"real-{a.replace('_', '-')}", "Reply with one short sentence.", agent=a) for a in ("claude_code", "copilot", "codex")])
+    """The real Claude Code, Copilot and Codex ACP agents in the sandbox, against the gateway's canned answers: a
+    batch turn runs in mode auto and streams; an interactive turn in mode ask round-trips a permission request."""
+    agents = ("claude_code", "copilot", "codex")
+    r = post_run([task(f"real-{a.replace('_', '-')}", "Reply with one short sentence.", agent=a) for a in agents])
     check(r.status_code == 201, "agents: claude_code, copilot and codex accepted", r.text[:300])
     if r.status_code != 201:
         return
@@ -424,10 +426,50 @@ def s_agents() -> None:
     views = wait_tasks(list(ids.values()), 300)
     for key, tid in ids.items():
         v = views[tid]
-        check(v["state"] == "succeeded" and v["turns"][0]["state"] == "succeeded", f"agents: {key} CLI finished a turn in the sandbox",
+        check(v["state"] == "succeeded" and v["turns"][0]["state"] == "succeeded", f"agents: {key} finished a batch turn in the sandbox",
               (v["state"], v["reason"], v["turns"]))
-        msgs = psql(f"SELECT count(*) FROM event WHERE task_id = '{tid}' AND type = 'agent.text'")
-        check(msgs != ["0"], f"agents: {key} streamed its messages", msgs)
+        counts = dict(row.split("|") for row in psql(
+            f"SELECT type, count(*) FROM event WHERE task_id = '{tid}' AND type IN ('agent.text', 'session.settings') GROUP BY type"))
+        check(counts.get("session.settings", "0") != "0", f"agents: {key} ran as a live ACP agent", counts)
+        check(counts.get("agent.text", "0") != "0", f"agents: {key} streamed agent.text", counts)
+
+    git = asyncio.Lock()  # turn_commit port-forwards on one fixed local port
+
+    async def asks(agent: str) -> None:
+        """Mode ask: the canned model calls the agent's shell tool, the agent asks, alice allows, the command's file
+        lands in the turn's commit, and the agent's text streams."""
+        body = live_task(f"ask-{agent.replace('_', '-')}", "[canned:shell] Write canned.txt.", mode="ask")
+        body["agent"], body["verify_commands"] = {"kind": agent}, []
+        tid = await asyncio.to_thread(post_live, body)
+        c = Live(tid, "alice")
+        await c.open()
+        try:
+            opened = await c.until(lambda f: is_event(f, "request.opened", 1), 300)
+            data = opened["data"]
+            check(data["kind"] == "permission" and data["tool_kind"] == "execute" and "canned" in json.dumps(data),
+                  f"agents: {agent} in mode ask asked before running its shell tool", data)
+            receipt = await c.command({"kind": "answer", "request_id": data["request_id"], "decision": "allow_once"})
+            resolved = await c.until(lambda f: is_event(f, "request.resolved", request_id=data["request_id"]), 30)
+            check(receipt["ok"] and resolved["data"]["outcome"] == "allowed" and resolved["data"]["actor"] == "alice",
+                  f"agents: {agent} took alice's allow_once", (receipt, resolved["data"]))
+            done = await finished(c, 1, 300)
+            check(done["data"]["status"] == "succeeded", f"agents: {agent}'s permission-gated turn succeeded", done["data"])
+            said = "".join(f["data"]["text"] for f in c.seen() if is_event(f, "agent.text", 1))
+            check("Stub reply from aidlc llm-gateway" in said, f"agents: {agent} streamed agent.text after its tool ran",
+                  said[-200:])
+            await wait_idle(tid, 1)
+            async with git:
+                show = await asyncio.to_thread(turn_commit, tid, 1)
+            check("+++ b/canned.txt" in show, f"agents: {agent}'s allowed command wrote canned.txt into the turn's commit",
+                  show[:300])
+        finally:
+            await c.close()
+            await cancel(tid)
+
+    async def all_ask() -> None:
+        await asyncio.gather(*(asks(a) for a in agents))
+
+    asyncio.run(all_ask())
 
 
 def s_kiro_gate() -> None:
