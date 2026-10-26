@@ -24,16 +24,32 @@ from typing import Any
 import asyncpg
 
 from aidlc.broker.sealing import seat_context
-from aidlc.contracts import SUBSCRIPTIONS, AgentKind, Blocker, Directive, FinalReport, RunnerInput, TurnReport, Wait
+from aidlc.contracts import (
+    SUBSCRIPTIONS,
+    AgentKind,
+    AllowRule,
+    Blocker,
+    DirectiveSet,
+    FinalReport,
+    LiveSettings,
+    RunnerInput,
+    TurnReport,
+)
 from aidlc.dispatch.domain import (
     AttemptRef,
     AttemptRow,
+    AttemptView,
     CloseReason,
+    OpenRequest,
     Outcome,
     PermissionAnswerRow,
     PermissionRequestRow,
+    ResolveRequest,
+    RowEffect,
     SandboxPhase,
     SeatKey,
+    SettingsApplied,
+    SteerDelivered,
     SteerRow,
     TaskPhase,
     TaskRow,
@@ -43,7 +59,7 @@ from aidlc.dispatch.domain import (
     TurnRunRow,
     accepts_follow_up,
     blocker_of,
-    directive_for,
+    directives_for,
     initial_settings,
     live_policy,
 )
@@ -114,6 +130,10 @@ class Refused(Exception):
 
 class AttemptGone(Exception):
     """The attempt is not the task's live attempt any more (ingest answers 410)."""
+
+
+class LinkSuperseded(Exception):
+    """A newer runner link for the attempt took over (attempt.link_epoch moved on)."""
 
 
 @dataclass(frozen=True)
@@ -635,52 +655,90 @@ class ApiStore:
                            start_sha=row["start_sha"], context=spec.context, verify_commands=spec.verify_commands,
                            agent=spec.agent, live=live_policy(spec))
 
-    async def poll(self, task_id: str, attempt_no: int, current: int | None, ready: bool,
-                   signed_in: bool | None = None) -> Directive:
-        """One inbox answer. Records the heartbeat, the runner's signed_in (None = it did not say), and the hand-out
-        when the answer is a turn. Handing a blocked turn out again resets its row by compare-and-set on the blocked
-        report; a poll that loses that race answers Wait and the next poll sees the winner's row."""
-        async with self.pool.acquire() as conn, conn.transaction():
-            arow = await conn.fetchrow(
-                """UPDATE attempt SET runner_seen_at = now(),
-                     runner_ready_at = CASE WHEN $3 AND runner_ready_at IS NULL THEN now() ELSE runner_ready_at END,
-                     signed_in_changed_at = CASE WHEN $4::bool IS DISTINCT FROM signed_in AND $4::bool IS NOT NULL
-                                                 THEN now() ELSE signed_in_changed_at END,
-                     signed_in = coalesce($4::bool, signed_in)
-                   WHERE task_id = $1 AND attempt_no = $2
-                   RETURNING *""",
-                task_id, attempt_no, ready, signed_in,
-            )
-            if arow is None:
-                raise UnknownTask(task_id)
-            task = await conn.fetchrow("SELECT spec, resume_requested_at FROM task WHERE id = $1", task_id)
-            turns = tuple(_turn_row(r) for r in await conn.fetch("SELECT * FROM turn WHERE task_id = $1 ORDER BY turn_no", task_id))
-            runs = tuple(_run_row(r) for r in await conn.fetch(
-                "SELECT * FROM turn_run WHERE task_id = $1 ORDER BY attempt_no, turn_no", task_id))
-            directive, handed = directive_for(_spec(task["spec"]), _attempt_row(arow), turns, runs, current,
-                                              now=datetime.now(UTC), resume_requested_at=task["resume_requested_at"])
-            changed = arow["runner_seen_at"] in (arow["runner_ready_at"], arow["signed_in_changed_at"])  # on this poll
-            if handed is not None and handed.retry:
-                blocked = next(r for r in runs if (r.attempt_no, r.turn_no) == (attempt_no, handed.turn_no))
-                reset = await conn.fetchval(
-                    """UPDATE turn_run SET report = NULL, received_at = NULL, started_at = now(), tries = tries + 1
-                       WHERE task_id = $1 AND turn_no = $2 AND attempt_no = $3
-                         AND report->>'status' = 'blocked' AND received_at = $4
-                       RETURNING 1""",
-                    task_id, handed.turn_no, attempt_no, blocked.received_at,
-                )
-                if reset is None:
-                    return Wait()
-                changed = True
-            elif handed is not None:
-                await conn.execute(
-                    "INSERT INTO turn_run (task_id, turn_no, attempt_no) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                    task_id, handed.turn_no, attempt_no,
-                )
-                changed = True
-            if changed:
-                await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
-            return directive
+    async def open_link(self, task_id: str, attempt_no: int) -> int:
+        """A runner link connected: it takes the attempt's next epoch. The NOTIFY wakes an older link of the same
+        attempt on any replica, which sees the epoch move on and closes itself."""
+        row = await self.pool.fetchrow(
+            """WITH u AS (
+                 UPDATE attempt SET link_epoch = link_epoch + 1 WHERE task_id = $1 AND attempt_no = $2
+                 RETURNING link_epoch)
+               SELECT link_epoch, pg_notify('attempt_inbox', $1) FROM u""",
+            task_id, attempt_no,
+        )
+        if row is None:
+            raise UnknownTask(task_id)
+        return row["link_epoch"]
+
+    async def record_link(self, task_id: str, attempt_no: int, ready: bool, signed_in: bool | None) -> None:
+        """What the runner said in Hello or LinkState, and a heartbeat: runner_seen_at, runner_ready_at once,
+        signed_in (None = it did not say) with the time it last flipped."""
+        row = await self.pool.fetchrow(
+            """UPDATE attempt SET runner_seen_at = now(),
+                 runner_ready_at = CASE WHEN $3 AND runner_ready_at IS NULL THEN now() ELSE runner_ready_at END,
+                 signed_in_changed_at = CASE WHEN $4::bool IS DISTINCT FROM signed_in AND $4::bool IS NOT NULL
+                                             THEN now() ELSE signed_in_changed_at END,
+                 signed_in = coalesce($4::bool, signed_in)
+               WHERE task_id = $1 AND attempt_no = $2
+               RETURNING runner_seen_at, runner_ready_at, signed_in_changed_at""",
+            task_id, attempt_no, ready, signed_in,
+        )
+        if row is None:
+            raise UnknownTask(task_id)
+        if row["runner_seen_at"] in (row["runner_ready_at"], row["signed_in_changed_at"]):  # changed just now
+            await self.pool.execute("SELECT pg_notify('task_changed', $1)", task_id)
+
+    async def touch_link(self, task_id: str, attempt_no: int) -> None:
+        """The heartbeat while a link stays up."""
+        await self.pool.execute(
+            "UPDATE attempt SET runner_seen_at = now() WHERE task_id = $1 AND attempt_no = $2", task_id, attempt_no
+        )
+
+    async def link_directives(self, task_id: str, attempt_no: int, epoch: int, current: int | None,
+                              now: datetime) -> DirectiveSet:
+        """The attempt's whole desired state for the link holding `epoch`, with its hand-out recorded. Raises
+        AttemptGone when the attempt is no longer live and LinkSuperseded when a newer link took over. Handing a
+        blocked turn out again resets its row by compare-and-set on the blocked report; losing that race means
+        another link handed it out, so recompute against the winner's row."""
+        async with self.pool.acquire() as conn:
+            while True:
+                async with conn.transaction():
+                    arow = await conn.fetchrow(
+                        """SELECT a.*, a.attempt_no = (SELECT max(attempt_no) FROM attempt WHERE task_id = $1) AS latest
+                           FROM attempt a WHERE a.task_id = $1 AND a.attempt_no = $2""",
+                        task_id, attempt_no,
+                    )
+                    if arow is None:
+                        raise UnknownTask(task_id)
+                    if arow["outcome"] is not None or not arow["latest"]:
+                        raise AttemptGone(f"{task_id}/{attempt_no}")
+                    if arow["link_epoch"] != epoch:
+                        raise LinkSuperseded(f"{task_id}/{attempt_no}")
+                    view = await _attempt_view(conn, task_id, _attempt_row(arow))
+                    dset, handed = directives_for(view, current, now=now)
+                    if handed is None:
+                        return dset
+                    if handed.retry:
+                        blocked = next(r for r in view.runs if (r.attempt_no, r.turn_no) == (attempt_no, handed.turn_no))
+                        reset = await conn.fetchval(
+                            """UPDATE turn_run SET report = NULL, received_at = NULL, started_at = now(), tries = tries + 1
+                               WHERE task_id = $1 AND turn_no = $2 AND attempt_no = $3
+                                 AND report->>'status' = 'blocked' AND received_at = $4
+                               RETURNING 1""",
+                            task_id, handed.turn_no, attempt_no, blocked.received_at,
+                        )
+                        if reset is None:
+                            continue
+                    else:
+                        await conn.execute(
+                            "INSERT INTO turn_run (task_id, turn_no, attempt_no) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                            task_id, handed.turn_no, attempt_no,
+                        )
+                    await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
+                    return dset
+
+    async def publish_delta(self, task_id: str, attempt_no: int, frame: str) -> None:
+        """A Delta never becomes a row: it rides one NOTIFY to every replica's client sockets."""
+        await self.pool.execute("SELECT pg_notify('task_live', $1)", f"{task_id} {attempt_no} {frame}")
 
     async def put_turn_report(self, task_id: str, attempt_no: int, turn_no: int, report: TurnReport) -> None:
         body = report.model_dump(mode="json")
@@ -728,8 +786,11 @@ class ApiStore:
                 return
             await conn.execute("SELECT pg_notify('task_changed', $1)", task_id)
 
-    async def append_events(self, task_id: str, attempt_no: int, events: list[tuple[int, datetime, str, int | None, dict]]) -> int:
-        """Insert (seq, ts, type, turn_no, data) rows; duplicates by seq are ignored. Returns how many were new."""
+    async def append_events(self, task_id: str, attempt_no: int, events: list[tuple[int, datetime, str, int | None, dict]],
+                            effects: Iterable[RowEffect] = ()) -> int:
+        """Insert (seq, ts, type, turn_no, data) rows, duplicates by seq ignored, and apply the rows they project
+        into (domain.ingest_effects) in the same transaction. Every effect is a conditional write, so a replayed
+        batch changes nothing. Returns how many events were new."""
         async with self.pool.acquire() as conn, conn.transaction():
             run_id = await conn.fetchval("SELECT run_id FROM task WHERE id = $1", task_id)
             if run_id is None:
@@ -747,9 +808,67 @@ class ApiStore:
                 task_id, attempt_no,
                 [e[0] for e in events], [e[1] for e in events], [e[2] for e in events], [e[3] for e in events], [e[4] for e in events],
             )
+            projected = [await _project(conn, task_id, attempt_no, effect) for effect in effects]
             if inserted:
                 await conn.execute("SELECT pg_notify('task_events', $1)", task_id)
+            if any(projected):
+                await conn.execute("SELECT pg_notify('attempt_inbox', $1), pg_notify('task_changed', $1)", task_id)
             return len(inserted)
+
+
+async def _project(conn: asyncpg.Connection, task_id: str, attempt_no: int, effect: RowEffect) -> bool:
+    """One RowEffect as the conditional write its docstring names. True when a row changed."""
+    match effect:
+        case OpenRequest(row=r):
+            changed = await conn.fetchval(
+                """INSERT INTO permission_request (task_id, request_id, attempt_no, turn_no, kind, title, tool_call_id,
+                     tool_kind, rule_prefix, options, question_schema, opened_at, deadline)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                   ON CONFLICT DO NOTHING RETURNING 1""",
+                task_id, r.request_id, r.attempt_no, r.turn_no, r.kind, r.title, r.tool_call_id, r.tool_kind,
+                r.rule_prefix, [o.model_dump(mode="json") for o in r.options], r.question_schema, r.opened_at, r.deadline,
+            )
+        case ResolveRequest(request_id=request_id, resolved_at=at, resolution=resolution):
+            changed = await conn.fetchval(
+                """UPDATE permission_request SET resolved_at = $3, resolution = $4
+                   WHERE task_id = $1 AND request_id = $2 AND resolved_at IS NULL RETURNING 1""",
+                task_id, request_id, at, resolution.model_dump(mode="json"),
+            )
+        case SteerDelivered(steer_id=steer_id, attempt_no=n, at=at):
+            changed = await conn.fetchval(
+                """UPDATE steer SET delivered_at = $4, delivered_attempt = $3
+                   WHERE task_id = $1 AND steer_id = $2 AND (delivered_attempt IS NULL OR delivered_attempt < $3)
+                   RETURNING 1""",
+                task_id, steer_id, n, at,
+            )
+        case SettingsApplied(rev=rev):
+            changed = await conn.fetchval(
+                """UPDATE attempt SET settings_applied_rev = $3
+                   WHERE task_id = $1 AND attempt_no = $2 AND settings_applied_rev < $3 RETURNING 1""",
+                task_id, attempt_no, rev,
+            )
+    return changed is not None
+
+
+async def _attempt_view(conn: asyncpg.Connection, task_id: str, attempt: AttemptRow) -> AttemptView:
+    """Everything directives_for reads, inside the caller's transaction. Requests and answers are this attempt's;
+    allow rules and steers are the task's."""
+    n = attempt.ref.attempt_no
+    task = await conn.fetchrow("SELECT spec, resume_requested_at, settings, settings_rev FROM task WHERE id = $1", task_id)
+    turns = await conn.fetch("SELECT * FROM turn WHERE task_id = $1 ORDER BY turn_no", task_id)
+    runs = await conn.fetch("SELECT * FROM turn_run WHERE task_id = $1 ORDER BY attempt_no, turn_no", task_id)
+    rules = await conn.fetch("SELECT tool_kind, title_prefix FROM allow_rule WHERE task_id = $1 ORDER BY created_at", task_id)
+    steers = await conn.fetch("SELECT * FROM steer WHERE task_id = $1 ORDER BY created_at", task_id)
+    requests = await conn.fetch("SELECT * FROM permission_request WHERE task_id = $1 AND attempt_no = $2", task_id, n)
+    answers = await conn.fetch("SELECT * FROM permission_answer WHERE task_id = $1 AND attempt_no = $2", task_id, n)
+    return AttemptView(
+        spec=_spec(task["spec"]), attempt=attempt, turns=tuple(_turn_row(r) for r in turns),
+        runs=tuple(_run_row(r) for r in runs), resume_requested_at=task["resume_requested_at"],
+        settings=LiveSettings.model_validate(task["settings"]), settings_rev=task["settings_rev"],
+        rules=tuple(AllowRule(tool_kind=r["tool_kind"], title_prefix=r["title_prefix"]) for r in rules),
+        steers=tuple(_steer_row(r) for r in steers), requests=tuple(_request_row(r) for r in requests),
+        answers=tuple(_answer_row(r) for r in answers),
+    )
 
 
 @dataclass(frozen=True)

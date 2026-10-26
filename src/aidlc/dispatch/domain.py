@@ -60,7 +60,6 @@ from aidlc.contracts import (
     Connect,
     ContextFile,
     Decision,
-    Directive,
     DirectiveSet,
     FinalReport,
     Interrupt,
@@ -82,7 +81,6 @@ from aidlc.contracts import (
     TurnDirective,
     TurnReport,
     UserMessage,
-    Wait,
 )
 from aidlc.live_protocol import (
     AnswerRequest,
@@ -1069,23 +1067,6 @@ def _turn_directive(view: AttemptView, current: int | None, now: datetime) -> tu
     if nxt is None:
         return None, None
     return _run(spec, nxt, turns, runs, mine), Handout(nxt.turn_no)
-
-
-def directive_for(
-    spec: TaskSpec,
-    attempt: AttemptRow,
-    turns: tuple[TurnRow, ...],
-    runs: tuple[TurnRunRow, ...],
-    current: int | None,
-    *,
-    now: datetime,
-    resume_requested_at: datetime | None,
-) -> tuple[Directive, Handout | None]:
-    """The long poll's answer: the turn slot of directives_for. Only store.poll calls it, until the link
-    replaces the long poll; delete it with that caller."""
-    view = AttemptView(spec, attempt, turns, runs, resume_requested_at, initial_settings(spec))
-    dset, handout = directives_for(view, current, now=now)
-    return dset.turn or Wait(), handout
 
 
 def _run(spec: TaskSpec, turn: TurnRow, turns: tuple[TurnRow, ...], runs: tuple[TurnRunRow, ...], mine: list[TurnRunRow]) -> RunTurn:

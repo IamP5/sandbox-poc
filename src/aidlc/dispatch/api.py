@@ -23,9 +23,10 @@ from datetime import datetime
 from typing import Literal, Protocol
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.requests import HTTPConnection
 
 from aidlc.contracts import (
     SUBSCRIPTIONS,
@@ -35,19 +36,17 @@ from aidlc.contracts import (
     Blocker,
     Connect,
     FinalReport,
+    LINK_PATH,
     GatewayHealth,
     Purpose,
-    RunnerEvent,
     Storage,
     SubscriptionProfile,
     TurnReport,
-    Wait,
     agent_available,
 )
 from aidlc.disclosures import DISCLOSURES
 from aidlc.dispatch.domain import (
     APP_ACTOR,
-    POLL_WAIT_S,
     Act,
     Actor,
     SeatKey,
@@ -58,6 +57,7 @@ from aidlc.dispatch.domain import (
     derive_run_state,
     work_branch,
 )
+from aidlc.dispatch.live import serve_link
 from aidlc.dispatch.store import (
     ApiStore,
     AttemptGone,
@@ -76,7 +76,6 @@ from aidlc.seats import Refusal, SeatState, SeatStatus, TenantSubscription, refu
 
 log = logging.getLogger(__name__)
 MAX_TASKS_PER_RUN = 100
-MAX_EVENTS_PER_BATCH = 500
 KEEPALIVE_S = 15.0
 
 
@@ -222,10 +221,6 @@ class RunView(BaseModel):
     tasks: list[TaskView]
 
 
-class EventBatch(BaseModel):
-    events: list[RunnerEvent] = Field(max_length=MAX_EVENTS_PER_BATCH)
-
-
 def task_view(t: TaskRecord) -> TaskView:
     live = not t.phase.terminal
     branch = BranchView(name=work_branch(t.id), head_sha=t.head_sha) if t.head_sha else None
@@ -279,10 +274,10 @@ def respond(view: BaseModel, status: int) -> JSONResponse:
 
 
 class Hub:
-    """Fans Postgres notifications out to SSE subscribers and parked inbox polls.
+    """Fans Postgres notifications out to SSE streams, runner links and client sockets.
     ('*', '*') means: you may have missed some."""
 
-    CHANNELS = ("task_changed", "task_status", "task_events", "attempt_inbox")
+    CHANNELS = ("task_changed", "task_status", "task_events", "attempt_inbox", "task_live", "driver_lease")
 
     def __init__(self) -> None:
         self.subscribers: set[asyncio.Queue] = set()
@@ -307,18 +302,6 @@ class Hub:
             yield queue
         finally:
             self.subscribers.discard(queue)
-
-    async def wait_for(self, queue: asyncio.Queue, channel: str, payload: str, timeout: float) -> None:
-        """Return on a matching notification (or a resync), or after `timeout`."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while (left := deadline - loop.time()) > 0:
-            try:
-                ch, p = await asyncio.wait_for(queue.get(), left)
-            except TimeoutError:
-                return
-            if ch == "*" or (ch == channel and p == payload):
-                return
 
     async def run(self, dsn: str) -> None:
         await listen_forever(dsn, self.CHANNELS, self.publish, self.resync)
@@ -356,7 +339,6 @@ class Deps:
     grant_verify_key: bytes
     gateway_health: Callable[[], Awaitable[GatewayHealth]]
     attach_url: str = "ws://localhost:8082/v1/terminal"
-    poll_wait_s: float = POLL_WAIT_S
     actor_verifier: ActorVerifier = trust_actor_header
     broker_deposit_url: str = "https://localhost:8083/v1/deposit"  # credential-broker; the browser posts the key there
 
@@ -832,7 +814,7 @@ async def _event_stream(deps: Deps, tenant_id: str, run_id: str, cursor: int, on
                     yield chunk
                 async for chunk in events():
                     yield chunk
-            elif payload not in keys or channel == "attempt_inbox":
+            elif payload not in keys or channel in ("attempt_inbox", "driver_lease"):
                 continue
             elif channel == "task_events":
                 async for chunk in events():
@@ -847,9 +829,9 @@ def build_ingest_app(deps: Deps) -> FastAPI:
     store = deps.store
     app.get("/healthz")(_healthz(deps))
 
-    async def grant_for(request: Request, task_id: str, attempt_no: int) -> AttemptGrant:
+    async def grant_for(conn: HTTPConnection, task_id: str, attempt_no: int) -> AttemptGrant:
         """Verify the grant, then require the attempt to be the task's live one (410 for a zombie)."""
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        scheme, _, token = conn.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token:
             raise HTTPException(401, "grant required")
         try:
@@ -873,35 +855,14 @@ def build_ingest_app(deps: Deps) -> FastAPI:
         await grant_for(request, task_id, attempt_no)
         return JSONResponse((await store.runner_input(task_id, attempt_no)).model_dump(mode="json"))
 
-    @app.get(base + "/inbox")
-    async def inbox(task_id: str, attempt_no: int, request: Request, current: int = 0, ready: int = 0,
-                    signed_in: int | None = None) -> JSONResponse:
-        """Long poll. Every call is a heartbeat; a `wait` answer is held until something changes. A subscription
-        runner says on every poll whether it holds a usable sign-in (signed_in=0|1)."""
-        await grant_for(request, task_id, attempt_no)
-        signed = None if signed_in is None else bool(signed_in)
-        with deps.hub.subscribe() as queue:
-            directive = await store.poll(task_id, attempt_no, current or None, bool(ready), signed)
-            if isinstance(directive, Wait):
-                await deps.hub.wait_for(queue, "attempt_inbox", task_id, deps.poll_wait_s)
-                try:
-                    await store.check_live(task_id, attempt_no)
-                except AttemptGone:
-                    raise HTTPException(410, "attempt is no longer live") from None
-                directive = await store.poll(task_id, attempt_no, current or None, bool(ready), signed)
-        return JSONResponse(directive.model_dump(mode="json"))
-
-    @app.post(base + "/events", status_code=204)
-    async def post_events(task_id: str, attempt_no: int, request: Request) -> None:
-        await grant_for(request, task_id, attempt_no)
+    @app.websocket(LINK_PATH)
+    async def runner_link(ws: WebSocket, task_id: str, attempt_no: int) -> None:
         try:
-            batch = EventBatch.model_validate_json(await request.body())
-            rows = [(e.seq, datetime.fromisoformat(e.ts), e.type, e.turn_no, e.data) for e in batch.events]
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        if any(ts.tzinfo is None for _, ts, _, _, _ in rows):
-            raise HTTPException(422, "event ts needs a UTC offset")
-        await store.append_events(task_id, attempt_no, rows)
+            await grant_for(ws, task_id, attempt_no)
+        except HTTPException as exc:
+            await ws.send_denial_response(JSONResponse({"detail": exc.detail}, status_code=exc.status_code))
+            return
+        await serve_link(ws, store, deps.hub, task_id, attempt_no)
 
     @app.put(base + "/turns/{turn_no}/report", status_code=204)
     async def put_turn_report(task_id: str, attempt_no: int, turn_no: int, request: Request) -> None:

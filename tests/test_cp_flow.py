@@ -14,9 +14,11 @@ from pathlib import Path
 import asyncpg
 import httpx
 import pytest
+import websockets
+from live_kit import LinkRunner, event, serving
 from test_cp_pg import token_header
 
-from aidlc.contracts import AgentKind, Blocker, Checkpoint, ExitCode, FinalReport, GatewayHealth, OutcomeDigest, TurnReport
+from aidlc.contracts import LINK_GONE, LINK_PATH, AgentKind, Blocker, Checkpoint, ExitCode, FinalReport, GatewayHealth, OutcomeDigest, TurnReport
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.backend import PoolBusy
 from aidlc.dispatch.domain import AttemptRef, RunnerState, SandboxObservation, SandboxPhase
@@ -82,13 +84,16 @@ class FakeOpenSandbox:
 
 
 class FakeRunner:
-    """One runner daemon per started sandbox, stepped by the test. Makes real cumulative git patches."""
+    """One runner daemon per started sandbox, stepped by the test over a real link. Makes real cumulative git
+    patches."""
 
-    def __init__(self, ingest: httpx.AsyncClient, env: dict[str, str], git_url: str, workdir: Path) -> None:
+    def __init__(self, ingest: httpx.AsyncClient, link_url: str, env: dict[str, str], git_url: str, workdir: Path) -> None:
         self.ingest = ingest
         self.grant_token = env["AIDLC_GRANT"]
         self.grant = verify(self.grant_token, PUBLIC)
         self.base = f"/internal/v1/attempts/{self.grant.task_id}/{self.grant.attempt_no}"
+        self.link_url = link_url + LINK_PATH.format(task_id=self.grant.task_id, attempt_no=self.grant.attempt_no)
+        self.link: LinkRunner | None = None
         self.h = {"Authorization": f"Bearer {self.grant_token}"}
         self.git_url = git_url
         self.workdir = workdir
@@ -97,7 +102,7 @@ class FakeRunner:
         self.seq = 0
         self.done = False
         self.histories: list[int] = []
-        self.signed_in: bool | None = None  # what a subscription runner reports on every poll
+        self.signed_in: bool | None = None  # what a subscription runner reports in Hello and LinkState
 
     async def start(self) -> None:
         inp = (await self.ingest.get(f"{self.base}/input", headers=self.h)).json()
@@ -107,15 +112,23 @@ class FakeRunner:
         self.base_sha = git(self.workdir, "rev-parse", "HEAD")
 
     async def poll(self) -> dict:
-        params = {"current": self.current or 0, "ready": 1}
-        if self.signed_in is not None:
-            params["signed_in"] = int(self.signed_in)
-        resp = await self.ingest.get(f"{self.base}/inbox", params=params, headers=self.h)
-        if resp.status_code == 410:
+        """The turn slot of the whole desired state: pushed after Hello on the first call, the answer to a LinkState
+        after that. {"kind": "gone"} once ingest refuses the attempt (410 at the upgrade, or LINK_GONE)."""
+        try:
+            if self.link is None:
+                self.link = await LinkRunner.connect(self.link_url, self.h, current=self.current, signed_in=self.signed_in)
+                dset = await self.link.directives()
+            else:
+                dset = await self.link.state(self.current, signed_in=self.signed_in)
+        except websockets.InvalidStatus as exc:
+            assert exc.response.status_code == 410
             self.done = True
             return {"kind": "gone"}
-        assert resp.status_code == 200, resp.text
-        d = resp.json()
+        except websockets.ConnectionClosed as exc:
+            assert exc.rcvd.code == LINK_GONE, exc
+            self.done = True
+            return {"kind": "gone"}
+        d = dset.turn.model_dump(mode="json") if dset.turn is not None else {"kind": "wait"}
         if d["kind"] == "run":
             self.current = d["turn_no"]
             self.histories.append(len(d["history"]))
@@ -130,9 +143,9 @@ class FakeRunner:
         turn = self.current
         assert turn is not None
         (self.workdir / (write or f"turn{turn}.txt")).write_text(f"work of turn {turn}\n")
-        events = {"events": [{"seq": self.seq, "ts": "2026-10-25T12:00:00Z", "type": "turn.finished", "turn_no": turn}]}
+        assert self.link is not None
+        assert await self.link.events(event(self.seq, "turn.finished", turn)) == self.seq
         self.seq += 1
-        assert (await self.ingest.post(f"{self.base}/events", json=events, headers=self.h)).status_code == 204
         report = TurnReport(turn_no=turn, status=status, summary=f"did turn {turn}", blocker=blocker,
                             **self.checkpoint().model_dump())
         resp = await self.ingest.put(f"{self.base}/turns/{turn}/report", json=report.model_dump(mode="json"), headers=self.h)
@@ -162,8 +175,8 @@ def repo(tmp_path) -> tuple[str, Path]:
 
 
 class World:
-    def __init__(self, api, ingest, backend, reconciler, git_url, bare, tmp_path, db) -> None:
-        self.api, self.ingest, self.backend, self.reconciler = api, ingest, backend, reconciler
+    def __init__(self, api, ingest, link_url, backend, reconciler, git_url, bare, tmp_path, db) -> None:
+        self.api, self.ingest, self.link_url, self.backend, self.reconciler = api, ingest, link_url, backend, reconciler
         self.git_url, self.bare, self.tmp, self.db = git_url, bare, tmp_path, db
         self.runners: dict[str, FakeRunner] = {}
 
@@ -184,7 +197,7 @@ class World:
             assert len(live) == 1, f"expected one started runner, got {live}"
             sandbox_id = live[0]
         if sandbox_id not in self.runners:
-            r = FakeRunner(self.ingest, self.backend.envs[sandbox_id], self.git_url, self.tmp / f"work-{sandbox_id}")
+            r = FakeRunner(self.ingest, self.link_url, self.backend.envs[sandbox_id], self.git_url, self.tmp / f"work-{sandbox_id}")
             await r.start()
             self.runners[sandbox_id] = r
         return self.runners[sandbox_id]
@@ -226,15 +239,20 @@ async def world(api_pool, reconciler_pool, repo, tmp_path, clean):
     async def health() -> GatewayHealth:
         return GatewayHealth(ok=True, upstreams={"anthropic_messages": True}, vendor_keys={})
 
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, health, poll_wait_s=0.05)
+    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, health)
     backend = FakeOpenSandbox()
     reconciler = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(git_url, "unused"), PRIVATE,
                             RunnerEnv("http://ingest", "http://gw", git_url))
     api = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_public_app(deps)), base_url="http://api")
-    ingest = httpx.AsyncClient(transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest")
+    ingest_app = build_ingest_app(deps)
+    ingest = httpx.AsyncClient(transport=httpx.ASGITransport(app=ingest_app), base_url="http://ingest")
     db = await asyncpg.connect(clean["admin"])
-    async with api, ingest:
-        yield World(api, ingest, backend, reconciler, git_url, bare, tmp_path, db)
+    async with api, ingest, serving(ingest_app) as link_url:
+        world = World(api, ingest, link_url, backend, reconciler, git_url, bare, tmp_path, db)
+        yield world
+        for r in world.runners.values():
+            if r.link is not None:
+                await r.link.close()
     await db.close()
 
 

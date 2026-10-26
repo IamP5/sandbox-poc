@@ -24,7 +24,6 @@ from aidlc.contracts import (
     RunTurn,
     Steer,
     TurnReport,
-    Wait,
 )
 from aidlc.dispatch.domain import (
     DRIVER_LEASE_S,
@@ -83,7 +82,6 @@ from aidlc.dispatch.domain import (
     admit,
     decide,
     derive_run_state,
-    directive_for,
     directives_for,
     head_sha,
     ingest_effects,
@@ -434,12 +432,6 @@ def test_run_state_derivation():
 def test_decide_is_stable_on_its_own_output_snapshot(phase):
     s = snap(task(phase), [bound()], runs=[run(status=None)], sandboxes=[obs()])
     assert decide(s, T0) == decide(s, T0)
-
-
-def test_directive_for_is_the_long_polls_turn_slot():
-    assert directive_for(spec(True), bound(), (turn(1),), (run(1, status=None),), 1, now=T0, resume_requested_at=None) == (Wait(), None)
-    d, handed = directive_for(spec(True), bound(), (turn(1),), (), None, now=T0, resume_requested_at=None)
-    assert isinstance(d, RunTurn) and handed.turn_no == 1
 
 
 # --------------------------------------------------------------------------- live: what the runner is pushed

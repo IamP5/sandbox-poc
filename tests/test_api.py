@@ -14,7 +14,7 @@ import httpx
 import pytest
 from test_cp_pg import token_header
 
-from aidlc.contracts import AgentKind, AgentSpec, AuthMode, ExitCode, GatewayHealth, OutcomeDigest, Wire
+from aidlc.contracts import AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app
 from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
@@ -55,7 +55,7 @@ def gateway() -> Gateway:
 
 @pytest.fixture
 def deps(api_pool, gateway) -> Deps:
-    return Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway, poll_wait_s=0.2)
+    return Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
 
 
 @pytest.fixture
@@ -120,9 +120,21 @@ async def get_task(api, task_id: str, headers=ACME) -> dict:
     return response.json()
 
 
-async def run_turn_1(ingest, task_id: str, status: str = "succeeded") -> None:
-    first = await ingest.get(base(task_id) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task_id))
-    assert first.json()["kind"] == "run"
+async def hand_out(store: ApiStore, task_id: str, attempt_no: int = 1, current: int | None = None,
+                   signed_in: bool | None = None) -> DirectiveSet:
+    """What a runner's link does on connect: take the next epoch, say hello, get the desired state pushed."""
+    epoch = await store.open_link(task_id, attempt_no)
+    await store.record_link(task_id, attempt_no, True, signed_in)
+    return await store.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))
+
+
+async def append(store: ApiStore, task_id: str, *events: dict, attempt_no: int = 1) -> None:
+    rows = [(e["seq"], datetime.fromisoformat(e["ts"]), e["type"], e["turn_no"], e["data"]) for e in events]
+    await store.append_events(task_id, attempt_no, rows)
+
+
+async def run_turn_1(store: ApiStore, ingest, task_id: str, status: str = "succeeded") -> None:
+    assert (await hand_out(store, task_id)).turn.kind == "run"
     put = await ingest.put(base(task_id) + "/turns/1/report", json=turn_report(1, status), headers=grant(task_id))
     assert put.status_code == 204
 
@@ -307,10 +319,10 @@ async def test_terminal_cap_appears_once_an_attempt_is_bound(api, rec):
     assert (await get_task(api, task["id"]))["caps"]["terminal"] is False
 
 
-async def test_branch_appears_when_a_turn_is_published(api, rec, ingest):
+async def test_branch_appears_when_a_turn_is_published(deps, api, rec, ingest):
     task = await new_task(api)
     await bound(rec, task["id"])
-    await run_turn_1(ingest, task["id"])
+    await run_turn_1(deps.store, ingest, task["id"])
     view = await get_task(api, task["id"])
     assert view["branch"] is None
     assert [(t["state"], t["summary"]) for t in view["turns"]] == [("succeeded", "did it")]
@@ -320,10 +332,10 @@ async def test_branch_appears_when_a_turn_is_published(api, rec, ingest):
     assert view["turns"][0]["published_sha"] == "1" * 40
 
 
-async def test_succeeded_task_exposes_a_result(api, rec, ingest):
+async def test_succeeded_task_exposes_a_result(deps, api, rec, ingest):
     task = await new_task(api, interactive=False)
     await bound(rec, task["id"])
-    await run_turn_1(ingest, task["id"])
+    await run_turn_1(deps.store, ingest, task["id"])
     await rec.set_turn_published(task["id"], 1, "1" * 40)
     await rec.set_task_phase(task["id"], TaskPhase.SUCCEEDED, "")
     view = await get_task(api, task["id"])
@@ -341,11 +353,11 @@ async def test_run_state_is_derived_from_its_tasks(api, rec):
     assert (await api.get(f"/v1/runs/{run['id']}", headers=ACME)).json()["state"] == "partial"
 
 
-async def test_patch_is_served_as_text(api, rec, ingest):
+async def test_patch_is_served_as_text(deps, api, rec, ingest):
     task = await new_task(api)
     assert (await api.get(f"/v1/tasks/{task['id']}/patch", headers=ACME)).status_code == 404
     await bound(rec, task["id"])
-    await run_turn_1(ingest, task["id"])
+    await run_turn_1(deps.store, ingest, task["id"])
     response = await api.get(f"/v1/tasks/{task['id']}/patch", headers=ACME)
     assert response.status_code == 200 and response.text == "diff --git a/x b/x"
 
@@ -576,8 +588,6 @@ async def test_ingest_answers_404_for_an_attempt_that_does_not_exist(ingest, api
 
 @pytest.mark.parametrize(("method", "path", "payload"), [
     ("GET", "/input", None),
-    ("GET", "/inbox", None),
-    ("POST", "/events", {"events": []}),
     ("PUT", "/turns/1/report", turn_report()),
     ("PUT", "/report", {"digest": {"exit_code": 0, "status": "closed"}}),
 ])
@@ -598,7 +608,7 @@ async def test_a_superseded_attempt_gets_410_and_its_successor_does_not(ingest, 
     assert (await ingest.get(base(task["id"], 2) + "/input", headers=grant(task["id"], 2, sandbox_id="sb-2"))).status_code == 200
 
 
-# --------------------------------------------------------------------------- ingest: input and inbox
+# --------------------------------------------------------------------------- ingest: input
 
 
 async def test_input_carries_the_start_sha_and_the_spec(ingest, api, rec):
@@ -613,41 +623,9 @@ async def test_input_carries_the_start_sha_and_the_spec(ingest, api, rec):
     assert retry["start_sha"] == SHA and retry["attempt_no"] == 2
 
 
-async def test_inbox_hands_out_turn_1_then_holds_the_poll(ingest, api, rec):
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    first = await ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"]))
-    assert first.status_code == 200
-    assert first.json() == {"kind": "run", "turn_no": 1, "instruction": "build orders", "timeout_s": 1800, "history": []}
-    started = time.monotonic()
-    held = await ingest.get(base(task["id"]) + "/inbox", params={"current": 1, "ready": 1}, headers=grant(task["id"]))
-    elapsed = time.monotonic() - started
-    assert held.json() == {"kind": "wait"} and 0.15 <= elapsed < 1.5
-    assert (await get_task(api, task["id"]))["turns"][0]["state"] == "running"
-
-
-async def test_inbox_re_hands_a_turn_the_runner_forgot(ingest, api, rec):
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1}, headers=grant(task["id"]))
-    again = await ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"]))
-    assert again.json()["kind"] == "run" and again.json()["turn_no"] == 1
-
-
-async def test_inbox_is_a_heartbeat_and_marks_ready(ingest, api, rec):
-    task = await new_task(api)
-    ref = await bound(rec, task["id"])
-    await ingest.get(base(task["id"]) + "/inbox", params={"ready": 0}, headers=grant(task["id"]))
-    row = (await rec.load())[0].attempts[0]
-    assert row.runner_seen_at is not None and row.runner_ready_at is None
-    await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1, "current": 1}, headers=grant(task["id"]))
-    row = (await rec.load())[0].attempts[0]
-    assert row.runner_ready_at is not None and ref.attempt_no == 1
-
-
 @asynccontextmanager
 async def listening(hub: Hub, dsn: str):
-    """Run the hub's LISTEN loop until it has connected, so NOTIFYs wake parked requests."""
+    """Run the hub's LISTEN loop until it has connected, so NOTIFYs reach streams, links and sockets."""
     with hub.subscribe() as queue:
         loop = asyncio.create_task(hub.run(dsn))
         try:
@@ -658,73 +636,6 @@ async def listening(hub: Hub, dsn: str):
             await asyncio.gather(loop, return_exceptions=True)
 
 
-async def test_inbox_wakes_early_when_a_follow_up_arrives(api_pool, gateway, database, api, rec):
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway, poll_wait_s=2.0)
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    async with listening(deps.hub, database["api"]), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest"
-    ) as ingest, httpx.AsyncClient(transport=httpx.ASGITransport(app=build_public_app(deps)), base_url="http://api") as public:
-        await run_turn_1(ingest, task["id"])
-        poll = asyncio.create_task(ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"])))
-        await asyncio.sleep(0.2)
-        assert not poll.done()
-        added = await public.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second"},
-                                  headers={**ACME, "Idempotency-Key": "t2"})
-        assert added.status_code == 202
-        started = time.monotonic()
-        response = await asyncio.wait_for(poll, 5)
-        assert time.monotonic() - started < 1.0
-    assert response.json()["kind"] == "run" and (response.json()["turn_no"], response.json()["instruction"]) == (2, "second")
-
-
-async def test_inbox_wakes_early_when_the_session_is_closed(api_pool, gateway, database, api, rec):
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway, poll_wait_s=2.0)
-    task = await new_task(api)
-    ref = await bound(rec, task["id"])
-    async with listening(deps.hub, database["api"]), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest"
-    ) as ingest:
-        await run_turn_1(ingest, task["id"])
-        started = time.monotonic()
-        poll = asyncio.create_task(ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"])))
-        await asyncio.sleep(0.2)
-        assert await rec.request_close(ref, CloseReason.USER)
-        response = await asyncio.wait_for(poll, 5)
-        assert time.monotonic() - started < 1.0
-    assert response.json() == {"kind": "close", "reason": "user"}
-
-
-async def test_a_parked_poll_gets_410_when_its_attempt_ends_meanwhile(ingest, api, rec):
-    task = await new_task(api)
-    ref = await bound(rec, task["id"])
-    await run_turn_1(ingest, task["id"])
-    poll = asyncio.create_task(ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"])))
-    await asyncio.sleep(0.05)
-    await rec.finalize(ref, Outcome(kind=OutcomeKind.LOST))
-    assert (await asyncio.wait_for(poll, 5)).status_code == 410
-
-
-async def test_inbox_interrupts_the_running_turn_for_an_interrupting_follow_up(ingest, api, rec):
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1}, headers=grant(task["id"]))
-    added = await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "stop", "interrupt": True},
-                           headers={**ACME, "Idempotency-Key": "t2"})
-    assert added.status_code == 202
-    response = await ingest.get(base(task["id"]) + "/inbox", params={"current": 1, "ready": 1}, headers=grant(task["id"]))
-    assert response.json() == {"kind": "interrupt", "turn_no": 1}
-
-
-async def test_inbox_returns_a_run_of_turn_2_after_turn_1_is_reported(ingest, api, rec):
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    await run_turn_1(ingest, task["id"])
-    await api.post(f"/v1/tasks/{task['id']}/turns", json={"instruction": "second"}, headers={**ACME, "Idempotency-Key": "t2"})
-    response = await ingest.get(base(task["id"]) + "/inbox", params={"current": 0, "ready": 1}, headers=grant(task["id"]))
-    assert (response.json()["kind"], response.json()["turn_no"]) == ("run", 2)
-
-
 # --------------------------------------------------------------------------- ingest: events and reports
 
 
@@ -732,36 +643,10 @@ def event(seq: int, type_: str = "agent.message", turn_no: int | None = 1, ts: s
     return {"seq": seq, "ts": ts, "type": type_, "turn_no": turn_no, "data": data or {"n": seq}}
 
 
-async def test_events_are_stored_idempotently(ingest, api, rec, admin):
+async def test_turn_report_put_is_204_and_idempotent(deps, ingest, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    batch = {"events": [event(0, "runner.started", None), event(1, "turn.started")]}
-    assert (await ingest.post(base(task["id"]) + "/events", json=batch, headers=grant(task["id"]))).status_code == 204
-    assert (await ingest.post(base(task["id"]) + "/events", json=batch, headers=grant(task["id"]))).status_code == 204
-    rows = await admin.fetch("SELECT seq, type, turn_no FROM event ORDER BY id")
-    assert [(r["seq"], r["type"], r["turn_no"]) for r in rows] == [(0, "runner.started", None), (1, "turn.started", 1)]
-
-
-@pytest.mark.parametrize("payload", [
-    {"events": [{"seq": 0, "ts": "2026-01-01T00:00:00", "type": "agent.message", "data": {}}]},
-    {"events": [{"seq": 0, "ts": "yesterday", "type": "agent.message", "data": {}}]},
-    {"events": [{"seq": 0, "ts": "2026-01-01T00:00:00+00:00", "type": "agent.sneeze", "data": {}}]},
-    {"events": [{"seq": -1, "ts": "2026-01-01T00:00:00+00:00", "type": "agent.message", "data": {}}]},
-    {"events": [event(i) for i in range(501)]},
-    {"nope": []},
-])
-async def test_invalid_event_batches_are_422(ingest, api, rec, admin, payload):
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    response = await ingest.post(base(task["id"]) + "/events", json=payload, headers=grant(task["id"]))
-    assert response.status_code == 422
-    assert await admin.fetchval("SELECT count(*) FROM event") == 0
-
-
-async def test_turn_report_put_is_204_and_idempotent(ingest, api, rec):
-    task = await new_task(api)
-    await bound(rec, task["id"])
-    await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1}, headers=grant(task["id"]))
+    await hand_out(deps.store, task["id"])
     url = base(task["id"]) + "/turns/1/report"
     report = turn_report(verification_passed=True)
     assert (await ingest.put(url, json=report, headers=grant(task["id"]))).status_code == 204
@@ -770,10 +655,10 @@ async def test_turn_report_put_is_204_and_idempotent(ingest, api, rec):
     assert (turn["state"], turn["summary"], turn["verification_passed"]) == ("succeeded", "did it", True)
 
 
-async def test_turn_report_with_a_different_turn_no_in_the_body_is_422(ingest, api, rec):
+async def test_turn_report_with_a_different_turn_no_in_the_body_is_422(deps, ingest, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1}, headers=grant(task["id"]))
+    await hand_out(deps.store, task["id"])
     response = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(turn_no=2), headers=grant(task["id"]))
     assert response.status_code == 422
     assert (await get_task(api, task["id"]))["turns"][0]["state"] == "running"
@@ -788,10 +673,10 @@ async def test_turn_report_validation_and_unhanded_turns(ingest, api, rec):
     assert (await ingest.put(url, content=b"nope", headers=grant(task["id"]))).status_code == 422
 
 
-async def test_a_published_turn_report_cannot_be_rewritten(ingest, api, rec):
+async def test_a_published_turn_report_cannot_be_rewritten(deps, ingest, api, rec):
     task = await new_task(api)
     await bound(rec, task["id"])
-    await run_turn_1(ingest, task["id"])
+    await run_turn_1(deps.store, ingest, task["id"])
     await rec.set_turn_published(task["id"], 1, "1" * 40)
     url = base(task["id"]) + "/turns/1/report"
     assert (await ingest.put(url, json=turn_report(), headers=grant(task["id"]))).status_code == 204
@@ -910,7 +795,7 @@ async def test_events_posted_to_ingest_appear_with_turn_no_in_order(deps, api, r
     task = await new_task(api)
     await bound(rec, task["id"])
     batch = {"events": [event(0, "runner.started", None), event(1, "turn.started"), event(2, "agent.message", 1, text="hi")]}
-    assert (await ingest.post(base(task["id"]) + "/events", json=batch, headers=grant(task["id"]))).status_code == 204
+    await append(deps.store, task["id"], *batch["events"])
     async with sse(deps, f"/v1/tasks/{task['id']}/events") as stream:
         frames = await stream.until(lambda f: len(f) >= 4)
     assert [f["event"] for f in frames] == ["state", "runner.started", "turn.started", "agent.message"]
@@ -922,14 +807,14 @@ async def test_events_posted_to_ingest_appear_with_turn_no_in_order(deps, api, r
 
 
 async def test_live_events_stream_after_the_snapshot(api_pool, gateway, database, api, rec):
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway, poll_wait_s=0.2)
+    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
     task = await new_task(api)
     await bound(rec, task["id"])
     async with listening(deps.hub, database["api"]), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=build_ingest_app(deps)), base_url="http://ingest"
     ) as ingest, sse(deps, f"/v1/tasks/{task['id']}/events") as stream:
         await stream.until(lambda f: len(f) >= 1)
-        await ingest.post(base(task["id"]) + "/events", json={"events": [event(0, "turn.started", 1)]}, headers=grant(task["id"]))
+        await append(deps.store, task["id"], event(0, "turn.started", 1))
         frames = await stream.until(lambda f: bool(named(f, "turn.started")))
         assert named(frames, "turn.started")[0]["data"]["turn_no"] == 1
         await rec.set_task_phase(task["id"], TaskPhase.WORKING, "")
@@ -941,7 +826,7 @@ async def test_last_event_id_resumes_after_that_event(deps, api, rec, ingest):
     task = await new_task(api)
     await bound(rec, task["id"])
     batch = {"events": [event(i, "agent.message", 1, n=i) for i in range(4)]}
-    await ingest.post(base(task["id"]) + "/events", json=batch, headers=grant(task["id"]))
+    await append(deps.store, task["id"], *batch["events"])
     async with sse(deps, f"/v1/tasks/{task['id']}/events") as stream:
         everything = await stream.until(lambda f: len(f) >= 5)
     ids = [int(f["id"]) for f in everything[1:]]
@@ -956,7 +841,7 @@ async def test_last_event_id_resumes_after_that_event(deps, api, rec, ingest):
 async def test_a_garbage_last_event_id_replays_from_the_start(deps, api, rec, ingest):
     task = await new_task(api)
     await bound(rec, task["id"])
-    await ingest.post(base(task["id"]) + "/events", json={"events": [event(0)]}, headers=grant(task["id"]))
+    await append(deps.store, task["id"], event(0))
     async with sse(deps, f"/v1/tasks/{task['id']}/events", {"Last-Event-ID": "abc"}) as stream:
         frames = await stream.until(lambda f: len(f) >= 2)
     assert frames[1]["event"] == "agent.message"
@@ -967,7 +852,7 @@ async def test_task_stream_hides_other_tasks_and_run_stream_shows_all(deps, api,
     a, b = (t["id"] for t in run["tasks"])
     for tid, sb in ((a, "sb-a"), (b, "sb-b")):
         await bound(rec, tid, sandbox_id=sb)
-        await ingest.post(base(tid) + "/events", json={"events": [event(0, "turn.started", 1)]}, headers=grant(tid, sandbox_id=sb))
+        await append(deps.store, tid, event(0, "turn.started", 1))
     async with sse(deps, f"/v1/tasks/{a}/events") as one:
         frames = await one.until(lambda f: len(f) >= 2)
         await asyncio.sleep(0.1)
@@ -1207,13 +1092,11 @@ async def test_revoke_and_audit_are_the_owners_or_an_admins(api, admin, rec):
     assert (await api.delete("/v1/subscriptions/stub", headers=ACME)).status_code == 422
 
 
-async def test_the_task_view_carries_the_blocker(api, admin, rec, ingest):
+async def test_the_task_view_carries_the_blocker(deps, api, admin, rec, ingest):
     task = await sub_task(api, admin)
     await bound(rec, task["id"])
-    poll = await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1, "signed_in": 0}, headers=grant(task["id"]))
-    assert poll.json()["kind"] == "wait"
-    poll = await ingest.get(base(task["id"]) + "/inbox", params={"ready": 1, "signed_in": 1}, headers=grant(task["id"]))
-    assert poll.json()["kind"] == "run"
+    assert (await hand_out(deps.store, task["id"], signed_in=False)).turn is None
+    assert (await hand_out(deps.store, task["id"], signed_in=True)).turn.kind == "run"
     blocker = {"kind": "limit_reached", "window": "weekly", "resets_at": "2026-11-01T00:00:00Z", "detail": "weekly limit"}
     put = await ingest.put(base(task["id"]) + "/turns/1/report", json=turn_report(1, "blocked", blocker=blocker), headers=grant(task["id"]))
     assert put.status_code == 204
