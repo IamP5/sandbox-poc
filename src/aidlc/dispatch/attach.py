@@ -138,6 +138,19 @@ def input_counts(frame: str | bytes) -> tuple[int, int]:
     return len(data.encode()), data.count("\n") + data.count("\r")
 
 
+async def shared_pty(store: AttachStore, upstream: Upstream, task_id: str, attempt_no: int, sandbox_id: str) -> str:
+    """The attempt's one PTY, with its shell running. A session is shared only once its shell started: execd
+    refuses a viewer before that, so a viewer that found the id early was closed 1008."""
+    existing = await store.pty_session(task_id, attempt_no)
+    if existing and await upstream.alive(sandbox_id, existing):
+        return existing
+    created = await upstream.create(sandbox_id)
+    await upstream.start_shell(sandbox_id, created)
+    if existing:  # the old shell exited
+        await store.forget_pty_session(task_id, attempt_no, existing)
+    return await store.save_pty_session(task_id, attempt_no, created)
+
+
 def build_attach_app(deps: AttachDeps) -> FastAPI:
     app = FastAPI(title="aidlc attach")
     store = deps.store
@@ -145,18 +158,6 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"ok": True}
-
-    async def shared_pty(task_id: str, attempt_no: int, sandbox_id: str) -> str:
-        existing = await store.pty_session(task_id, attempt_no)
-        if existing and await deps.upstream.alive(sandbox_id, existing):
-            return existing
-        created = await deps.upstream.create(sandbox_id)
-        if existing:  # the old shell exited
-            await store.forget_pty_session(task_id, attempt_no, existing)
-        shared = await store.save_pty_session(task_id, attempt_no, created)
-        if shared == created:
-            await deps.upstream.start_shell(sandbox_id, shared)
-        return shared
 
     @app.websocket("/v1/terminal")
     async def terminal(ws: WebSocket) -> None:
@@ -205,7 +206,7 @@ def build_attach_app(deps: AttachDeps) -> FastAPI:
 
         counts = {"input_bytes": 0, "input_lines": 0, "dropped_frames": 0}
         try:
-            pty_id = await shared_pty(ticket.task_id, attempt_no, sandbox_id)
+            pty_id = await shared_pty(store, deps.upstream, ticket.task_id, attempt_no, sandbox_id)
             url = deps.upstream.ws_url(sandbox_id, pty_id, viewer=not control)
             with deps.evictions.watch(ticket.task_id, conn_id, ticket.actor if control else None) as evicted:
                 async with websockets.connect(url, additional_headers=deps.upstream.headers, max_size=2**22) as up:

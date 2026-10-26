@@ -16,7 +16,7 @@ from test_cp_pg import token_header
 
 from aidlc.contracts import LIVE_CAPS, AgentKind, AgentSpec, AuthMode, DirectiveSet, ExitCode, GatewayHealth, LiveCaps, OutcomeDigest, Wire
 from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
-from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app
+from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
 from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
 from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool
 from aidlc.grant import AttemptGrant, new_keypair, sign
@@ -1162,3 +1162,40 @@ async def test_attach_lets_the_owners_ticket_past_authorize():
     sent = await websocket_session(build_attach_app(AttachDeps(store, upstream=None, evictions=Evictions())),
                                    json.dumps({"type": "auth", "ticket": "t"}))
     assert sent[-1]["code"] == 1011 and [a[1] for a in store.audits] == ["attached", "detached"]
+
+
+async def test_a_terminal_session_is_shared_only_once_its_shell_runs():
+    class Upstream:
+        def __init__(self) -> None:
+            self.made, self.started = 0, set()
+
+        async def alive(self, sandbox_id: str, pty_id: str) -> bool:
+            return True
+
+        async def create(self, sandbox_id: str) -> str:
+            self.made += 1
+            return f"pty-{self.made}"
+
+        async def start_shell(self, sandbox_id: str, pty_id: str) -> None:
+            await asyncio.sleep(0.05)  # execd starts the shell on the first controller connection
+            self.started.add(pty_id)
+
+    class Store:
+        def __init__(self) -> None:
+            self.saved: str | None = None
+
+        async def pty_session(self, task_id: str, attempt_no: int) -> str | None:
+            return self.saved
+
+        async def save_pty_session(self, task_id: str, attempt_no: int, pty_id: str) -> str:
+            self.saved = self.saved or pty_id
+            return self.saved
+
+    upstream, store = Upstream(), Store()
+
+    async def attach(delay: float) -> bool:
+        await asyncio.sleep(delay)
+        pty = await shared_pty(store, upstream, "t", 1, "sb")
+        return pty in upstream.started  # what execd needs before it lets a viewer in
+
+    assert all(await asyncio.gather(*(attach(d) for d in (0, 0.01, 0.02, 0.06))))
