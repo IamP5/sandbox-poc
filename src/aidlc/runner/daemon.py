@@ -683,13 +683,13 @@ class LiveSession(Session):
         assert self.driver
         while True:
             await self.driver.prompting.wait()
+            self.steer_wake.clear()  # before draining: a steer stashed while one is handed over wakes the next pass
             for steer in [s for s in self.stashed.values() if s.turn_no == n]:
                 del self.stashed[steer.steer_id]
                 self.steered.add(steer.steer_id)
                 if await self.driver.steer(steer.text):
                     self.link.emit("user.message", UserMessage(source="steer", steer_id=steer.steer_id,
                                                                actor=steer.actor, text=steer.text).model_dump(), n)
-            self.steer_wake.clear()
             await self.steer_wake.wait()
 
 

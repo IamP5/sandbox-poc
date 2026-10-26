@@ -55,7 +55,8 @@ from aidlc.dispatch.domain import PermissionRequestRow, TurnRunRow, turn_deadlin
 from aidlc.grant import AttemptGrant, new_keypair, sign
 from aidlc.runner import daemon as daemon_mod
 from aidlc.runner.acp import AcpDriver, PlanUpdate, TextChunk, ToolUpdate
-from aidlc.runner.daemon import Config, daemon
+from aidlc.runner.acp import Applied
+from aidlc.runner.daemon import Config, LiveSession, daemon
 from aidlc.runner.dialects import DIALECTS, SessionContext
 from aidlc.runner.events import Gone
 from aidlc.runner.link import Link, link_url, split_delta
@@ -1015,6 +1016,75 @@ async def test_live_a_steer_joins_the_running_turn_once(tmp_path, git_url, gatew
     steers = [e.data for e in f.of("user.message", 1) if e.data["source"] == "steer"]
     assert steers == [{"source": "steer", "steer_id": "s-1", "actor": "bob", "text": "name it refunds"}]
     assert "# steered: name it refunds" in f.turns[1].patch
+
+
+class SessionLink:
+    """What a LiveSession tells the link, kept in order."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict, int | None]] = []
+
+    def emit(self, type_, data=None, turn_no=None) -> None:
+        self.events.append((type_, data or {}, turn_no))
+
+    def delta(self, *a) -> None:
+        pass
+
+    def set_state(self, *a) -> None:
+        pass
+
+    def of(self, type_: str) -> list[dict]:
+        return [d for t, d, _ in self.events if t == type_]
+
+
+class FakeAgent:
+    """An AcpDriver whose turn is running. Its first steer is held until `release` is set."""
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.prompting = asyncio.Event()
+        self.prompting.set()
+        self.release = asyncio.Event()
+        self.steered: list[str] = []
+        self.session_id = "s-1"
+
+    async def steer(self, text: str) -> bool:
+        self.steered.append(text)
+        if len(self.steered) == 1:
+            await self.release.wait()
+        return True
+
+    async def configure(self, settings: LiveSettings) -> Applied:
+        return Applied(True)
+
+
+def live_session(tmp_path: Path, agent: FakeAgent) -> LiveSession:
+    cfg = Config(grant=GRANT, ingest_url="http://unused", gateway_url="http://unused", git_url="file:///unused",
+                 egress_proxy_url=None, home=tmp_path / "home", workspace=tmp_path / "repo",
+                 runner_dir=tmp_path / "runner", path=os.environ["PATH"], lang="C.UTF-8")
+    session = LiveSession(cfg, None, SessionLink(), Redactor())
+    session.inp = RunnerInput(task_id=TASK_ID, attempt_no=1, repo={"name": "demo"}, start_sha=None,
+                              agent={"kind": "stub"}, live={"mode": "ask"})
+    session.broker = PermissionBroker(1, "ask", session.link.emit)
+    session.driver = agent
+    return session
+
+
+async def test_two_steers_in_quick_succession_both_reach_the_agent(tmp_path):
+    agent = FakeAgent()
+    session = live_session(tmp_path, agent)
+    first, second = (Steer(steer_id=f"s-{i}", turn_no=1, text=f"steer {i}", actor="bob") for i in (1, 2))
+    pump = asyncio.ensure_future(session.pump_steers(1))
+    try:
+        await session.apply(dset(steers=(first,)))
+        await wait_until(lambda: agent.steered == ["steer 1"], 2)
+        await session.apply(dset(steers=(first, second)))  # lands while the first is being handed over
+        agent.release.set()
+        await wait_until(lambda: len(session.link.of("user.message")) == 2, 2)
+    finally:
+        pump.cancel()
+    assert agent.steered == ["steer 1", "steer 2"]
+    assert [m["steer_id"] for m in session.link.of("user.message")] == ["s-1", "s-2"]
 
 
 async def test_live_a_secret_split_across_chunks_leaves_the_pod_redacted(tmp_path, git_url, gateway, monkeypatch):
