@@ -47,6 +47,8 @@ CLIENT_CAPABILITIES = {"fs": {"readTextFile": False, "writeTextFile": False}, "t
 TOOL_KINDS = frozenset(get_args(ToolKind))
 TOOL_STATUSES = frozenset(get_args(ToolStatus))
 OPTION_KINDS = frozenset(get_args(OptionKind))
+StopReason = Literal["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]
+STOP_REASONS = frozenset(get_args(StopReason))
 PR_SET_PDEATHSIG = 1
 PR_SET_DUMPABLE = 4
 # JSON can escape half a UTF-16 surrogate pair, as a JS agent does when it cuts a string mid-pair. That is no text:
@@ -129,7 +131,7 @@ class Answered:
 
 @dataclass(frozen=True)
 class PromptResult:
-    stop: str | None = None
+    stop: StopReason | None = None
     error: RpcError | None = None
 
 
@@ -339,7 +341,10 @@ class AcpDriver:
             return PromptResult(error=exc)
         finally:
             self.prompting.clear()
-        return PromptResult(stop=str((result or {}).get("stopReason", "end_turn")))
+        stop = (result or {}).get("stopReason", "end_turn")
+        if stop not in STOP_REASONS:
+            return PromptResult(error=RpcError(INTERNAL_ERROR, f"the agent stopped: {stop}"))
+        return PromptResult(stop=stop)
 
     async def steer(self, text: str) -> bool:
         if self.dialect.steer_method is None or not self.prompting.is_set() or self._rpc is None:
