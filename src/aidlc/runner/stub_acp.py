@@ -20,6 +20,7 @@ Markers in the current instruction (history briefs never count):
   steer       waits for a steer before the write
   secret      a Claude-shaped token split across two chunks
   fsread      calls fs/read_text_file and reports the error code it got
+  nul         a reply and a tool output carrying NUL and a lone surrogate, which Postgres cannot store
   env         shows its credential env vars (ENV_SHOWN), as a tool call's input and output and in its reply
 A steer during any turn is echoed in the stream ("steered: <text>") and appended to the module it writes.
 """
@@ -304,6 +305,12 @@ class StubAgent:
             await self.say(s, "".join(f"Line {i} of a long streamed reply.\n" for i in range(200)), 200)
         if "secret" in markers:
             await self.say_parts(s, [*SECRET_PARTS, "\n"])
+        if "nul" in markers:
+            text = "nul\x00byte and \ud800 half"
+            self.update(s, {"sessionUpdate": "tool_call", "toolCallId": f"tc-{turn}-nul", "title": "cat\x00",
+                            "kind": "execute", "status": "completed", "rawInput": {"command": "cat", "\x00": text},
+                            "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+            await self.say(s, text, 1)
         if "env" in markers:
             shown = {k: os.environ.get(k) for k in ENV_SHOWN}
             text = " ".join(f"{k}={v}" for k, v in shown.items())

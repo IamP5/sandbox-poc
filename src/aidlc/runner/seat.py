@@ -27,6 +27,9 @@ log = logging.getLogger("aidlc.runner")
 # Vendor CLI homes. Kept out of `git add -A` in every mode, in case an agent or a person puts one in the work tree.
 CREDENTIAL_DIRS = [".claude/", ".codex/", ".copilot/", ".kiro/", ".stub/"]
 REDACTED = "[redacted]"
+# Postgres stores neither NUL nor a lone UTF-16 surrogate in text or jsonb, so one in a tool's output would fail its
+# event batch at ingest on every resend. Both become U+FFFD on their way out, one character for one.
+UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 MIN_SECRET = 8
 MIN_LEAF = 16  # JSON leaves shorter than this are field values like "chatgpt", not secrets
 CHECKOUT_RETRY_S = 30
@@ -119,6 +122,8 @@ class Redactor:
         return tuple(self._values)
 
     def text(self, s: str) -> str:
+        """What may leave the pod: no credential value, and nothing Postgres cannot store."""
+        s = UNSTORABLE.sub("\ufffd", s)
         for value in self._values:
             s = s.replace(value, REDACTED)
         return CLAUDE_FIELD.sub(rf'\1"{REDACTED}"', CLAUDE_TOKEN.sub(REDACTED, s))
@@ -127,7 +132,7 @@ class Redactor:
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, dict):
-            return {k: self.scrub(v) for k, v in value.items()}
+            return {self.text(str(k)): self.scrub(v) for k, v in value.items()}
         if isinstance(value, list | tuple):
             return [self.scrub(v) for v in value]
         return value

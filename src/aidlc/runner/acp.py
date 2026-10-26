@@ -12,6 +12,7 @@ import contextlib
 import ctypes
 import json
 import logging
+import re
 import shutil
 import signal
 import sys
@@ -45,6 +46,7 @@ log = logging.getLogger("aidlc.runner")
 PROTOCOL_VERSION = 1
 INIT_TIMEOUT_S = 60.0
 METHOD_NOT_FOUND = -32601
+INTERNAL_ERROR = -32603
 MAX_DIFF_SIDE = 64 * 1024
 CLIENT_CAPABILITIES = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False,
                        "elicitation": {"form": {}}}
@@ -53,6 +55,9 @@ TOOL_STATUSES = frozenset(get_args(ToolStatus))
 OPTION_KINDS = frozenset(get_args(OptionKind))
 PR_SET_PDEATHSIG = 1
 PR_SET_DUMPABLE = 4
+# JSON can escape half a UTF-16 surrogate pair, as a JS agent does when it cuts a string mid-pair. That is no text:
+# no str field validates it and UTF-8 cannot carry it, so it becomes U+FFFD as the message is read.
+LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _prctl(option: int, arg: int) -> None:
@@ -67,6 +72,16 @@ def make_undumpable() -> None:
 
 def _die_with_parent() -> None:
     _prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+def _text(value: object) -> object:
+    if isinstance(value, str):
+        return LONE_SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {_text(k): _text(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_text(v) for v in value]
+    return value
 
 
 class RpcError(Exception):
@@ -194,7 +209,7 @@ class Rpc:
                 if not raw:
                     return
                 try:
-                    msg = json.loads(raw)
+                    msg = _text(json.loads(raw))
                 except ValueError:
                     log.warning("agent wrote a line that is not JSON")
                     continue
@@ -210,7 +225,10 @@ class Rpc:
             self._served.add(task)
             task.add_done_callback(self._served.discard)
         elif isinstance(method, str):
-            self._on_notify(method, msg.get("params") or {})
+            try:
+                self._on_notify(method, msg.get("params") or {})
+            except Exception:  # one update the runner cannot read must not end the session
+                log.exception("dropping a %s the runner could not read", method)
         elif (future := self._calls.pop(mid, None)) is not None and not future.done():
             if (err := msg.get("error")) is not None:
                 code, message, data = int(err.get("code", -32603)), str(err.get("message", "")), err.get("data")
@@ -225,6 +243,9 @@ class Rpc:
             reply = {"jsonrpc": "2.0", "id": mid, "result": await self._on_request(method, params)}
         except RpcError as exc:
             reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": exc.code, "message": exc.message}}
+        except Exception:  # the agent waits on this answer, so it gets one
+            log.exception("answering %s failed", method)
+            reply = {"jsonrpc": "2.0", "id": mid, "error": {"code": INTERNAL_ERROR, "message": "the client failed"}}
         with contextlib.suppress(AgentExited):
             await self._write(reply)
 

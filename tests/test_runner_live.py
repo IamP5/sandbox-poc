@@ -509,6 +509,14 @@ def test_a_secret_split_across_chunks_never_shows_its_parts():
     assert CLAUDE_TOKEN.search("".join(t for _, t in emitted)) is None
 
 
+def test_what_leaves_the_pod_holds_nothing_postgres_cannot_store():
+    r = learned()
+    assert r.text("a\x00b\ud800c") == "a\ufffdb\ufffdc", "report reasons and summaries pass here"
+    assert r.scrub({"k\x00": ["v\x00"]}) == {"k\ufffd": ["v\ufffd"]}, "every event payload passes here"
+    stream = StreamRedactor(r)
+    assert "".join(t for _, t in (stream.push("x\x00"), stream.push("\x00y"), stream.end())) == "x\ufffd\ufffdy"
+
+
 def test_ordinary_text_is_never_held_back():
     stream = StreamRedactor(learned())
     assert stream.push("plain words.") == (0, "plain words.")
@@ -986,6 +994,16 @@ async def test_live_the_grant_and_a_fetched_key_leave_the_pod_redacted_and_the_l
     assert "AIDLC_GRANT=None" in text and "AIDLC_LINK_KEY=None" in text, "the runner's own env never reaches the agent"
     [env_call] = [e for e in h.link.of("agent.tool_call", 1) if e.data["title"] == "env"]
     assert env_call.data["input"]["shown"]["ANTHROPIC_AUTH_TOKEN"] == "[redacted]"
+
+
+async def test_live_nul_and_lone_surrogates_never_leave_the_pod(tmp_path, git_url, gateway, monkeypatch):
+    h = LiveHarness(tmp_path, git_url, gateway, turns("Print it [stub:nul]"), verify=())
+    assert await h.run(monkeypatch) == 0
+    everything = h.everything()
+    assert "\\u0000" not in everything and "\\ud800" not in everything
+    [call] = [e for e in h.link.of("agent.tool_call", 1) if e.data["title"].startswith("cat")]
+    assert call.data["content"][0]["text"] == "nul\ufffdbyte and \ufffd half"
+    assert "\ufffd" in call.data["input"] and "nul\ufffdbyte" in "".join(h.texts(1).values())
 
 
 async def test_live_plan_mode_writes_nothing_and_skips_verification(tmp_path, git_url, gateway, monkeypatch):
