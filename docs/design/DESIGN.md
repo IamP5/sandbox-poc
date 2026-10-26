@@ -84,7 +84,7 @@ The reconciler claims a warm sandbox and binds its id. Then it makes one execd c
 
 1. The API inserts a turn row.
 2. The NOTIFY reaches the link in the same process, and ingest pushes the new set.
-3. The runner sends the turn to its agent: a `session/prompt` to the attempt's ACP agent on the live path, or one CLI process with its resume flag on the turn-by-turn CLI path.
+3. The runner sends the turn to its agent: a `session/prompt` to the attempt's ACP agent.
 
 Nothing calls into the sandbox per turn, so a turn has no create-twice window. Each turn ends in a report with the cumulative patch, and the reconciler publishes it as a commit whose parent is the previous checkpoint. The tree, parent, author and date are fixed, so re-publishing is a no-op. Close asks the runner to snapshot the work tree, terminal edits included, and that becomes the final commit.
 
@@ -113,7 +113,7 @@ A unique index allows at most one attempt without an outcome per task. Ingest an
 
 ### Agents and credentials
 
-`contracts.AGENTS` is the one registry. Each agent has an adapter, a wire API, a credential mode, an egress profile (which picks the pool), and an install check. The API, the gateway's route scoping, the reconciler's pool choice and the image build all read it.
+`contracts.AGENTS` is the one registry. Each agent has a wire API, a credential mode, an egress profile (which picks the pool), and an install check. Its `Dialect` in `runner/dialects.py` is how the runner drives it. The API, the gateway's route scoping, the reconciler's pool choice and the image build all read it.
 
 | Agent | Talks to | Credential in the sandbox |
 |---|---|---|
@@ -314,5 +314,5 @@ The first three rows come from the full e2e run on the live path (`.local/e2e-fu
 - OpenSandbox's lifecycle API is 0.1.0 and its server runs single-active. With it down, nothing starts or attaches, but nothing is wrongly failed either (`BackendUnavailable` stops the tick). Is that availability enough for the next stage?
 - Warm pools cost memory around the clock. Who sizes `bufferMin` and `poolMax` against the sum of tenant quotas? A pool miss is not an error: the claim waits for a pod (measured 1.7-3.8 s).
 - Codex and Kiro have no native turn or budget cap. Should the gateway meter spend against `grant.max_budget_usd` before they ship? Kiro's spend never passes the gateway.
-- Kiro's stream-json event schema was never captured from a real run. Its adapter is marked experimental, and success is the exit code.
+- Kiro's ACP turn was never captured from a real run, because it needs a real key. Its dialect is unverified.
 - Should a person be allowed to type in the terminal while a turn runs? Today they may.

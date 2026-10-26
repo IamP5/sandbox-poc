@@ -251,6 +251,7 @@ def runner_input(repo: str | None = "demo", verify: tuple[str, ...] = (VERIFY,),
         task_id=TASK_ID, attempt_no=1, repo={"name": repo} if repo else None, start_sha=None, purpose=purpose,
         context=[{"path": "construction/orders/spec.md", "content": "# spec\n"}],
         verify_commands=verify, agent={"kind": "stub", "stub_sleep_s": stub_sleep_s, **(agent or {})},
+        live={"mode": "auto"} if purpose == "work" else None,
     ).model_dump(mode="json")
 
 
@@ -317,8 +318,8 @@ def test_two_turns_resume_and_close_with_terminal_edits(tmp_path, git_url, gatew
     assert ing.final.base_sha == t1.base_sha
     assert sorted(ing.events) == list(range(len(ing.events)))
     assert ing.types()[:2] == ["runner.started", "repo.cloned"] and ing.types()[-1] == "runner.finished"
-    assert ing.types(2) == ["turn.started", "agent.message", "agent.tool_use", "agent.tool_use", "agent.usage",
-                            "verify.finished", "verify.finished", "turn.finished"]
+    assert ing.types(2) == ["user.message", "turn.started", "agent.text", "agent.tool_call", "agent.tool_call",
+                            "agent.tool_call", "agent.text", "verify.finished", "verify.finished", "turn.finished"]
     started = [e for e in ing.events.values() if e.type == "turn.started"]
     assert [e.data["resume"] for e in started] == [False, True]
     assert ing.bad_auth == 0
@@ -720,13 +721,14 @@ def test_enrollment_checks_in_then_reports_signed_in_and_ends_itself(tmp_path, g
     assert token not in h.everything() and token not in caplog.text
 
 
-FAKE_KIRO = """#!/bin/sh
-printf '{"type":"assistant","text":"my key is %s","session_id":"k1"}\\n' "$KIRO_API_KEY"
+FAKE_KIRO = f"""#!/bin/sh
 printf '%s\\n' "$KIRO_API_KEY" > leaked.txt
+printf 'signed in' > "$HOME/.fake-kiro"
+exec {sys.executable} -m aidlc.runner.stub_acp --subscription none --credential "$HOME/.fake-kiro"
 """
 
 
-def test_owner_key_reaches_only_the_cli_child_and_never_leaves_the_sandbox(tmp_path, git_url, gateway, caplog):
+def test_owner_key_reaches_only_the_agent_and_never_leaves_the_sandbox(tmp_path, git_url, gateway, caplog):
     caplog.set_level(logging.DEBUG)
     key = "ksk_FAKE_owner_0123456789"
     bin_dir = tmp_path / "bin"
@@ -739,14 +741,14 @@ def test_owner_key_reaches_only_the_cli_child_and_never_leaves_the_sandbox(tmp_p
         if cur:
             in_runner_env.append(key in os.environ.values())
             return WAIT
-        return run(1) if 1 not in f.turns else close()
+        return run(1, "[stub:env]") if 1 not in f.turns else close()
 
     h = Harness(tmp_path, git_url, gateway, script, broker=FakeBroker({"env:KIRO_API_KEY": key}),
                 path=f"{bin_dir}:{os.environ['PATH']}", agent={"kind": "kiro", **SUB}, verify=())
     assert h.run() == 0
     t1 = h.ingest.turns[1]
-    messages = [e.data["text"] for e in h.ingest.events.values() if e.type == "agent.message"]
-    assert messages == ["my key is [redacted]"], "the CLI saw the key; the event did not"
+    text = "".join(e.data["text"] for e in h.ingest.events.values() if e.type == "agent.text")
+    assert "KIRO_API_KEY=[redacted]" in text, "the agent saw the key; the event did not"
     assert (t1.status, t1.patch, t1.reason) == ("agent_failed", None, SECRET_IN_PATCH)
     assert h.ingest.final.patch is None and SECRET_IN_PATCH in h.ingest.final.digest.reason
     assert in_runner_env and not any(in_runner_env) and key not in os.environ.values()

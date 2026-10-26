@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import json
 import logging
+import os
 import re
 import shutil
 import signal
@@ -29,14 +30,14 @@ from aidlc.contracts import (
     ToolStatus,
 )
 
-from .adapters import AgentInfra, _summarize, wait_for_gateway
-from .dialects import Dialect, SessionContext
-from .driver import KILL_GRACE_S, LINE_LIMIT, killpg
+from .dialects import AgentInfra, Dialect, SessionContext, wait_for_gateway
 from .permissions import AgentRequest, Reply
 
 log = logging.getLogger("aidlc.runner")
 
 PROTOCOL_VERSION = 1
+KILL_GRACE_S = 10.0
+LINE_LIMIT = 32 * 1024 * 1024  # tool results can make a single JSONL line large
 INIT_TIMEOUT_S = 60.0
 AGENT_RPC_TIMEOUT_S = 30.0
 METHOD_NOT_FOUND = -32601
@@ -54,6 +55,19 @@ PR_SET_DUMPABLE = 4
 # JSON can escape half a UTF-16 surrogate pair, as a JS agent does when it cuts a string mid-pair. That is no text:
 # no str field validates it and UTF-8 cannot carry it, so it becomes U+FFFD as the message is read.
 LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def killpg(pid: int, sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, sig)
+
+
+def _summarize(value: object) -> str:
+    if isinstance(value, dict):
+        for key in ("command", "file_path", "path", "pattern", "url", "query"):
+            if isinstance(value.get(key), str):
+                return value[key]
+    return str(value)[:200]
 
 
 def _prctl(option: int, arg: int) -> None:

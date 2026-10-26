@@ -135,15 +135,12 @@ class Route:
 
 @dataclass(frozen=True)
 class AgentProfile:
-    """Everything about one agent that is not code. A new agent is one entry here plus one adapter module.
-
-    `adapter` is a dotted path only the runner imports. Tests pin set(AGENTS) == set(AgentKind) and
-    import every adapter, so the list cannot drift. `credential` and `egress` are its gateway-mode route;
-    subscription mode routes through SUBSCRIPTIONS.
+    """Everything about one agent that is not code. A new agent is one entry here plus one dialect in
+    aidlc.runner.dialects. Tests pin set(AGENTS) == set(AgentKind) == set(DIALECTS), so the lists cannot drift.
+    `credential` and `egress` are its gateway-mode route; subscription mode routes through SUBSCRIPTIONS.
     """
 
     kind: AgentKind
-    adapter: str
     wire: Wire
     credential: Credential
     egress: EgressProfile
@@ -157,16 +154,16 @@ _A = AgentProfile
 AGENTS: Mapping[AgentKind, AgentProfile] = MappingProxyType({
     p.kind: p
     for p in (
-        _A(AgentKind.STUB, "aidlc.runner.adapters:StubCli", Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
-           EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("python", "-m", "aidlc.runner.stub_cli", "--version"),
+        _A(AgentKind.STUB, Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
+           EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("python", "-m", "aidlc.runner.stub_acp", "--version"),
            native_caps=True),
-        _A(AgentKind.CLAUDE_CODE, "aidlc.runner.adapters:ClaudeCli", Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
+        _A(AgentKind.CLAUDE_CODE, Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
            EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("claude", "--version"), native_caps=True),
-        _A(AgentKind.COPILOT, "aidlc.runner.adapters:CopilotCli", Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
+        _A(AgentKind.COPILOT, Wire.ANTHROPIC_MESSAGES, Credential.GATEWAY_GRANT,
            EgressProfile.GATEWAY_ONLY, "claude-sonnet-5-5", ("copilot", "--version")),
-        _A(AgentKind.CODEX, "aidlc.runner.adapters:CodexCli", Wire.OPENAI_RESPONSES, Credential.GATEWAY_GRANT,
+        _A(AgentKind.CODEX, Wire.OPENAI_RESPONSES, Credential.GATEWAY_GRANT,
            EgressProfile.GATEWAY_ONLY, "gpt-5.5-codex", ("codex", "--version")),
-        _A(AgentKind.KIRO, "aidlc.runner.adapters:KiroCli", Wire.NONE, Credential.VENDOR_KEY,
+        _A(AgentKind.KIRO, Wire.NONE, Credential.VENDOR_KEY,
            EgressProfile.KIRO, "auto", ("kiro-cli", "--version"), experimental=True),
     )
 })
@@ -606,8 +603,9 @@ EventType = Literal[
     "runner.started",
     "repo.cloned",
     "turn.started",
-    "agent.message",  # the turn-by-turn CLI path: one whole text block, {text, model}
-    "agent.tool_use",  # the turn-by-turn CLI path: {tool, id, input_summary}
+    # No runner emits these two since the turn-by-turn CLI path went (2026-10-26); stored events still read.
+    "agent.message",  # one whole text block, {text, model}
+    "agent.tool_use",  # {tool, id, input_summary}
     "agent.usage",
     "verify.finished",
     "turn.finished",

@@ -1,12 +1,7 @@
-"""A fake Claude Code CLI for keyless runs: prints Claude stream-json and writes deterministic files.
+"""The stub's vendor: the gateway call, the deterministic files and the refusals stub_acp makes, and its login.
 
-Modes come from the StubCli adapter, which reads the marker in the turn's instruction:
-ok (default), fail (is_error result), hang (never finishes), infra (gateway unreachable, as Claude reports it),
-limit (the plan's session limit, resetting in a few seconds), 401 (the vendor refused the sign-in),
-rotate (on a sealed subscription: rewrite the credential file, as Codex does when it refreshes).
-
-On a subscription (--subscription) it never calls the gateway. It reads its own credential file the way a vendor
-CLI does. `--subscription sealed` is the enrolled, stored profile (a Codex stand-in); `--subscription none` is the
+On a subscription the stub never calls the gateway. It reads its own credential file the way a vendor CLI does.
+`--subscription sealed` is the enrolled, stored profile (a Codex stand-in); `--subscription none` is the
 in-session, never-stored one (a Claude stand-in) that the owner signs in to at the terminal with `aidlc-stub-login`.
 """
 from __future__ import annotations
@@ -24,12 +19,7 @@ from pathlib import Path
 
 import httpx
 
-VERSION = "aidlc-stub-cli 2.1.0"
 LIMIT_RESET_S = 5
-
-
-def emit(obj: dict) -> None:
-    print(json.dumps(obj), flush=True)
 
 
 def result(session_id: str, *, is_error: bool, text: str, api_error_status: int | None = None) -> dict:
@@ -157,67 +147,6 @@ def files_for(slug: str, turn: int) -> dict[str, str]:
     return {f"src/{name}.py": textwrap.dedent(module), f"tests/test_{name}.py": textwrap.dedent(test)}
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="stub_cli")
-    parser.add_argument("--version", action="store_true")
-    parser.add_argument("-p", "--prompt", default="")
-    parser.add_argument("--model", default="stub")
-    parser.add_argument("--resume")
-    parser.add_argument("--stub-mode", choices=("ok", "fail", "hang", "infra", "limit", "401", "rotate"), default="ok")
-    parser.add_argument("--slug", default="aidlc_stub")
-    parser.add_argument("--turn", type=int, default=1)
-    parser.add_argument("--sleep", type=float, default=0)
-    parser.add_argument("--gateway-wait", type=float, default=120)
-    parser.add_argument("--subscription", choices=("sealed", "none"))
-    parser.add_argument("--credential")
-    args, _claude_flags = parser.parse_known_args(argv)
-    if args.version:
-        print(VERSION)
-        return 0
-
-    session_id = args.resume or str(uuid.uuid5(uuid.NAMESPACE_URL, f"aidlc-stub:{args.slug}:{args.turn}"))
-    emit({"type": "system", "subtype": "init", "cwd": os.getcwd(), "session_id": session_id,
-          "tools": ["Bash", "Edit", "Read", "Write"], "model": args.model, "permissionMode": "bypassPermissions"})
-
-    if args.stub_mode == "infra":
-        emit(result(session_id, is_error=True, text="API Error: Connection error."))
-        return 1
-    if args.stub_mode == "hang":
-        while True:
-            time.sleep(3600)
-    time.sleep(args.sleep)
-    if args.stub_mode == "fail":
-        emit({"type": "assistant", "message": {"role": "assistant", "model": args.model,
-              "content": [{"type": "text", "text": "stub agent failing as requested"}]}, "session_id": session_id})
-        emit(result(session_id, is_error=True, text="stub agent failed as requested"))
-        return 1
-
-    if (refusal := vendor_refusal(args, session_id)) is not None:
-        emit(refusal)
-        return 1
-    if args.subscription:
-        reply = "stub agent working on the owner's plan"
-        if args.subscription == "sealed" and args.stub_mode == "rotate":
-            rotate(Path(args.credential))
-    else:
-        reply, status = call_gateway(args.prompt, args.model, args.gateway_wait)
-        if reply is None:
-            text = f"API Error: {status}" if status else "API Error: Connection error."
-            emit(result(session_id, is_error=True, text=text, api_error_status=status))
-            return 1
-    emit({"type": "assistant", "message": {"role": "assistant", "model": args.model,
-          "content": [{"type": "text", "text": reply}]}, "session_id": session_id})
-    for n, (rel, content) in enumerate(files_for(args.slug, args.turn).items()):
-        path = Path(rel)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-        emit({"type": "assistant", "message": {"role": "assistant", "model": args.model, "content": [
-            {"type": "tool_use", "id": f"toolu_stub_{args.turn}_{n}", "name": "Write", "input": {"file_path": rel}}]},
-            "session_id": session_id})
-    emit(result(session_id, is_error=False, text=f"stub agent wrote {args.slug}_t{args.turn}"))
-    return 0
-
-
 # Where the PACO demo (scripts/paco_demo.py) serves the stub's sign-in page, on the person's own machine.
 STUB_OAUTH_URL = "http://localhost:8090/stub-oauth"
 
@@ -261,4 +190,6 @@ def login_main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(login_main(sys.argv[2:]) if sys.argv[1:2] == ["login"] else main())
+    if sys.argv[1:2] != ["login"]:
+        sys.exit("usage: python -m aidlc.runner.stub_cli login [--enroll | --oauth]")
+    sys.exit(login_main(sys.argv[2:]))

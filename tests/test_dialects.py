@@ -12,8 +12,7 @@ import pytest
 from aidlc.contracts import LIVE_CAPS, AgentKind, AgentToolCall, LiveSettings, RunnerInput
 from aidlc.grant import AttemptGrant, new_keypair, sign
 from aidlc.runner.acp import AcpDriver, Rpc, RpcError
-from aidlc.runner.adapters import AgentInfra
-from aidlc.runner.dialects import DIALECTS, SessionContext
+from aidlc.runner.dialects import DIALECTS, AgentInfra, SessionContext
 from aidlc.runner.permissions import AgentRequest, Reply
 
 FIXTURES = Path(__file__).parent / "fixtures" / "acp"
@@ -260,7 +259,7 @@ async def test_kiro_on_a_plan_needs_the_owners_key_and_never_asks_the_gateway(tm
     (AgentKind.COPILOT, "tool failed", None, "agent_failed"),
     (AgentKind.KIRO, "Internal error: Encountered an error in the response stream", None, "agent_failed"),
 ])
-def test_a_failed_prompt_classifies_as_that_vendors_cli_adapter_does(kind, text, status, want, tmp_path):
+def test_a_failed_prompt_classifies_as_infra_only_when_the_gateway_or_its_upstream_failed(kind, text, status, want, tmp_path):
     assert DIALECTS[kind].classify(text, status, "", ctx_for(kind, tmp_path))[0] == want
 
 

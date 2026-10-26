@@ -289,7 +289,7 @@ class Transcript:
                     chunk = AgentText.model_validate(data)
                     kind = "text" if e.event == "agent.text" else "thought"
                     return self._text(chunk.stream, kind, e.turn_no, chunk.offset, chunk.text, h, durable=True)
-                case "agent.message":
+                case "agent.message":  # agent.message and agent.tool_use: history from the turn-by-turn CLI path
                     text = str(data.get("text", ""))
                     return [Text(f"e:{e.id}", "text", e.turn_no, text, h)] if text else []
                 case "agent.tool_call":

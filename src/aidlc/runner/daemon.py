@@ -20,6 +20,7 @@ from aidlc.contracts import (
     LINK_KEY_ENV,
     AgentRestarted,
     ApplySettings,
+    Blocker,
     Close,
     DigestStatus,
     DirectiveSet,
@@ -55,11 +56,10 @@ from .acp import (
     TextChunk,
     ToolUpdate,
     UsageUpdate,
+    killpg,
     make_undumpable,
 )
-from .adapters import AgentInfra, TurnContext, TurnOutcome, adapter_class, prompt_text
-from .dialects import DIALECTS, Dialect, SessionContext
-from .driver import drive, killpg
+from .dialects import DIALECTS, AgentInfra, Dialect, SessionContext
 from .events import Gone, Ingest, IngestFailed
 from .link import Link
 from .permissions import AgentRequest, PermissionBroker, Reply, denied
@@ -79,6 +79,7 @@ PATCH_PATHSPEC = [".", ":(exclude).aidlc"]
 SECRET_IN_PATCH = "the patch contains the owner's credential and was not published"
 FINAL_SYNC_S = 15
 CANCEL_GRACE_S = 10.0
+TASK_POINTER = "Context files, verify commands and rules for this task are in .aidlc/TASK.md."
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,26 @@ class InfraError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class TurnOutcome:
+    status: TurnStatus
+    reason: str = ""
+    summary: str = ""
+    session_ref: str | None = None
+    cost_usd: float | None = None
+    blocker: Blocker | None = None  # set exactly when status is "blocked"
+
+
+def prompt_text(instruction: str, history: tuple[TurnBrief, ...]) -> str:
+    parts: list[str] = []
+    if history:
+        parts.append("Earlier turns of this task. Their changes are already in the working tree.")
+        parts += [f"Turn {b.turn_no}. Instruction: {b.instruction}\nOutcome: {b.summary}" for b in history]
+        parts.append("Current instruction:")
+    parts += [instruction, TASK_POINTER]
+    return "\n\n".join(parts)
+
+
 async def run_cmd(args: list[str], cwd: Path | None, env: dict[str, str], timeout: float | None = None) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         *args, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -165,6 +186,9 @@ class Running:
 
 
 class Session:
+    """What every attempt does around its agent: the workspace, the seat, the link and the reports. On its own it
+    is an enrollment's session, which takes no turns; LiveSession runs the agent."""
+
     def __init__(self, cfg: Config, ingest: Ingest, link: Link, redactor: Redactor) -> None:
         self.cfg = cfg
         self.ingest = ingest
@@ -176,7 +200,6 @@ class Session:
         self.running: Running | None = None
         self.reported: set[int] = set()
         self.interrupted: set[int] = set()
-        self.session_ref: str | None = None
 
     # ------------------------------------------------------------------ workspace
 
@@ -233,18 +256,7 @@ class Session:
     # ------------------------------------------------------------------ turns
 
     async def run_turn(self, turn: RunTurn, stop: asyncio.Event) -> TurnReport:
-        assert self.inp
-        n = turn.turn_no
-        self.link.emit("turn.started", {"instruction": turn.instruction, "resume": self.session_ref is not None}, n)
-        ctx = TurnContext(
-            inp=self.inp, turn=turn, workspace=self.cfg.workspace, home=self.cfg.home, grant=self.cfg.grant,
-            gateway_url=self.cfg.gateway_url, resume_ref=self.session_ref, egress_proxy_url=self.cfg.egress_proxy_url,
-            path=self.cfg.path, lang=self.cfg.lang, gateway_wait_s=self.cfg.gateway_wait_s,
-            seat_env=self.seat.env() if self.seat else {},
-        )
-        adapter = adapter_class(self.inp.agent.kind)(ctx)
-        outcome = await drive(adapter, lambda type_, data: self.link.emit(type_, data, n), turn.timeout_s, stop)
-        return await self.finish_turn(n, outcome)
+        raise NotImplementedError("only a live session runs turns")
 
     async def finish_turn(self, n: int, outcome: TurnOutcome, verify: bool = True) -> TurnReport:
         assert self.inp
@@ -269,7 +281,7 @@ class Session:
             base_sha=self.base_sha, patch=(patch.text or None) if patch else None,
             files_changed=patch.files_changed if patch else 0, turn_no=n, status=status, reason=redact(reason),
             summary=redact(outcome.summary)[:MAX_SUMMARY], verification_passed=verified,
-            agent_session_ref=outcome.session_ref, num_turns=outcome.num_turns, cost_usd=outcome.cost_usd,
+            agent_session_ref=outcome.session_ref, cost_usd=outcome.cost_usd,
             blocker=blocker.model_copy(update={"detail": redact(blocker.detail)[:500]}) if blocker else None,
         )
         self.link.emit("turn.finished", {"status": status, "reason": reason, "files_changed": report.files_changed,
@@ -278,7 +290,6 @@ class Session:
         await self.ingest.put_turn_report(report)
         if status != "blocked":  # ingest hands a blocked turn out again once its blocker clears
             self.reported.add(n)
-        self.session_ref = outcome.session_ref
         return report
 
     def withhold_secrets(self, patch: Patch | None, reason: str, status: TurnStatus) -> tuple[Patch | None, str, TurnStatus]:

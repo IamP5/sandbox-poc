@@ -90,14 +90,14 @@ The egress lists are narrowed (graft from A). The proxy needs exact-host and suf
 ### Sign-in gate, expiry and limits
 
 - **Sign-in gate.** On a subscription attempt with nothing signed in, the runner reports `signed_in=0` and the phase is `awaiting_credential`. Turn 1 waits. The owner attaches the terminal and runs the vendor's own login there. The runner sees the credential file newer than its last rejection, reports `signed_in=1`, and the turn runs. Fix from review: the check is the file's mtime newer than the last rejection, not that the file exists, so an expired file doesn't pass. If nobody signs in within `signin_timeout_s` (15 min), the session closes and the task ends `failed` with `blocker.kind` `credential_required`.
-- **Expiry.** The adapter classifies the vendor's answer from one `SIGNALS` table and reports `blocked / credential_expired`. For stored vendors it calls `expired(generation)`; a stale generation cannot expire a newer sign-in. Expired keeps the blob, so one stray 401 cannot destroy a good login.
+- **Expiry.** The runner classifies the vendor's answer from one `SIGNALS` table and reports `blocked / credential_expired`. For stored vendors it calls `expired(generation)`; a stale generation cannot expire a newer sign-in. Expired keeps the blob, so one stray 401 cannot destroy a good login.
 - **Blocked turns resume in place** (graft from A).
   - `done_turns` excludes blocked turns. `directive_for` hands the same turn out again when `now >= resets_at` or when the owner's `POST /resume` is newer than the blocked report. Ingest resets that `turn_run` row by compare-and-set and counts `tries`.
   - No attempt is burned, and the sandbox, the sign-in and the agent's native session survive.
   - A future `resets_at` counts as activity on the idle clock. `session_timeout_s` still bounds everything.
   - A batch task that hits its deadline while blocked ends `failed`, with `blocker.kind` in the view, so fan-out callers never parse text.
 - **Budgets.**
-  - `max_budget_usd` doesn't apply to a plan, so the Claude adapter drops `--max-budget-usd` in subscription mode.
+  - `max_budget_usd` doesn't apply to a plan.
   - Copilot gets its own `AgentSpec.max_ai_credits` (minimum 30). Fix from review: it is not derived from dollars.
   - A 429 from the vendor is never retried as infra.
 

@@ -221,7 +221,7 @@ On a plan, the tenant must have Claude switched on, and you must have consented 
 
 `agent.kind` accepts `stub`, `claude_code`, `copilot`, `codex` and `kiro`.
 
-- The **stub** is a fake ACP agent (`stub_acp`) on the live path, and a fake CLI that prints Claude's event stream on the turn-by-turn path. It needs no key. Markers in the instruction pick its behaviour, such as `[stub:fail]`, `[stub:ask]`, `[stub:stream]` or `[stub:slow]`. [RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md) lists them all.
+- The **stub** is a fake ACP agent (`stub_acp`). It needs no key. Markers in the instruction pick its behaviour, such as `[stub:fail]`, `[stub:ask]`, `[stub:stream]` or `[stub:slow]`. [RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md) lists them all.
 - **Claude Code, Copilot and Codex** reach the model only through `llm-gateway`, using a per-attempt grant as their key. The gateway holds the provider keys. Copilot uses BYOK in offline mode, so no GitHub token is involved.
   - Without keys, on kind, the gateway answers with canned responses (`GATEWAY_CANNED_AVAILABLE=true`). The real CLIs still run end to end that way.
   - To use real models, export the keys before `up.sh`:
@@ -230,7 +230,7 @@ On a plan, the tenant must have Claude switched on, and you must have consented 
     ANTHROPIC_API_KEY=sk-ant-... OPENAI_API_KEY=sk-... ./scripts/up.sh
     ```
 
-- **Kiro** has no custom endpoint, so it needs its own key inside the sandbox. It is off unless the tenant opts in (`tenant.allow_vendor_keys`) and `KIRO_API_KEY` is set for `up.sh`. Kiro sandboxes run in their own pool, which gets out only through `egress-proxy`. No real Kiro run was made during the build, so its adapter is experimental.
+- **Kiro** has no custom endpoint, so it needs its own key inside the sandbox. It is off unless the tenant opts in (`tenant.allow_vendor_keys`) and `KIRO_API_KEY` is set for `up.sh`. Kiro sandboxes run in their own pool, which gets out only through `egress-proxy`. No real Kiro run was made during the build, so its dialect is unverified.
 
 ## Repository layout
 
@@ -240,7 +240,7 @@ On a plan, the tenant must have Claude switched on, and you must have consented 
 | `src/aidlc/dispatch/domain.py` | The lifecycle as pure functions: `decide`, `directives_for`, `turn_deadline`, `admit` |
 | `src/aidlc/dispatch/live_domain.py` | The live session's pure rules: `plan_command`, `ingest_rows`, request and steer fates, `allow_rule_for` |
 | `src/aidlc/dispatch/` | `store.py`, `live_store.py` (the live session's SQL and ingest's side of the link), `api.py` (public API, ingest and the `Hub`), `live.py` (the runner link and the session socket), `reconciler.py`, `opensandbox_backend.py`, `attach.py` (terminals), `publisher.py` |
-| `src/aidlc/runner/` | The sandbox daemon, the link, the ACP driver and vendor dialects, the permission broker, the CLI adapters, and the stub agents |
+| `src/aidlc/runner/` | The sandbox daemon, the link, the ACP driver and vendor dialects, the permission broker, and the stub agent and its login |
 | `src/aidlc/live_protocol.py`, `src/aidlc/client/` | The `aidlc.session.v1` protocol, and the `aidlc` client: `login`, `attach`, `acp` |
 | `src/aidlc/gateway/` | The LLM gateway: Anthropic Messages, OpenAI Responses, and vendor credentials |
 | `src/aidlc/egress_proxy.py` | The allowlisting CONNECT proxy, one listener per vendor pool |

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
@@ -10,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
+
+import httpx
 
 from aidlc.contracts import (
     LIVE_CAPS,
@@ -23,17 +26,38 @@ from aidlc.contracts import (
     TurnStatus,
 )
 
-from .adapters import (
-    CLAUDE_UNREACHABLE,
-    CODEX_INFRA,
-    COPILOT_UNREACHABLE,
-    AgentInfra,
-    fetch_kiro_key,
-    gateway_status_is_infra,
-    proxy_env,
-    stub_slug,
-)
 from .signals import SIGNALS
+
+
+class AgentInfra(Exception):
+    """The agent cannot start for a reason outside it (missing key, unreachable gateway)."""
+
+
+async def wait_for_gateway(gateway: str, wait_s: float) -> None:
+    loop = asyncio.get_running_loop()
+    give_up, delay = loop.time() + wait_s, 0.25
+    async with httpx.AsyncClient(timeout=10) as http:
+        while True:
+            try:
+                await http.get(f"{gateway}/healthz")
+                return
+            except httpx.HTTPError:
+                pass
+            if loop.time() + delay > give_up:
+                raise AgentInfra(f"gateway unreachable for {wait_s:.0f}s")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5.0)
+
+
+def proxy_env(url: str | None) -> dict[str, str]:
+    if not url:
+        return {}
+    return {"HTTPS_PROXY": url, "HTTP_PROXY": url, "https_proxy": url, "http_proxy": url,
+            "NO_PROXY": "localhost,127.0.0.1"}
+
+
+def stub_slug(task_id: str) -> str:
+    return "aidlc_" + re.sub(r"[^a-z0-9]+", "_", task_id.lower()).strip("_")
 
 
 @dataclass(frozen=True)
@@ -65,6 +89,17 @@ class SessionContext:
 Classify = Callable[[str, int | None, str, SessionContext], tuple[TurnStatus, str, Blocker | None]]
 
 Prepare = Callable[[SessionContext], Awaitable[dict[str, str]]]
+
+
+CLAUDE_UNREACHABLE = re.compile(r"connection error|ECONNREFUSED|fetch failed|ENOTFOUND", re.IGNORECASE)
+COPILOT_UNREACHABLE = re.compile(r"could not connect to (local )?model provider", re.IGNORECASE)
+# Codex rewrites an upstream 500 as "high demand", so the HTTP status never reaches the agent.
+CODEX_INFRA = re.compile(r"\b(401|403|5\d\d)\b|unauthorized|forbidden|high demand|error sending request|"
+                         r"connection refused|stream disconnected", re.IGNORECASE)
+
+
+def gateway_status_is_infra(status: object) -> bool:
+    return isinstance(status, int) and (status in (401, 403) or status >= 500)
 
 
 def classify_by(unreachable: re.Pattern[str] | None) -> Classify:
@@ -179,8 +214,8 @@ def _codex_env(ctx: SessionContext) -> dict[str, str]:
 
 
 def _codex_config(ctx: SessionContext) -> str:
-    """$CODEX_HOME/config.toml, the batch adapter's -c flags as a file: codex-acp passes no flags to the app-server,
-    and the app-server decides whether a login is needed from its own config, not from the session's."""
+    """$CODEX_HOME/config.toml: codex-acp passes no flags to the app-server, and the app-server decides whether a
+    login is needed from its own config, not from the session's."""
     if ctx.subscription is not None:  # the built-in ChatGPT provider, signed in from $CODEX_HOME/auth.json
         return 'cli_auth_credentials_store = "file"\n'
     return (f"model = {json.dumps(ctx.inp.agent.resolved_model)}\n"
@@ -212,6 +247,29 @@ def _copilot_env(ctx: SessionContext) -> dict[str, str]:
 
 def _kiro_env(ctx: SessionContext) -> dict[str, str]:
     return {"KIRO_HOME": str(ctx.home / ".kiro"), **proxy_env(ctx.egress_proxy_url)}
+
+
+async def fetch_kiro_key(gateway: str, grant: str, wait_s: float) -> str:
+    url = f"{gateway}/v1/vendor-credentials/kiro"
+    headers = {"Authorization": f"Bearer {grant}"}
+    loop = asyncio.get_running_loop()
+    give_up, delay = loop.time() + min(wait_s, 60), 0.5
+    async with httpx.AsyncClient(timeout=15) as http:
+        while True:
+            try:
+                resp = await http.get(url, headers=headers)
+                if resp.status_code < 500:
+                    break
+            except httpx.HTTPError:
+                pass
+            if loop.time() + delay > give_up:
+                raise AgentInfra("kiro key unavailable: gateway unreachable")
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5.0)
+    key = resp.json().get("api_key") if resp.status_code == 200 else None
+    if not isinstance(key, str) or not key:
+        raise AgentInfra(f"kiro key unavailable (HTTP {resp.status_code})")
+    return key
 
 
 async def _kiro_prepare(ctx: SessionContext) -> dict[str, str]:
