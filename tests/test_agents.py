@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from aidlc.contracts import AGENTS, AgentKind, AgentSpec, RepoRef, RunnerInput, RunTurn, TurnBrief
+from aidlc.contracts import AGENTS, LIVE_CAPS, AgentKind, AgentSpec, AuthMode, LiveCaps, RepoRef, RunnerInput, RunTurn, TurnBrief
 from aidlc.runner import adapters
 from aidlc.runner.adapters import (
     AgentInfra,
@@ -59,6 +59,19 @@ def test_registry_matches_agent_kinds_and_every_adapter_imports():
     for kind in AgentKind:
         cls = adapter_class(kind)
         assert issubclass(cls, adapters.CliAdapter), kind
+
+
+def test_live_caps_cover_every_agent_kind():
+    assert set(LIVE_CAPS) == set(AgentKind)
+    assert all({"auto", "ask"} <= caps.modes for caps in LIVE_CAPS.values()), "batch runs auto, interactive starts in ask"
+    with pytest.raises(ValueError):
+        LiveCaps(modes=frozenset({"ask"}), steer=False, model_switch=False, questions=False, diffs=False, usage=False,
+                 reload=False, deny_reason="none", subscription=True)
+
+
+def test_only_subscription_claude_keeps_the_turn_by_turn_cli():
+    turn_by_turn = {(kind, auth) for kind in AgentKind for auth in AuthMode if AgentSpec(kind=kind, auth=auth).live_caps is None}
+    assert turn_by_turn == {(AgentKind.CLAUDE_CODE, AuthMode.SUBSCRIPTION)}
 
 
 # --------------------------------------------------------------------------- argv and env goldens

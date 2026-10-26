@@ -1,9 +1,14 @@
 """The contract between the control plane and the sandbox runner, and the agent registry both read.
 
 The runner is a per-attempt daemon. The reconciler starts it once through execd with the grant in that
-command's env. From then on it pulls directives from ingest (long poll, which is also its heartbeat),
-streams events, and PUTs one TurnReport per turn and one FinalReport before it exits. Nothing calls
-into the sandbox per turn, and nothing is mounted into it: pool sandboxes take no per-request volumes.
+command's env. From then on it pulls directives from ingest, streams events, and PUTs one TurnReport per
+turn and one FinalReport before it exits. Nothing calls into the sandbox per turn, and nothing is mounted
+into it: pool sandboxes take no per-request volumes.
+
+Two directive channels exist while the live path lands: the long poll (one Directive per poll, also the
+heartbeat) and the link (one outbound WebSocket carrying a whole DirectiveSet down and events and deltas up).
+The live agent's own protocol, ACP over stdio, never leaves the pod: the runner normalizes it into the
+event payloads here.
 
 Runner env: AIDLC_GRANT, INGEST_URL, GATEWAY_URL, GIT_URL (read-only clone).
 The sandbox never pushes. The control plane publishes each checkpoint as a commit on aidlc/<task_id>.
@@ -312,6 +317,79 @@ STUB_IN_SESSION = _S(
     terms_url="https://example.invalid/stub-terms", disclosure_version=_DISCLOSURE)
 
 
+# --------------------------------------------------------------------------- live sessions: modes and caps
+
+Mode = Literal["auto", "ask", "edits", "plan"]
+"""The one mode axis a person sees. The runner maps it to each agent's native mode, and its permission broker
+applies the same mode to whatever the agent still asks.
+  auto   nothing asks. Batch is always auto
+  ask    reads and searches run; edits, commands and fetches ask a person
+  edits  reads and edits run; commands and fetches ask
+  plan   the agent plans and edits nothing; every tool that changes something asks"""
+
+MODES: tuple[Mode, ...] = ("auto", "ask", "edits", "plan")
+
+
+class LiveSettings(BaseModel):
+    """What the person wants the live agent to run with. Desired on the task row (API, versioned by settings_rev),
+    applied by the runner, which reports what it applied as session.settings."""
+
+    model_config = ConfigDict(frozen=True)
+    mode: Mode
+    model: str | None = Field(None, min_length=1, max_length=200)  # None = the agent's default
+
+
+class LiveCaps(BaseModel):
+    """What one pinned agent build can do in a live session. Static per AgentKind, so the API refuses a steer or a
+    model switch without a runner round trip. The runner checks it against the agent's ACP initialize answer and
+    reports a mismatch as runner.error."""
+
+    model_config = ConfigDict(frozen=True)
+    modes: frozenset[Mode]
+    steer: bool  # a message can join the running turn
+    model_switch: bool
+    questions: bool  # free-form questions (ACP elicitation), not only permission prompts
+    diffs: bool  # tool calls carry file diffs
+    usage: bool
+    reload: bool  # an agent restart inside one attempt resumes the ACP session
+    deny_reason: Literal["native", "steer", "none"]  # how the reason of a deny reaches the agent
+    subscription: bool  # the live path runs on the owner's own plan too; False = that plan keeps the turn-by-turn CLI
+
+    @model_validator(mode="after")
+    def _batch_and_interactive_modes(self) -> LiveCaps:
+        if not {"auto", "ask"} <= self.modes:
+            raise ValueError("a live agent runs auto (batch) and ask (the interactive default)")
+        return self
+
+
+_L = LiveCaps
+_ALL_MODES: frozenset[Mode] = frozenset(MODES)
+LIVE_CAPS: Mapping[AgentKind, LiveCaps] = MappingProxyType({
+    AgentKind.STUB: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
+                       reload=True, deny_reason="native", subscription=True),
+    # claude-agent-acp 0.95.x pinned to ACP v1. Gateway mode only: the Agent SDK's terms bar offering claude.ai login.
+    AgentKind.CLAUDE_CODE: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
+                              reload=True, deny_reason="steer", subscription=False),
+    # codex-acp 2.2.x; its mode mapping is a nearest match until a contract test pins it.
+    AgentKind.CODEX: _L(modes=_ALL_MODES, steer=True, model_switch=True, questions=True, diffs=True, usage=True,
+                        reload=True, deny_reason="steer", subscription=True),
+    # our ACP shim over @github/copilot-sdk; `copilot --acp` auto-approves (#4537).
+    AgentKind.COPILOT: _L(modes=frozenset({"auto", "ask", "edits"}), steer=True, model_switch=True, questions=True,
+                          diffs=False, usage=True, reload=False, deny_reason="steer", subscription=True),
+    # kiro-cli acp, experimental: never run against a real account.
+    AgentKind.KIRO: _L(modes=frozenset({"auto", "ask"}), steer=True, model_switch=True, questions=False, diffs=False,
+                       usage=False, reload=True, deny_reason="none", subscription=True),
+})
+
+
+class LivePolicy(BaseModel):
+    """TaskSpec.live, and RunnerInput.live on the live path. Batch is a policy on the same path: auto, nobody asked."""
+
+    model_config = ConfigDict(frozen=True)
+    mode: Mode | None = None  # the first mode; None = ask when interactive, auto for batch
+    permission_timeout_s: int | None = Field(None, ge=30, le=8 * 3600)  # None = what the turn has left when asked
+
+
 class GatewayHealth(BaseModel):
     """GET llm-gateway /healthz: which upstream keys and vendor keys it holds."""
 
@@ -370,6 +448,12 @@ class AgentSpec(BaseModel):
         profile = AGENTS[self.kind]
         return Route(profile.credential, profile.egress)
 
+    @property
+    def live_caps(self) -> LiveCaps | None:
+        """None = this agent runs turn by turn through its CLI, with no live session."""
+        caps = LIVE_CAPS[self.kind]
+        return None if self.auth is AuthMode.SUBSCRIPTION and not caps.subscription else caps
+
 
 # --------------------------------------------------------------------------- task inputs
 
@@ -408,6 +492,7 @@ class RunnerInput(BaseModel):
     context: tuple[ContextFile, ...] = ()
     verify_commands: tuple[str, ...] = ()
     agent: AgentSpec
+    live: LivePolicy | None = None  # mode resolved; None = the turn-by-turn CLI path (subscription Claude, enrollment)
 
 
 # --------------------------------------------------------------------------- directives (ingest -> runner)
@@ -515,13 +600,23 @@ EventType = Literal[
     "runner.started",
     "repo.cloned",
     "turn.started",
-    "agent.message",
-    "agent.tool_use",
+    "agent.message",  # the turn-by-turn CLI path: one whole text block, {text, model}
+    "agent.tool_use",  # the turn-by-turn CLI path: {tool, id, input_summary}
     "agent.usage",
     "verify.finished",
     "turn.finished",
     "runner.finished",
     "runner.error",
+    # the live path; each payload is a model in EVENT_PAYLOADS
+    "user.message",
+    "agent.text",
+    "agent.thought",
+    "agent.tool_call",
+    "agent.plan",
+    "request.opened",
+    "request.resolved",
+    "session.settings",
+    "agent.restarted",
 ]
 
 
@@ -534,3 +629,282 @@ class RunnerEvent(BaseModel):
     type: EventType
     turn_no: int | None = None
     data: dict = Field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------- live event payloads (durable lane)
+# Every payload passes the runner's redactor before it is framed. Text in both lanes is addressed by
+# (stream, offset) in redacted characters, so a client merges a delta and a later durable chunk without doubling.
+
+
+class UserMessage(BaseModel):
+    """user.message: a turn's instruction or a steer, as the runner delivered it to the agent."""
+
+    source: Literal["turn", "steer"]
+    steer_id: str | None = None  # set exactly when source is "steer"
+    actor: str
+    text: str
+
+    @model_validator(mode="after")
+    def _steer_has_id(self) -> UserMessage:
+        if (self.source == "steer") != (self.steer_id is not None):
+            raise ValueError("a steer carries its steer_id, and only a steer does")
+        return self
+
+
+class AgentText(BaseModel):
+    """agent.text and agent.thought: a durable chunk of one block, coalesced by the runner. A block's chunks,
+    concatenated by offset, give its text. The block's last chunk is final; its text may be empty."""
+
+    stream: str  # "m:<id>", minted by the runner per block
+    offset: int = Field(ge=0)
+    text: str = Field(max_length=16_000)
+    final: bool = False
+
+
+ToolKind = Literal["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other"]
+ToolStatus = Literal["pending", "awaiting_answer", "in_progress", "completed", "failed", "cancelled"]
+
+
+class DiffContent(BaseModel):
+    type: Literal["diff"] = "diff"
+    path: str
+    old_text: str | None  # None = a new file
+    new_text: str
+    truncated: bool = False  # a side was cut at 64 KB; the turn's commit has the whole change
+
+
+class TextContent(BaseModel):
+    type: Literal["text"] = "text"
+    text: str = Field(max_length=16_000)
+
+
+class AgentToolCall(BaseModel):
+    """agent.tool_call: the whole tool call, emitted on every status change, so the latest one per tool_call_id is
+    the truth. Output between status changes rides the delta lane as stream "t:<tool_call_id>"."""
+
+    tool_call_id: str
+    title: str
+    kind: ToolKind
+    status: ToolStatus
+    input_summary: str = ""
+    input: dict = Field(default_factory=dict)
+    locations: tuple[str, ...] = ()
+    content: tuple[Annotated[DiffContent | TextContent, Field(discriminator="type")], ...] = ()
+
+
+class PlanEntry(BaseModel):
+    content: str
+    status: Literal["pending", "in_progress", "completed"]
+    priority: Literal["high", "medium", "low"] = "medium"
+
+
+class AgentPlan(BaseModel):
+    """agent.plan: the agent's plan or todo list, whole."""
+
+    entries: tuple[PlanEntry, ...]
+
+
+OptionKind = Literal["allow_once", "allow_always", "reject_once", "reject_always"]
+
+
+class RequestOption(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    option_id: str  # the agent's own id, verbatim, so an answer maps back exactly
+    kind: OptionKind
+    label: str
+
+
+class RequestOpened(BaseModel):
+    """request.opened: the agent is blocked on a person. Ingest projects it into permission_request."""
+
+    request_id: str = Field(min_length=1, max_length=200)  # runner-minted, unique within the task
+    kind: Literal["permission", "question"]
+    title: str
+    tool_call_id: str | None = None  # permission only
+    tool_kind: ToolKind | None = None  # permission only; with rule_prefix, what an "allow always" remembers
+    rule_prefix: str | None = Field(None, min_length=1)  # the title prefix an allow rule matches; None = no rule
+    options: tuple[RequestOption, ...] = ()  # permission only
+    question_schema: dict | None = None  # question only: the ACP form elicitation schema
+    timeout_s: int | None = Field(None, ge=1)  # the runner denies it by itself this long after asking
+
+
+ResolvedBy = Literal["person", "policy", "timeout", "turn_end"]
+
+
+class RequestResolved(BaseModel):
+    """request.resolved: how a request ended, and who ended it. Emitted once per request_id."""
+
+    request_id: str
+    outcome: Literal["allowed", "denied", "answered", "cancelled"]
+    option_id: str | None = None
+    by: ResolvedBy
+    answer_id: str | None = None  # the command that answered it; set exactly when by is "person"
+    actor: str | None = None
+
+    @model_validator(mode="after")
+    def _person_names_the_answer(self) -> RequestResolved:
+        if (self.by == "person") != (self.answer_id is not None):
+            raise ValueError("a person's resolution names its answer_id, and only a person's does")
+        return self
+
+
+class SessionSettingsApplied(BaseModel):
+    """session.settings: what the agent now runs with, for one settings rev."""
+
+    rev: int
+    settings: LiveSettings
+    applied: bool
+    reason: str = ""  # why not applied, e.g. "model not offered by the agent"
+    available_modes: tuple[Mode, ...] = ()
+    available_models: tuple[str, ...] = ()
+
+
+class AgentRestarted(BaseModel):
+    """agent.restarted: the runner killed and respawned the agent (cancel ignored, or the process died)."""
+
+    reason: str
+    reloaded: bool  # the ACP session was resumed; False = the next prompt carries history briefs
+
+
+EVENT_PAYLOADS: Mapping[str, type[BaseModel]] = MappingProxyType({
+    "user.message": UserMessage,
+    "agent.text": AgentText,
+    "agent.thought": AgentText,
+    "agent.tool_call": AgentToolCall,
+    "agent.plan": AgentPlan,
+    "request.opened": RequestOpened,
+    "request.resolved": RequestResolved,
+    "session.settings": SessionSettingsApplied,
+    "agent.restarted": AgentRestarted,
+})
+
+
+# --------------------------------------------------------------------------- live directives (ingest -> runner)
+
+
+class AllowRule(BaseModel):
+    """A person's "allow always", kept for the task so a retried attempt does not ask again."""
+
+    model_config = ConfigDict(frozen=True)
+    tool_kind: ToolKind
+    title_prefix: str = Field(min_length=1)
+
+    def matches(self, tool_kind: str | None, title: str) -> bool:
+        return tool_kind == self.tool_kind and title.startswith(self.title_prefix)
+
+
+class ApplySettings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    rev: int  # the runner applies a rev once, and never one older than it runs with
+    settings: LiveSettings
+
+
+Decision = Literal["allow_once", "allow_always", "deny", "answer"]
+
+
+class Answer(BaseModel):
+    """A person's answer to one open request. The runner resolves each request_id once."""
+
+    model_config = ConfigDict(frozen=True)
+    answer_id: str  # the command id; request.resolved carries it back
+    request_id: str
+    decision: Decision
+    option_id: str | None = None  # the agent's option, picked by the API; None for a question or an optionless deny
+    values: dict | None = None  # a question's answer
+    reason: str = ""  # a deny's reason
+    actor: str
+
+
+class Steer(BaseModel):
+    """A message that joins the running turn. Delivered once per attempt, only while turn_no runs."""
+
+    model_config = ConfigDict(frozen=True)
+    steer_id: str
+    turn_no: int
+    text: str
+    actor: str
+
+
+TurnDirective = Annotated[RunTurn | Interrupt | Close, Field(discriminator="kind")]
+
+
+class DirectiveSet(BaseModel):
+    """The attempt's whole desired state, recomputed by domain.directives_for whenever a row behind it changes and
+    pushed whole over the link. The runner applies it in field order and keys every item by its identity (rev,
+    rule, answer_id, steer_id, turn_no), so a resent set is a no-op and a reconnect needs no catch-up. A turn of
+    None is the long poll's Wait."""
+
+    model_config = ConfigDict(frozen=True)
+    settings: ApplySettings
+    rules: tuple[AllowRule, ...] = ()
+    answers: tuple[Answer, ...] = ()
+    steers: tuple[Steer, ...] = ()
+    turn: TurnDirective | None = None
+
+
+# --------------------------------------------------------------------------- the link (runner <-> ingest WS)
+# The runner dials one WebSocket to ingest with "Authorization: Bearer <grant>" on the upgrade. 401 = bad grant.
+# 410 at the upgrade, or LINK_GONE later, = the attempt is no longer the task's live one: exit 0 without a
+# FinalReport, as today. GET /input and the report PUTs stay plain HTTP.
+
+LINK_PATH = "/internal/v1/attempts/{task_id}/{attempt_no}/link"
+LINK_SUPERSEDED = 4409  # a newer link for this attempt took over (attempt.link_epoch moved on)
+LINK_GONE = 4410
+DELTA_MAX_CHARS = 4096  # one Delta rides a Postgres NOTIFY across replicas; longer text splits into several frames
+
+
+class Hello(BaseModel):
+    """The runner's first frame on every connect."""
+
+    type: Literal["hello"] = "hello"
+    v: Literal[3] = 3
+    current: int | None  # the turn it is running
+    ready: bool
+    signed_in: bool | None = None  # subscription only
+
+
+class LinkState(BaseModel):
+    """Sent on change. The WS ping is the heartbeat (runner_seen_at)."""
+
+    type: Literal["state"] = "state"
+    current: int | None
+    ready: bool
+    signed_in: bool | None = None
+
+
+class Events(BaseModel):
+    """A durable batch. Ingest dedupes on (task, attempt, seq), so the runner resends every unacked event after a
+    reconnect."""
+
+    type: Literal["events"] = "events"
+    events: tuple[RunnerEvent, ...] = Field(min_length=1)
+
+
+DeltaKind = Literal["text", "thought", "tool_output"]
+
+
+class Delta(BaseModel):
+    """Ephemeral: never stored, dropped while the link is down. A durable chunk covering the same offsets follows."""
+
+    type: Literal["delta"] = "delta"
+    turn_no: int
+    stream: str  # "m:<id>" (text, thought) or "t:<tool_call_id>" (tool output)
+    kind: DeltaKind
+    offset: int = Field(ge=0)
+    text: str = Field(min_length=1, max_length=DELTA_MAX_CHARS)
+
+
+RunnerFrame = Annotated[Hello | LinkState | Events | Delta, Field(discriminator="type")]
+
+
+class Directives(BaseModel):
+    type: Literal["directives"] = "directives"
+    set: DirectiveSet
+
+
+class Ack(BaseModel):
+    type: Literal["ack"] = "ack"
+    upto_seq: int  # every event this link sent with seq <= upto_seq is committed; the runner drops them
+
+
+IngestFrame = Annotated[Directives | Ack, Field(discriminator="type")]
