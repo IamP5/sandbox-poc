@@ -60,8 +60,8 @@ from aidlc.dispatch.domain import (
     work_branch,
 )
 from aidlc.dispatch.live import serve_client, serve_link
+from aidlc.dispatch.live_store import LiveStore
 from aidlc.dispatch.store import (
-    ApiStore,
     AttemptGone,
     IdempotencyMismatch,
     ReportFrozen,
@@ -371,7 +371,7 @@ def trust_actor_header(request: HTTPConnection) -> Actor:
 
 @dataclass
 class Deps:
-    store: ApiStore
+    store: LiveStore
     hub: Hub
     grant_verify_key: bytes
     gateway_health: Callable[[], Awaitable[GatewayHealth]]
@@ -1023,7 +1023,7 @@ async def main() -> None:
     pool = await create_pool(dsn, min_size=1, max_size=20)
     hub = Hub()
     log.warning("identity: trusting the X-Actor header from the tenant's app; no OIDC verification is built")
-    deps = Deps(ApiStore(pool), hub, verify_key, gateway_capabilities(os.environ.get("GATEWAY_CAPABILITIES_FILE")),
+    deps = Deps(LiveStore(pool), hub, verify_key, gateway_capabilities(os.environ.get("GATEWAY_CAPABILITIES_FILE")),
                 attach_url=os.environ.get("ATTACH_URL", "ws://localhost:8082/v1/terminal"),
                 broker_deposit_url=os.environ.get("BROKER_DEPOSIT_URL", "https://localhost:8083/v1/deposit"))
     servers = [

@@ -41,7 +41,8 @@ from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, driver_changed, listen_handlers
 from aidlc.dispatch.domain import CloseReason, DriverLease, Outcome, OutcomeKind, TaskSpec
 from aidlc.dispatch.live_domain import EVENTS_PER_BATCH_MAX
-from aidlc.dispatch.store import ApiStore, AttachStore, Ticket
+from aidlc.dispatch.live_store import LiveStore
+from aidlc.dispatch.store import AttachStore, Ticket
 from aidlc.live_protocol import PROTOCOL
 
 pytest_plugins = ["test_cp_pg"]
@@ -70,7 +71,7 @@ async def linked(link_url: str, task_id: str, attempt_no: int = 1, **hello):
 @asynccontextmanager
 async def live_world(api_pool, gateway, database):
     """Ingest served for real, with the hub LISTENing, so NOTIFYs reach the link."""
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
     async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as url:
         yield deps, url
 
@@ -515,7 +516,7 @@ async def test_configure_bumps_the_settings_rev_the_runner_is_pushed(api_pool, g
 @asynccontextmanager
 async def both_served(api_pool, gateway, database):
     """Ingest and the public API on real sockets, sharing one LISTENing hub, like one dispatch-api replica."""
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
     async with listening(deps.hub, database["api"]), serving(build_ingest_app(deps)) as ingest_url, \
             serving(build_public_app(deps)) as public_url:
         yield deps, ingest_url, public_url

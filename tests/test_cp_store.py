@@ -40,9 +40,9 @@ from aidlc.dispatch.domain import (
     last_activity,
 )
 from aidlc.dispatch.live_domain import EventRow
+from aidlc.dispatch.live_store import LiveStore
 from aidlc.dispatch.reconciler import snapshots
 from aidlc.dispatch.store import (
-    ApiStore,
     AttachStore,
     AttemptGone,
     IdempotencyMismatch,
@@ -77,8 +77,8 @@ def final(status: str = "closed", *, patch: str = "diff --git a/x b/x") -> Final
 
 
 @pytest.fixture
-def api(api_pool) -> ApiStore:
-    return ApiStore(api_pool)
+def api(api_pool) -> LiveStore:
+    return LiveStore(api_pool)
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ async def admin(clean):
     await conn.close()
 
 
-async def make_task(api: ApiStore, *, tenant: str = "acme", interactive: bool = True, key: str = "orders") -> str:
+async def make_task(api: LiveStore, *, tenant: str = "acme", interactive: bool = True, key: str = "orders") -> str:
     run_id, _ = await api.create_run(tenant, new_ulid(), new_ulid(), {}, [spec(key, interactive=interactive)])
     run = await api.run(tenant, run_id)
     return run.tasks[0].id
@@ -128,14 +128,14 @@ async def attempt_of(rec: ReconcilerStore, ref: AttemptRef):
     return (await loaded(rec, ref.task_id)).attempts[ref.attempt_no - 1]
 
 
-async def add_turn(api: ApiStore, task_id: str, text: str, actor: str = "ana", interrupt: bool = False, key: str = "k",
+async def add_turn(api: LiveStore, task_id: str, text: str, actor: str = "ana", interrupt: bool = False, key: str = "k",
                    tenant: str = "acme") -> Receipt:
     """A follow-up through the one command path, as POST /turns sends it."""
     cmd = Send(text=text, dispatch="interrupt" if interrupt else "queue")
     return await api.submit(tenant, task_id, Actor(actor), None, key, cmd, datetime.now(UTC))
 
 
-async def poll(api: ApiStore, task_id: str, attempt_no: int, current: int | None, ready: bool,
+async def poll(api: LiveStore, task_id: str, attempt_no: int, current: int | None, ready: bool,
                signed_in: bool | None = None) -> RunTurn | Interrupt | Close | Wait:
     """A runner link's steps: take the next epoch, say hello, and read the turn slot of the set it is pushed."""
     epoch = await api.open_link(task_id, attempt_no)
@@ -143,7 +143,7 @@ async def poll(api: ApiStore, task_id: str, attempt_no: int, current: int | None
     return (await api.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))).turn or Wait()
 
 
-async def run_turn(api: ApiStore, ref: AttemptRef, status: str = "succeeded") -> int:
+async def run_turn(api: LiveStore, ref: AttemptRef, status: str = "succeeded") -> int:
     """What a runner does for one turn: take the directive, then report."""
     directive = await poll(api, ref.task_id, ref.attempt_no, None, True)
     assert isinstance(directive, RunTurn), directive
@@ -1066,7 +1066,7 @@ def sub_spec(key: str = "orders", *, owner: str = OWNER, kind: AgentKind = Agent
                     agent=AgentSpec(kind=kind, auth=AuthMode.SUBSCRIPTION))
 
 
-async def make_sub_task(api: ApiStore, **kw) -> str:
+async def make_sub_task(api: LiveStore, **kw) -> str:
     run_id, _ = await api.create_run("acme", new_ulid(), new_ulid(), {}, [sub_spec(**kw)])
     return (await api.run("acme", run_id)).tasks[0].id
 

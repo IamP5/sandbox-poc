@@ -38,7 +38,8 @@ from aidlc.dispatch.backend import PoolBusy
 from aidlc.dispatch.domain import AttemptRef, RunnerState, SandboxObservation, SandboxPhase
 from aidlc.dispatch.publisher import Publisher
 from aidlc.dispatch.reconciler import Reconciler, RunnerEnv
-from aidlc.dispatch.store import ApiStore, ReconcilerStore
+from aidlc.dispatch.live_store import LiveStore
+from aidlc.dispatch.store import ReconcilerStore
 from aidlc.grant import new_keypair, verify
 
 pytest_plugins = ["test_cp_pg"]
@@ -259,7 +260,7 @@ async def world(api_pool, reconciler_pool, repo, tmp_path, clean):
     async def health() -> GatewayHealth:
         return GatewayHealth(ok=True, upstreams={"anthropic_messages": True}, vendor_keys={})
 
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, health)
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, health)
     backend = FakeOpenSandbox()
     reconciler = Reconciler(ReconcilerStore(reconciler_pool), backend, Publisher(git_url, "unused"), PRIVATE,
                             RunnerEnv("http://ingest", "http://gw", git_url))

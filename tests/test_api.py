@@ -19,7 +19,8 @@ from aidlc.dispatch.api import Deps, Hub, build_ingest_app, build_public_app
 from aidlc.dispatch.attach import AttachDeps, Evictions, build_attach_app, shared_pty
 from aidlc.dispatch.domain import AttemptRef, CloseReason, Outcome, OutcomeKind, TaskPhase, TaskSpec
 from aidlc.dispatch.live_domain import EventRow
-from aidlc.dispatch.store import ApiStore, AttachStore, ReconcilerStore, Ticket, create_pool, link_key_sha256
+from aidlc.dispatch.live_store import LiveStore
+from aidlc.dispatch.store import AttachStore, ReconcilerStore, Ticket, create_pool, link_key_sha256
 from aidlc.grant import AttemptGrant, new_keypair, sign
 
 pytest_plugins = ["test_cp_pg"]
@@ -56,7 +57,7 @@ def gateway() -> Gateway:
 
 @pytest.fixture
 def deps(api_pool, gateway) -> Deps:
-    return Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
+    return Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
 
 
 @pytest.fixture
@@ -127,7 +128,7 @@ async def get_task(api, task_id: str, headers=ACME) -> dict:
     return response.json()
 
 
-async def hand_out(store: ApiStore, task_id: str, attempt_no: int = 1, current: int | None = None,
+async def hand_out(store: LiveStore, task_id: str, attempt_no: int = 1, current: int | None = None,
                    signed_in: bool | None = None) -> DirectiveSet:
     """What a runner's link does on connect: take the next epoch, say hello, get the desired state pushed."""
     epoch = await store.open_link(task_id, attempt_no)
@@ -135,12 +136,12 @@ async def hand_out(store: ApiStore, task_id: str, attempt_no: int = 1, current: 
     return await store.link_directives(task_id, attempt_no, epoch, current, datetime.now(UTC))
 
 
-async def append(store: ApiStore, task_id: str, *events: dict, attempt_no: int = 1) -> None:
+async def append(store: LiveStore, task_id: str, *events: dict, attempt_no: int = 1) -> None:
     rows = [EventRow(e["seq"], datetime.fromisoformat(e["ts"]), e["type"], e["turn_no"], e["data"]) for e in events]
     await store.append_events(task_id, attempt_no, rows)
 
 
-async def run_turn_1(store: ApiStore, ingest, task_id: str, status: str = "succeeded") -> None:
+async def run_turn_1(store: LiveStore, ingest, task_id: str, status: str = "succeeded") -> None:
     assert (await hand_out(store, task_id)).turn.kind == "run"
     put = await ingest.put(base(task_id) + "/turns/1/report", json=turn_report(1, status), headers=grant(task_id))
     assert put.status_code == 204
@@ -817,7 +818,7 @@ async def test_events_posted_to_ingest_appear_with_turn_no_in_order(deps, api, r
 
 
 async def test_live_events_stream_after_the_snapshot(api_pool, gateway, database, api, rec):
-    deps = Deps(ApiStore(api_pool), Hub(), PUBLIC, gateway)
+    deps = Deps(LiveStore(api_pool), Hub(), PUBLIC, gateway)
     task = await new_task(api)
     await bound(rec, task["id"])
     async with listening(deps.hub, database["api"]), httpx.AsyncClient(

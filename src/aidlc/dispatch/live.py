@@ -21,7 +21,7 @@ The client socket (live_protocol.py) subscribes to the Hub first, then sends a S
 durable events after the client's cursor up to high_water (or Error lagged and none when that is more than
 REPLAY_MAX), and Synced. From then on: event frames on task_events, delta frames on task_live, state frames on
 task_status and task_changed, control frames on driver_lease, and a Receipt for every command, which goes through
-ApiStore.submit like POST /commands. A frame the server fails on is answered Error internal and the socket stays
+LiveStore.submit like POST /commands. A frame the server fails on is answered Error internal and the socket stays
 open. While the socket's person holds the driver lease, the socket renews it every LEASE_RENEW_S.
 """
 from __future__ import annotations
@@ -52,7 +52,8 @@ from aidlc.contracts import (
 )
 from aidlc.dispatch.domain import Actor, DriverLease
 from aidlc.dispatch.live_domain import ingest_rows, refused_row, request_fate, steer_fate
-from aidlc.dispatch.store import ApiStore, AttemptGone, EventRecord, LinkSuperseded, SessionRows, TaskRecord, UnknownTask
+from aidlc.dispatch.live_store import LiveStore, SessionRows
+from aidlc.dispatch.store import AttemptGone, EventRecord, LinkSuperseded, TaskRecord, UnknownTask
 from aidlc.live_protocol import (
     CLOSE_BAD_FRAME,
     CLOSE_UNKNOWN_TASK,
@@ -116,7 +117,7 @@ def notify_payloads(delta: Delta) -> list[str]:
 
 
 class _Link:
-    def __init__(self, ws: WebSocket, store: ApiStore, task_id: str, attempt_no: int, epoch: int, hello: Hello) -> None:
+    def __init__(self, ws: WebSocket, store: LiveStore, task_id: str, attempt_no: int, epoch: int, hello: Hello) -> None:
         self.ws, self.store, self.task_id, self.attempt_no, self.epoch = ws, store, task_id, attempt_no, epoch
         self.current = hello.current
         self.sent: DirectiveSet | None = None
@@ -177,7 +178,7 @@ def _wakes(note: tuple[str, str], task_id: str) -> bool:
     return channel == "*" or (channel == "attempt_inbox" and payload == task_id)
 
 
-async def serve_link(ws: WebSocket, store: ApiStore, hub: Notes, task_id: str, attempt_no: int) -> None:
+async def serve_link(ws: WebSocket, store: LiveStore, hub: Notes, task_id: str, attempt_no: int) -> None:
     """One runner link, after the upgrade passed the grant and liveness checks."""
     await ws.accept()
     try:
@@ -275,7 +276,7 @@ def event_frame(e: EventRecord) -> EventFrame:
 
 
 class _Client:
-    def __init__(self, ws: WebSocket, store: ApiStore, tenant_id: str, task_id: str, actor: Actor,
+    def __init__(self, ws: WebSocket, store: LiveStore, tenant_id: str, task_id: str, actor: Actor,
                  view: Callable[[TaskRecord], dict]) -> None:
         self.ws, self.store, self.tenant_id, self.task_id, self.actor, self.view = ws, store, tenant_id, task_id, actor, view
         self.run_id = ""
@@ -371,7 +372,7 @@ class _Client:
                 await self.send(Error(code="bad_frame", detail="already authenticated"))
 
 
-async def serve_client(ws: WebSocket, store: ApiStore, hub: Notes, tenant_id: str, task_id: str, actor: Actor,
+async def serve_client(ws: WebSocket, store: LiveStore, hub: Notes, tenant_id: str, task_id: str, actor: Actor,
                        view: Callable[[TaskRecord], dict]) -> None:
     """One person's socket on one task, already accepted and authorized to READ it."""
     client = _Client(ws, store, tenant_id, task_id, actor, view)
