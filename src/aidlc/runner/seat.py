@@ -36,8 +36,10 @@ CHECKOUT_RETRY_S = 30
 # A Claude sign-in is never read, so its value is unknown here. These catch one an agent copied out, by shape:
 # Anthropic OAuth access and refresh tokens (the stub's in-session sk-ant-oat-FAKE included), any other long
 # sk-ant- key, and the value of a Claude credential file's JSON keys whatever its format.
-CLAUDE_TOKEN = re.compile(r"sk-ant-(?:oat|ort)\d*-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]{20,}")
-CLAUDE_FIELD = re.compile(r'("(?:claudeAiOauth|accessToken|refreshToken)"\s*:\s*)(?:"(?:[^"\\]|\\.){16,}"|\{[^{}]*\})')
+CLAUDE_TOKEN_PREFIX = "sk-ant-"
+CLAUDE_FIELD_KEYS = ("claudeAiOauth", "accessToken", "refreshToken")
+CLAUDE_TOKEN = re.compile(rf"{CLAUDE_TOKEN_PREFIX}(?:oat|ort)\d*-[A-Za-z0-9_-]+|{CLAUDE_TOKEN_PREFIX}[A-Za-z0-9_-]{{20,}}")
+CLAUDE_FIELD = re.compile(r'("(?:' + "|".join(CLAUDE_FIELD_KEYS) + r')"\s*:\s*)(?:"(?:[^"\\]|\\.){16,}"|\{[^{}]*\})')
 # The owner (a sign-in, a deposit) or time (another attempt's lease ending) fixes these, so the gate stays shut.
 OWNER_FIXES = frozenset({"seat_busy", "seat_not_connected", "seat_expired", "seat_revoked"})
 

@@ -10,12 +10,12 @@ from typing import Literal
 from aidlc.contracts import AgentText, DeltaKind, EventType
 
 from .events import MAX_TEXT
-from .seat import CLAUDE_FIELD, CLAUDE_TOKEN, Redactor
+from .seat import CLAUDE_FIELD, CLAUDE_FIELD_KEYS, CLAUDE_TOKEN, CLAUDE_TOKEN_PREFIX, Redactor
 
 CHUNK_WINDOW_S = 0.25
-FIELD_KEYS = ('"claudeAiOauth"', '"accessToken"', '"refreshToken"')
-TOKEN_TAIL = re.compile(r"s(?:k(?:-(?:a(?:n(?:t(?:-[A-Za-z0-9_-]*)?)?)?)?)?)?\Z")
-FIELD_TAIL = re.compile(r'"(?:claudeAiOauth|accessToken|refreshToken)"\s*(?::\s*(?:"(?:[^"\\]|\\.)*\\?|\{[^{}]*)?)?\Z')
+FIELD_KEYS = tuple(f'"{key}"' for key in CLAUDE_FIELD_KEYS)
+TOKEN_TAIL = re.compile(re.escape(CLAUDE_TOKEN_PREFIX) + r"[A-Za-z0-9_-]*\Z")
+FIELD_TAIL = re.compile(r'"(?:' + "|".join(CLAUDE_FIELD_KEYS) + r')"\s*(?::\s*(?:"(?:[^"\\]|\\.)*\\?|\{[^{}]*)?)?\Z')
 
 
 def _open_prefix(text: str, word: str) -> int | None:
@@ -48,7 +48,7 @@ class StreamRedactor:
 
     def _safe_cut(self, buf: str) -> int:
         values = self._redactor.values
-        starts = [_open_prefix(buf, w) for w in (*values, *FIELD_KEYS)]
+        starts = [_open_prefix(buf, w) for w in (*values, CLAUDE_TOKEN_PREFIX, *FIELD_KEYS)]
         starts += [m.start() for m in (TOKEN_TAIL.search(buf), FIELD_TAIL.search(buf)) if m is not None]
         cut = min((s for s in starts if s is not None), default=len(buf))
         spans = [(m.start(), m.end()) for p in (CLAUDE_TOKEN, CLAUDE_FIELD) for m in p.finditer(buf)]
