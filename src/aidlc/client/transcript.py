@@ -82,6 +82,10 @@ class Prompt:
     first_catch_up: bool = False
 
 
+def stores_rule(request: RequestView) -> bool:
+    return bool(request.tool_kind and request.rule_prefix)
+
+
 @dataclass(frozen=True)
 class Choice:
     option: RequestOption
@@ -216,10 +220,9 @@ class Transcript:
         for o in request.options:
             text = o.label or o.kind
             if o.kind == "allow_always":
-                if request.tool_kind == "execute" and request.rule_prefix:
-                    text = f"always allow commands starting with `{request.rule_prefix}`"
-                elif request.tool_kind and request.rule_prefix:
-                    text = f"always allow {request.tool_kind} `{request.rule_prefix}`"
+                if stores_rule(request):
+                    text = (f"always allow commands starting with `{request.rule_prefix}`" if request.tool_kind == "execute"
+                            else f"always allow {request.tool_kind} `{request.rule_prefix}`")
                 elif once:
                     continue
                 else:
