@@ -21,6 +21,7 @@ python -m aidlc.runner daemon
 | `BROKER_CA_FILE` | The broker's TLS CA bundle. Unset = system roots |
 | `HOME` | `/workspace/home` |
 | `WORKSPACE` | `/workspace/repo` |
+| `AIDLC_TOOLCHAIN_ENV` | From the image, not the start command: the names of the toolchain vars the agent and the verify commands get ([RUNTIME.md](RUNTIME.md)). The grant and the link key are never passed, even if named |
 
 The runner's own HTTP clients ignore `HTTP(S)_PROXY`, so a pool may set them for the owner's shell.
 

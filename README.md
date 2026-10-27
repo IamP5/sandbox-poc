@@ -37,7 +37,8 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
 
    Every line reads `PASS`. The script checks these guardrails:
    - Pod Security and an admission policy reject privileged pods and pods without gVisor.
-   - A sandbox reaches only DNS, git-server and ingest, plus its own pool's proxy port and credential-broker where its pool allows. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
+   - A sandbox reaches only DNS, git-server, ingest and package-mirror, plus its own pool's proxy port and credential-broker where its pool allows. It cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet.
+   - Every pool gets npm metadata from package-mirror, and the mirror answers any other path 404, so it is no open proxy.
    - A sandbox cannot open the live client socket: not on the public API, not on its NodePort, and ingest has no such route.
    - Only the reconciler can reach the OpenSandbox server.
    - The Kiro pool gets out only through the allowlisting egress proxy.
@@ -55,6 +56,7 @@ You need Docker Desktop (6 CPUs and 8 GB of memory are enough), `kind`, `kubectl
    - A full interactive session: live events, a follow-up, a terminal with a viewer, takeover and audit, then close.
    - Interrupt, cancel, timeout, agent and infra failures, a reconciler crash, and a sandbox lost mid-turn.
    - `plan_only`: a real agent with no plan behind it is refused, since we hold no model key.
+   - `toolchains`: in a sandbox, the verify step creates, builds, tests and serves an Angular app and screenshots it with Playwright, then builds, tests and runs a Spring Boot app from Spring Initializr. Every package comes through package-mirror. It prints `INFO  toolchains:` timings, which drop sharply once the mirror's cache is warm.
    - Live sessions with the stub over the `aidlc.session.v1` socket. Each scenario's tasks are cancelled when it ends, pass or fail, so none leaks into the next:
      - `live_stream`: deltas arrive before the turn ends and add up to the durable text.
      - `live_permission`: a prompt survives a reconnect, is answered once, and a deny writes nothing.
@@ -238,6 +240,12 @@ A provider whose tenant switch is off offers **Enable for tenant** (Claude asks 
 
 - The **stub** is a fake ACP agent (`stub_acp`). By default (`"auth": "none"`) it calls no model and needs no sign-in. Markers in the instruction pick its behaviour, such as `[stub:fail]`, `[stub:ask]`, `[stub:stream]` or `[stub:slow]`. [RUNNER-PROTOCOL.md](docs/design/RUNNER-PROTOCOL.md) lists them all. With `"auth": "subscription"` it rehearses a plan: enrolled and stored like Codex, or, with `"stub_in_session": true`, signed in at the terminal like Claude.
 - **Claude Code, Copilot, Codex and Kiro** run only on the task owner's own plan (`"auth": "subscription"`, the default for them). We hold no model key and proxy no model traffic: each agent talks to its vendor through its own pool's allowlisting `egress-proxy` port. The tenant switches each vendor on, and each person consents and connects their plan. [SUBSCRIPTIONS.md](docs/design/SUBSCRIPTIONS.md) has the flows. No real Kiro run was made during the build, so its dialect is unverified.
+
+## What a sandbox can build
+
+The agent image carries Node 22 with the Angular CLI, Temurin JDK 25 with Maven 3.9, and Playwright with headless Chromium. A sandbox has no internet, so packages come from `package-mirror` in `aidlc-system`. It is a caching nginx in front of npm, Maven Central and Spring Initializr, and every pool's NetworkPolicy allows it. The image points npm, Maven and the Maven Wrapper at it, so `npm install`, `ng new`, `mvn` and `./mvnw` work unchanged. Gradle does not: its wrapper downloads from a host the mirror does not serve.
+
+The runner passes only the env vars the image names in `AIDLC_TOOLCHAIN_ENV` to the agent and the verify commands. Agents read `/etc/aidlc/ENVIRONMENT.md` ([deploy/images/sandbox-environment.md](deploy/images/sandbox-environment.md)): how to scaffold, build, test, run a dev server in the background and look at it with Playwright. [RUNTIME.md](docs/design/RUNTIME.md) lists the mirror's routes and the env.
 
 ## Repository layout
 

@@ -519,8 +519,8 @@ class AcpDriver:
             raise AgentInfra(f"agent not found: {argv[0]}")
         fetched = await self.dialect.prepare(self.ctx) if self.dialect.prepare else {}
         self._learn(fetched)
-        env = {"PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang, **self.dialect.env(self.ctx),
-               **fetched, **self.ctx.seat_env}
+        env = {**self.ctx.tool_env, "PATH": self.ctx.path, "HOME": str(self.ctx.home), "LANG": self.ctx.lang,
+               **self.dialect.env(self.ctx), **fetched, **self.ctx.seat_env}
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=self.ctx.workspace, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

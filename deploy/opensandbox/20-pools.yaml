@@ -23,7 +23,7 @@ spec:
         emptyDir: {}
       - name: workspace
         emptyDir:
-          sizeLimit: 4Gi
+          sizeLimit: 8Gi
       - name: sandbox-state
         emptyDir: {}
       initContainers:
@@ -87,7 +87,7 @@ spec:
             memory: 256Mi
           limits:
             cpu: '2'
-            memory: 2Gi
+            memory: 4Gi
         volumeMounts:
         - name: opensandbox-bin
           mountPath: /opt/opensandbox
@@ -129,7 +129,7 @@ spec:
         emptyDir: {}
       - name: workspace
         emptyDir:
-          sizeLimit: 4Gi
+          sizeLimit: 8Gi
       - name: sandbox-state
         emptyDir: {}
       - name: broker-ca
@@ -200,7 +200,7 @@ spec:
             memory: 256Mi
           limits:
             cpu: '2'
-            memory: 2Gi
+            memory: 4Gi
         volumeMounts:
         - name: opensandbox-bin
           mountPath: /opt/opensandbox
@@ -245,7 +245,7 @@ spec:
         emptyDir: {}
       - name: workspace
         emptyDir:
-          sizeLimit: 4Gi
+          sizeLimit: 8Gi
       - name: sandbox-state
         emptyDir: {}
       initContainers:
@@ -313,7 +313,7 @@ spec:
             memory: 256Mi
           limits:
             cpu: '2'
-            memory: 2Gi
+            memory: 4Gi
         volumeMounts:
         - name: opensandbox-bin
           mountPath: /opt/opensandbox
@@ -355,7 +355,7 @@ spec:
         emptyDir: {}
       - name: workspace
         emptyDir:
-          sizeLimit: 4Gi
+          sizeLimit: 8Gi
       - name: sandbox-state
         emptyDir: {}
       - name: broker-ca
@@ -426,7 +426,7 @@ spec:
             memory: 256Mi
           limits:
             cpu: '2'
-            memory: 2Gi
+            memory: 4Gi
         volumeMounts:
         - name: opensandbox-bin
           mountPath: /opt/opensandbox
@@ -471,7 +471,7 @@ spec:
         emptyDir: {}
       - name: workspace
         emptyDir:
-          sizeLimit: 4Gi
+          sizeLimit: 8Gi
       - name: sandbox-state
         emptyDir: {}
       - name: broker-ca
@@ -542,7 +542,7 @@ spec:
             memory: 256Mi
           limits:
             cpu: '2'
-            memory: 2Gi
+            memory: 4Gi
         volumeMounts:
         - name: opensandbox-bin
           mountPath: /opt/opensandbox
@@ -587,7 +587,7 @@ spec:
         emptyDir: {}
       - name: workspace
         emptyDir:
-          sizeLimit: 4Gi
+          sizeLimit: 8Gi
       - name: sandbox-state
         emptyDir: {}
       - name: broker-ca
@@ -654,7 +654,7 @@ spec:
             memory: 256Mi
           limits:
             cpu: '2'
-            memory: 2Gi
+            memory: 4Gi
         volumeMounts:
         - name: opensandbox-bin
           mountPath: /opt/opensandbox

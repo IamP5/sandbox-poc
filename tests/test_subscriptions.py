@@ -361,7 +361,7 @@ def test_each_profile_renders_a_pool_and_a_policy_that_allow_exactly_its_rule(pr
     meta = pool_meta(profile)
     policy = network_policy(profile)
     assert meta["name"] == rule.pool and meta["labels"] == policy["spec"]["podSelector"]["matchLabels"]
-    expected = {"kube-dns": [53, 53], "git-server": [8080], "dispatch-api": [8081]}
+    expected = {"kube-dns": [53, 53], "git-server": [8080], "dispatch-api": [8081], "package-mirror": [8080]}
     if rule.proxy_port is not None:
         expected["egress-proxy"] = [rule.proxy_port]
         assert listeners()[rule.proxy_port] == rule.hosts

@@ -4,4 +4,6 @@ docs
 tests
 deploy
 !deploy/images/copilot-acp
+!deploy/images/maven-settings.xml
+!deploy/images/sandbox-environment.md
 **/__pycache__

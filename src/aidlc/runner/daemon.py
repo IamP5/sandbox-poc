@@ -9,7 +9,8 @@ import logging
 import os
 import signal
 import sys
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -80,6 +81,10 @@ SECRET_IN_PATCH = "the patch contains the owner's credential and was not publish
 FINAL_SYNC_S = 15
 CANCEL_GRACE_S = 10.0
 TASK_POINTER = "Context files, verify commands and rules for this task are in .aidlc/TASK.md."
+# The image names the toolchain env (package mirror, JDK, browser) its agents and verify commands get. Nothing else
+# of the runner's own env reaches them.
+TOOLCHAIN_ENV = "AIDLC_TOOLCHAIN_ENV"
+ENVIRONMENT_GUIDE = "/etc/aidlc/ENVIRONMENT.md"
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,7 @@ class Config:
     broker_ca: str | None = None  # the broker's TLS CA bundle; None = system roots
     seat_tick_s: float = 5
     link_key: str = ""
+    tool_env: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -117,11 +123,14 @@ class Config:
             broker_ca=env.get("BROKER_CA_FILE") or None,
             seat_tick_s=float(env.get("AIDLC_SEAT_TICK_S", "5")),
             link_key=env.get(LINK_KEY_ENV, ""),
+            tool_env={name: env[name] for name in env.get(TOOLCHAIN_ENV, "").split()
+                      if name in env and name not in (GRANT_ENV, LINK_KEY_ENV)},
         )
 
     def base_env(self) -> dict[str, str]:
-        """What git and the verify commands see. Never the runner's own env, which holds the grant."""
-        return {"PATH": self.path, "HOME": str(self.home), "LANG": self.lang, "GIT_TERMINAL_PROMPT": "0"}
+        """What git and the verify commands see: the image's toolchain env and our own. Never the runner's own env,
+        which holds the grant."""
+        return {**self.tool_env, "PATH": self.path, "HOME": str(self.home), "LANG": self.lang, "GIT_TERMINAL_PROMPT": "0"}
 
 
 def grant_attempt(token: str) -> AttemptGrant:
@@ -540,7 +549,7 @@ class LiveSession(Session):
             ctx = SessionContext(
                 inp=self.inp, workspace=self.cfg.workspace, home=self.cfg.home,
                 egress_proxy_url=self.cfg.egress_proxy_url, path=self.cfg.path, lang=self.cfg.lang,
-                seat_env=self.seat.env() if self.seat else {})
+                tool_env=self.cfg.tool_env, seat_env=self.seat.env() if self.seat else {})
             driver = AcpDriver(self.dialect, ctx, self.on_update, self.on_request, learn=self.redactor.learn)
             want = self.settings or ApplySettings(rev=-1, settings=LiveSettings(mode=self.broker.mode))
             try:
@@ -729,6 +738,7 @@ def write_task_files(workspace: Path, inp: RunnerInput) -> None:
         f"{attended}"
         "- Work only inside this repository. Do not modify `.aidlc/`.\n"
         "- Do not push or change remotes. Your working tree is collected after each turn.\n"
+        f"- Read {ENVIRONMENT_GUIDE} before you install packages, build, test or run an app.\n"
         "- Finish with a short summary of what you changed.\n"
     )
 

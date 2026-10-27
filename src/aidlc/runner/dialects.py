@@ -48,6 +48,7 @@ class SessionContext:
     egress_proxy_url: str | None = None
     path: str = "/usr/local/bin:/usr/bin:/bin"
     lang: str = "C.UTF-8"
+    tool_env: Mapping[str, str] = field(default_factory=dict)
     seat_env: Mapping[str, str] = field(default_factory=dict)
 
     @property

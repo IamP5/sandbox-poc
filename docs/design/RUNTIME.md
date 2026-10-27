@@ -20,6 +20,7 @@ One table per process. Change a name here first, then in code and manifests. The
 | `aidlc/dispatch:dev` | `deploy/images/dispatch.Dockerfile`, extras `server` | `python -m aidlc.dispatch.api`, `aidlc.dispatch.reconciler`, `aidlc.dispatch.attach`, `aidlc.egress_proxy`, `aidlc.broker.app` |
 | `aidlc/agent-sandbox:dev` | `deploy/images/agent-sandbox.Dockerfile`, extras `runner` | the Pool image: `python -m aidlc.runner daemon` and `status`, plus `claude`, `copilot`, `codex`, `kiro-cli`, and `aidlc-stub-login` for the stub's sign-in at the terminal. The live path's ACP agents: `claude-agent-acp` 0.95.0 and `codex-acp` 2.2.2 (npm, global, each running the image's pinned CLI instead of the copy its package carries), `/opt/aidlc/copilot-acp/index.js` (ours, over `@github/copilot-sdk` 1.0.26), `kiro-cli acp`, and `python -m aidlc.runner.stub_acp` |
 | `aidlc/git-server:dev` | `deploy/images/git-server.Dockerfile` | serves `/repos/<name>.git` over smart HTTP |
+| `docker.io/nginxinc/nginx-unprivileged:1.30.6-alpine` | upstream | `package-mirror`, configured by the ConfigMap in `deploy/k8s/40-package-mirror.yaml` |
 | `docker.io/opensandbox/*:release-1.1.1` | upstream | server, controller, execd, task-executor |
 
 ## Services
@@ -32,6 +33,7 @@ One table per process. Change a name here first, then in code and manifests. The
 | `egress-proxy` (aidlc-system) | 3128 Kiro, 3129 anthropic, 3130 openai, 3131 github; the Service is rendered from `EGRESS` into `deploy/opensandbox/30-egress.yaml` | each vendor pool on its own port only; CONNECT on 443 to that port's allowlisted hosts |
 | `credential-broker` (aidlc-system) | 8083, TLS from the CA `up.sh` generates | runners in the pools whose `EGRESS` rule has `broker` (vendor, openai, github, stub), with the attempt grant. The browser posts a pasted key to `/v1/deposit`, through a port-forward on kind |
 | `git-server` (aidlc-system) | 8080 | sandboxes clone (read only); reconciler pushes (Basic auth `publisher:<GIT_PUSH_TOKEN>`) |
+| `package-mirror` (aidlc-system) | 8080: `/npm/` (registry.npmjs.org), `/maven2/` (repo.maven.apache.org/maven2), `/initializr/` (start.spring.io, not cached). Any other path is 404 | every sandbox pool (`egress_render.network_policy`). A caching nginx with its cache on the PVC `package-mirror-cache`. npm metadata is cached 10 min, keyed by `Accept`, and keeps its registry.npmjs.org tarball URLs, so lockfiles stay portable (npm's default `replace-registry-host` fetches them here); tarballs and Maven artifacts for a year, `maven-metadata.xml` 10 min. A stale copy is served while upstream fails |
 | `postgres` (aidlc-system) | 5432 | api, reconciler, attach, credential-broker |
 | `opensandbox-server` (opensandbox-system) | 80, `/v1` | reconciler and attach only (NetworkPolicy `server-clients`) |
 | execd in each sandbox | 44772 | OpenSandbox server proxy only |
@@ -89,6 +91,25 @@ The reconciler has no Kubernetes credential. The rest of a runner's env comes fr
 | `BROKER_TLS_CERT`, `BROKER_TLS_KEY` | `/etc/broker-tls/tls.crt`, `/etc/broker-tls/tls.key`; unset = plain HTTP |
 | `BROKER_PORT` | `8083` |
 | `BROKER_CORS_ORIGINS` | comma-separated origins allowed to post a deposit from a browser; unset on kind |
+
+### Sandbox toolchains (agent image)
+
+The image sets these, and lists their names in `AIDLC_TOOLCHAIN_ENV`. The runner passes exactly those names to the agent and the verify commands, beneath its own and the vendor's env (`Config.tool_env`). The owner's terminal gets them as container env.
+
+| Var | Value |
+|---|---|
+| `NPM_CONFIG_REGISTRY` | `http://package-mirror.aidlc-system:8080/npm/` |
+| `MVNW_REPOURL` | `http://package-mirror.aidlc-system:8080/maven2`, where the Maven Wrapper fetches Maven |
+| `MAVEN_ARGS` | `-gs /etc/maven/settings.xml -Dmaven.repo.local=/workspace/home/.m2/repository`: a mirror of `*` to `/maven2`, for `mvn` and for the Maven a wrapper downloads, and a local repository inside the workspace volume (Java takes its home from passwd, not `$HOME`) |
+| `NPM_CONFIG_UPDATE_NOTIFIER` | `false`: no update notice on every npm command |
+| `SPRING_INITIALIZR_URL` | `http://package-mirror.aidlc-system:8080/initializr` |
+| `JAVA_HOME` | `/opt/java/openjdk` (Temurin 25) |
+| `CHROME_BIN` | `/usr/local/bin/google-chrome`, a wrapper that runs Playwright's headless Chromium with `--no-sandbox` |
+| `PLAYWRIGHT_BROWSERS_PATH` | `/opt/ms-playwright` |
+| `NODE_PATH` | `/usr/local/lib/node_modules`, so a script can `require('playwright')` |
+| `NG_CLI_ANALYTICS` | `false` |
+
+What agents read about it is `deploy/images/sandbox-environment.md`, at `/etc/aidlc/ENVIRONMENT.md` and as Claude Code's managed memory `/etc/claude-code/CLAUDE.md`. TASK.md points at it.
 
 ## Public API (port 8080, `Authorization: Bearer <tenant token>`)
 

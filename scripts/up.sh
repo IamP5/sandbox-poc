@@ -31,6 +31,9 @@ kubectl delete namespace keda --ignore-not-found --wait=false >/dev/null
 docker build -q -t aidlc/dispatch:dev -f deploy/images/dispatch.Dockerfile . >/dev/null
 docker build -q -t aidlc/git-server:dev -f deploy/images/git-server.Dockerfile deploy/images >/dev/null
 docker build -q -t aidlc/agent-sandbox:dev -f deploy/images/agent-sandbox.Dockerfile . >/dev/null
+# Each load leaves the replaced image behind on the nodes, and a few rebuilds of the agent image fill their disks.
+# Prune before loading: after it, nothing runs the new image yet and the prune would delete it.
+for n in $(kind get nodes --name "$CLUSTER"); do docker exec "$n" crictl rmi --prune >/dev/null 2>&1 || true; done
 kind load docker-image --name "$CLUSTER" aidlc/dispatch:dev aidlc/git-server:dev >/dev/null
 # The agent image is large and only sandbox pods use it, so only the workers get it.
 kind load docker-image --name "$CLUSTER" --nodes "$CLUSTER-worker,$CLUSTER-worker2" aidlc/agent-sandbox:dev >/dev/null
@@ -108,6 +111,11 @@ schema_hash=$(shasum -a 256 db/schema.sql | cut -c1-16)
 kubectl -n aidlc-system patch deploy postgres --type merge >/dev/null \
   -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"aidlc.io/schema-hash\":\"$schema_hash\"}}}}}"
 kubectl -n aidlc-system rollout status deploy/postgres --timeout=180s >/dev/null
+# package-mirror reads its nginx.conf only at start, so a config change restarts it. Its cache lives on a PVC.
+mirror_hash=$(shasum -a 256 deploy/k8s/40-package-mirror.yaml | cut -c1-16)
+kubectl -n aidlc-system patch deploy package-mirror --type merge >/dev/null \
+  -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"aidlc.io/config-hash\":\"$mirror_hash\"}}}}}"
+kubectl -n aidlc-system rollout status deploy/package-mirror --timeout=180s >/dev/null
 # Warm sandboxes keep the image they started with, so a rebuilt agent image changes the pool template;
 # OpenSandbox then replaces the idle sandboxes and leaves claimed ones alone.
 agent_image=$(docker image inspect aidlc/agent-sandbox:dev -f '{{.Id}}' | cut -c8-23)

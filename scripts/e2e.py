@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 
 import httpx
 
@@ -302,6 +303,60 @@ def s_plan_only() -> None:
           (r.status_code, r.text[:200]))
 
 
+# --------------------------------------------------------------------------- toolchains
+
+WAIT_FOR = 'i=0; until curl -fs {url} > /dev/null; do i=$((i+1)); [ $i -lt 300 ] || {{ cat {log}; exit 1; }}; sleep 1; done'
+PAGE_CHECK = """const { chromium } = require('playwright');
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  await page.goto('http://localhost:4200');
+  const title = await page.title(), heading = await page.textContent('h1');
+  await page.screenshot({ path: '/tmp/ngapp.png' });
+  await browser.close();
+  console.log(`title=${title} h1=${heading}`);
+  process.exit(title === 'Ngapp' && heading.includes('ngapp') ? 0 : 1);
+})();"""
+TOOLCHAIN_VERIFY = [
+    "set -e; cd /tmp; rm -rf ngapp; ng new ngapp --defaults --skip-git; cd ngapp; ng build; ng test --watch=false",
+    "set -e; cd /tmp/ngapp; ng serve --port 4200 > /tmp/ng.log 2>&1 & pid=$!; trap 'kill $pid' EXIT; "
+    + WAIT_FOR.format(url="http://localhost:4200", log="/tmp/ng.log")
+    + "; curl -fs http://localhost:4200 | grep -q '<app-root'; cat > /tmp/page.js <<'JS'\n" + PAGE_CHECK + "\nJS\n"
+    "node /tmp/page.js; test -s /tmp/ngapp.png; playwright screenshot http://localhost:4200 /tmp/cli.png; test -s /tmp/cli.png",
+    "set -e; cd /tmp; rm -rf boot boot.zip; curl -fsS -o boot.zip "
+    "\"$SPRING_INITIALIZR_URL/starter.zip?type=maven-project&javaVersion=25&groupId=com.example&artifactId=boot"
+    "&dependencies=web,actuator\"; unzip -q boot.zip -d boot; cd boot; ./mvnw -q test; ./mvnw -q -DskipTests package; "
+    "java -jar target/boot-0.0.1-SNAPSHOT.jar > /tmp/boot.log 2>&1 & pid=$!; trap 'kill $pid' EXIT; "
+    + WAIT_FOR.format(url="http://localhost:8080/actuator/health", log="/tmp/boot.log")
+    + "; curl -fs http://localhost:8080/actuator/health | grep -q UP",
+]
+
+
+def s_toolchains() -> None:
+    """A sandbox creates, builds, tests, serves and screenshots an Angular app, and builds, tests and runs a Spring
+    Boot app, with packages only through package-mirror. The runner's verify step runs it with the toolchain env."""
+    body = task("toolchains", sleep_s=0, turn_timeout_s=3600)
+    body["verify_commands"] = TOOLCHAIN_VERIFY
+    t0 = time.time()
+    r = post_run([body])
+    check(r.status_code == 201, "toolchains: POST /v1/runs -> 201", r.text[:200])
+    tid = r.json()["tasks"][0]["id"]
+    seen = events_of(tid, lambda e, d: e == "turn.finished", timeout_s=3 * 600 + 300)
+    at = {e: datetime.fromisoformat(d["ts"]) for e, d, _ in seen if e in ("turn.started", "turn.finished")}
+    verified = [d for e, d, _ in seen if e == "verify.finished"]
+    names = ["angular new+build+test", "angular serve+screenshot", "spring boot test+run"]
+    for name, d in zip(names, verified, strict=False):
+        check(d["data"]["exit_code"] == 0, f"toolchains: {name} exits 0", d["data"]["output_tail"][-1500:])
+    check(len(verified) == len(names), "toolchains: every verify command ran", len(verified))
+    v = wait_tasks([tid], 120)[tid]
+    check(v["state"] == "succeeded", "toolchains: the task succeeded", (v["state"], v["reason"]))
+    agent_done = max((datetime.fromisoformat(d["ts"]) for e, d, _ in seen if e.startswith("agent.")), default=at.get("turn.started"))
+    marks = [agent_done, *(datetime.fromisoformat(d["ts"]) for d in verified)]
+    took = ", ".join(f"{n} {(end - start).total_seconds():.0f}s" for n, start, end in zip(names, marks, marks[1:], strict=False))
+    turn = (at["turn.finished"] - at["turn.started"]).total_seconds() if len(at) == 2 else -1
+    print(f"INFO  toolchains: {took}; turn {turn:.0f}s; POST -> done {time.time() - t0:.0f}s")
+
+
 # --------------------------------------------------------------------------- subscriptions (the stub profiles)
 
 OWNER = f"dev-{uuid.uuid4().hex[:6]}"  # a fresh person per suite run, so the seat starts empty
@@ -585,7 +640,7 @@ def s_broker_tls() -> None:
 SCENARIOS = {
     "fanout": s_fanout, "latency": s_latency, "idempotency": s_idempotency, "interactive": s_interactive,
     "interrupt": s_interrupt, "cancel": s_cancel, "timeout": s_timeout, "failures": s_failures, "crash": s_crash,
-    "lost": s_lost, "plan_only": s_plan_only, "broker_tls": s_broker_tls, "sub_enroll": s_sub_enroll,
+    "lost": s_lost, "plan_only": s_plan_only, "toolchains": s_toolchains, "broker_tls": s_broker_tls, "sub_enroll": s_sub_enroll,
     "sub_work": s_sub_work, "sub_in_session": s_sub_in_session, "sub_revoke": s_sub_revoke, "live_stream": s_live_stream,
     "live_permission": s_live_permission, "live_interrupt": s_live_interrupt, "live_stuck": s_live_stuck,
     "live_steer": s_live_steer, "live_settings": s_live_settings, "live_driver": s_live_driver,

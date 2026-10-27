@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Global Maven settings in the agent image. MAVEN_ARGS passes them to every mvn and ./mvnw, so every repository
+     resolves through the in-cluster package-mirror: sandboxes have no route to Maven Central. -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+  <mirrors>
+    <mirror>
+      <id>package-mirror</id>
+      <name>aidlc package-mirror (Maven Central)</name>
+      <url>http://package-mirror.aidlc-system:8080/maven2</url>
+      <mirrorOf>*</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>

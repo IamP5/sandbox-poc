@@ -11,7 +11,7 @@ spec:
   securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
   volumes:
     - {name: opensandbox-bin, emptyDir: {}}
-    - {name: workspace, emptyDir: {sizeLimit: 4Gi}}
+    - {name: workspace, emptyDir: {sizeLimit: 8Gi}}
     - {name: sandbox-state, emptyDir: {}}
   initContainers:
     - name: task-executor-installer
@@ -34,7 +34,7 @@ spec:
         - {name: EXECD_ENVS, value: /opt/opensandbox/.env}
         - {name: EXECD, value: /opt/opensandbox/execd}
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
-      resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "2", memory: 2Gi}}
+      resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "2", memory: 4Gi}}
       volumeMounts:
         - {name: opensandbox-bin, mountPath: /opt/opensandbox}
         - {name: workspace, mountPath: /workspace}

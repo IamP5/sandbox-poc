@@ -22,6 +22,7 @@ EGRESS_LABEL = "aidlc.io/egress"
 GIT_SERVER_PORT = 8080
 INGEST_PORT = 8081  # dispatch-api
 BROKER_PORT = 8083
+PACKAGE_MIRROR_PORT = 8080  # npm, Maven Central and Spring Initializr, cached (deploy/k8s/40-package-mirror.yaml)
 SANDBOX_HOME = "/workspace/home"
 BROKER_URL = f"https://credential-broker.{SYSTEM_NAMESPACE}:{BROKER_PORT}"
 BROKER_CA_DIR = "/etc/aidlc/broker"
@@ -113,8 +114,8 @@ def _system(app: str, port: int) -> dict:
 
 
 def network_policy(profile: EgressProfile) -> dict:
-    """DNS, git-server and ingest always; the profile's own proxy port and credential-broker only where its rule
-    says so. Nothing else leaves the pod."""
+    """DNS, git-server, ingest and package-mirror always; the profile's own proxy port and credential-broker only
+    where its rule says so. Nothing else leaves the pod."""
     rule = EGRESS[profile]
     egress = [
         {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
@@ -123,6 +124,7 @@ def network_policy(profile: EgressProfile) -> dict:
         _system("git-server", GIT_SERVER_PORT),
     ]
     egress.append(_system("dispatch-api", INGEST_PORT))
+    egress.append(_system("package-mirror", PACKAGE_MIRROR_PORT))
     if rule.proxy_port is not None:
         egress.append(_system("egress-proxy", rule.proxy_port))
     if rule.broker:

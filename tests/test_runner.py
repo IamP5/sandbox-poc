@@ -718,6 +718,27 @@ def test_owner_key_reaches_only_the_agent_and_never_leaves_the_sandbox(tmp_path,
     assert key not in h.everything() and key not in caplog.text
 
 
+def test_only_the_named_toolchain_env_reaches_the_agent_and_the_verify_commands(tmp_path, git_url):
+    mirror = "http://package-mirror.test:8080/npm/"
+    start_env = {"INGEST_URL": "http://ingest", "GIT_URL": "http://git", "AIDLC_GRANT": GRANT, "UNNAMED": "container",
+                 "AIDLC_TOOLCHAIN_ENV": "NPM_CONFIG_REGISTRY AIDLC_GRANT NOT_SET", "NPM_CONFIG_REGISTRY": mirror}
+
+    def script(f, cur):
+        if cur:
+            return WAIT
+        return run(1, "[stub:env]") if 1 not in f.turns else close()
+
+    h = Harness(tmp_path, git_url, script,
+                verify=(f'test "$NPM_CONFIG_REGISTRY" = {mirror} && test -z "$UNNAMED$AIDLC_GRANT$NOT_SET"',))
+    h.cfg = dataclasses.replace(h.cfg, tool_env=Config.from_env(start_env).tool_env)
+    assert h.run() == 0
+    t1 = h.ingest.turns[1]
+    assert (t1.status, t1.verification_passed) == ("succeeded", True), "the verify command saw only the named env"
+    text = "".join(e.data["text"] for e in h.ingest.events.values() if e.type == "agent.text")
+    assert f"NPM_CONFIG_REGISTRY={mirror}" in text, text
+    assert "AIDLC_GRANT=None" in text, "the grant never reaches the agent, even when the image names it"
+
+
 CLAUDE_AT = "sk-ant-oat01-FAKE" + "0123456789abcdef" * 4
 CLAUDE_RT = "sk-ant-ort01-FAKE" + "fedcba9876543210" * 4
 OPAQUE = "opaque-FAKE-future-format-0123456789"

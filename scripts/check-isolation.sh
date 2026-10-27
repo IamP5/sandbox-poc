@@ -52,6 +52,10 @@ spec:
           sleep 4
           try() { if wget -q -T 4 -O /dev/null "\$2" 2>/dev/null; then echo "\$1 open"; else echo "\$1 closed"; fi; }
           port() { nc -z -w 4 "\$2" "\$3" && echo "\$1 open" || echo "\$1 closed"; }
+          mirror() {
+            wget -q -T 15 -O /dev/null http://package-mirror.aidlc-system:8080/npm/left-pad 2>/dev/null && echo 'mirror open' || echo 'mirror closed'
+            wget -q -T 15 -O /dev/null http://package-mirror.aidlc-system:8080/v2/library/busybox 2>&1 | grep -q ' 404 ' && echo 'mirror-other 404' || echo 'mirror-other not-404'
+          }
 $(sed 's/^/          /' <<<"$script")
       securityContext: $CSC
 EOF
@@ -61,12 +65,17 @@ EOF
 }
 
 expect() { grep -qx "$1" <<<"$out" && pass "$2" || bad "$2 (got: $(grep "^${1%% *} " <<<"$out"))"; }
+expect_mirror() {
+  expect "mirror open" "$1: package-mirror serves npm metadata"
+  expect "mirror-other 404" "$1: package-mirror answers any other path 404, so it is no open proxy"
+}
 
 out=$(run_probe $NS net-probe '{aidlc.io/egress: sandbox}' gvisor "
 try git-server http://git-server.aidlc-system:8080/healthz
 try ingest http://dispatch-api.aidlc-system:8081/healthz
 port broker credential-broker.aidlc-system 8083
 try internet http://example.com
+mirror
 try apiserver https://kubernetes.default.svc
 try dispatch-public http://dispatch-api.aidlc-system:8080/healthz
 try opensandbox-server http://opensandbox-server.opensandbox-system/health
@@ -84,6 +93,7 @@ expect "git-server open" "sandbox can clone from git-server"
 expect "ingest open" "sandbox can reach ingest"
 expect "broker closed" "the offline pool cannot reach credential-broker"
 expect "internet closed" "sandbox cannot reach the internet"
+expect_mirror "sandbox"
 expect "apiserver closed" "sandbox cannot reach the kube-apiserver"
 expect "dispatch-public closed" "sandbox cannot reach the public dispatch API"
 expect "opensandbox-server closed" "sandbox cannot reach the OpenSandbox server"
@@ -124,7 +134,8 @@ ports="3128 3129 3130 3131"
 # label own-port broker allowed-host refused-host
 while read -r label own broker allow refuse; do
   script="port broker credential-broker.aidlc-system 8083
-try internet http://example.com"
+try internet http://example.com
+mirror"
   for p in $ports; do script+=$'\n'"port p$p egress-proxy.aidlc-system $p"; done
   if [[ $own != - ]]; then
     script+=$'\n'"printf 'CONNECT $refuse:443 HTTP/1.1\r\nHost: $refuse\r\n\r\n' | nc -w 6 egress-proxy.aidlc-system $own | head -1 | grep -q ' 403 ' && echo 'refuse ok' || echo 'refuse broken'"
@@ -133,6 +144,7 @@ try internet http://example.com"
   out=$(run_probe $NS "${label}-probe" "{aidlc.io/egress: $label}" gvisor "$script")
   expect "broker $broker" "$label pool: credential-broker $broker"
   expect "internet closed" "$label pool: no direct internet"
+  expect_mirror "$label pool"
   for p in $ports; do
     want=$([[ $p == "$own" ]] && echo open || echo closed)
     expect "p$p $want" "$label pool: egress-proxy :$p $want"
