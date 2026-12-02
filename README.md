@@ -1,14 +1,14 @@
-# AIDLC cloud agents: coding agents in isolated Kubernetes sandboxes
+# Agent sandbox PoC: coding agents in isolated Kubernetes sandboxes
 
 A proof of concept that runs Claude Code, GitHub Copilot, Codex and Kiro as live, steerable sessions in gVisor sandboxes on Kubernetes, with a network allowlist per vendor and no model key held by the platform.
 
-AIDLC is a collaborative app where a team keeps its specs and tasks, modeled on AWS AI-DLC ([awslabs/aidlc-workflows](https://github.com/awslabs/aidlc-workflows)). This repository is the cloud-agent backend for that app. A tech lead or developer starts a task with one of the four agent CLIs, follows the agent live, sends follow-up instructions, and opens a terminal into the same sandbox. Every turn lands as a commit on the branch `aidlc/<task_id>`, and batch fan-out with nobody watching uses the same API. Everything runs on a local kind cluster, and scripts prove each isolation layer on that cluster.
+A tech lead or developer starts a task with one of the four agent CLIs, follows the agent live, sends follow-up instructions, and opens a terminal into the same sandbox. Every turn lands as a commit on the branch `aidlc/<task_id>`, and batch fan-out with nobody watching uses the same API. Everything runs on a local kind cluster, and scripts prove each isolation layer on that cluster.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  client["AIDLC app, aidlc CLI, or Zed over ACP"] -- "REST, SSE, WS aidlc.session.v1" --> api["dispatch-api<br/>public :8080, ingest :8081"]
+  client["Web app, aidlc CLI, or Zed over ACP"] -- "REST, SSE, WS aidlc.session.v1" --> api["dispatch-api<br/>public :8080, ingest :8081"]
   term["browser terminal"] -- "WS + single-use ticket" --> att["dispatch-attach :8082"]
   api --> pg[("Postgres<br/>one role per writer")]
   att --> pg
