@@ -1,6 +1,36 @@
-# AIDLC cloud agents PoC
+# Agent sandbox PoC: coding agents in isolated Kubernetes sandboxes
 
-This PoC runs coding agents for the AIDLC app in isolated OpenSandbox sandboxes on Kubernetes. A tech lead or developer starts a task with Claude Code, GitHub Copilot, Codex or Kiro. They follow the agent live, send it follow-up instructions, and open a terminal into the same sandbox. Every turn lands as a commit on the branch `aidlc/<task_id>`. Batch fan-out with nobody watching uses the same API. Everything runs on a local kind cluster.
+A proof of concept that runs Claude Code, GitHub Copilot, Codex and Kiro as live, steerable sessions in gVisor sandboxes on Kubernetes, with a network allowlist per vendor and no model key held by the platform.
+
+A tech lead or developer starts a task with one of the four agent CLIs, follows the agent live, sends follow-up instructions, and opens a terminal into the same sandbox. Every turn lands as a commit on the branch `aidlc/<task_id>`, and batch fan-out with nobody watching uses the same API. Everything runs on a local kind cluster, and scripts prove each isolation layer on that cluster.
+
+## Architecture
+
+![Architecture: clients reach dispatch-api and dispatch-attach in the control plane, the reconciler claims sandboxes from the OpenSandbox server, and a runner in a gVisor pool leaves only through package-mirror or its own egress-proxy port](docs/readme/architecture.svg)
+
+Dashed lines are paths that only some pools have. The diagram source is [docs/readme/architecture.mmd](docs/readme/architecture.mmd), rendered with [Pele](https://pele.run).
+
+The full set of diagrams, with sequence flows and the secret map, is one page: [docs/architecture/index.html](docs/architecture/index.html). [docs/design/DESIGN.md](docs/design/DESIGN.md) explains each choice.
+
+## Technical highlights
+
+- **gVisor is enforced at admission, not just configured.** Every pool template sets `runtimeClassName: gvisor`, and a ValidatingAdmissionPolicy ([deploy/k8s/55-require-gvisor.yaml](deploy/k8s/55-require-gvisor.yaml)) rejects any pod in `aidlc-os-sandboxes` without it. Pods run under Pod Security `restricted` as uid 10001, with all capabilities dropped, the RuntimeDefault seccomp profile, and no service account token.
+- **Each sandbox pool has its own network allowlist.** Six pools, one per egress profile, get default-deny NetworkPolicies generated from `EGRESS` in [src/aidlc/contracts.py](src/aidlc/contracts.py) by `python -m aidlc.egress_render`, and `up.sh` refuses to deploy files that drifted. A vendor pool leaves the cluster only through its own allowlisting CONNECT port on `egress-proxy`. Packages come from a caching `package-mirror` that answers any other path with 404.
+- **The platform holds no model key.** Every real agent runs on its owner's own vendor plan. Stored credentials are sealed by `credential-broker` with AES-256-GCM envelope encryption, and the seat is bound as AAD, so a row copied to another seat does not decrypt. A Claude sign-in is typed at the sandbox terminal each session and never stored, and the `aidlc-runner-anthropic` pool has no route to the broker. The runner makes itself undumpable, so the agent's uid cannot read the runner's link key.
+- **Isolation is tested from inside the sandboxes.** [scripts/check-isolation.sh](scripts/check-isolation.sh) prints `PASS` or `FAIL` for each guardrail: admission rejects privileged and non-gVisor pods, a sandbox cannot reach another sandbox's execd, the OpenSandbox server, Postgres, the apiserver or the internet, and each vendor pool reaches only that vendor's hosts.
+- **The lifecycle survives crashes and duplicate creates.** OpenSandbox generates sandbox ids and has no idempotency key, so the reconciler lists by label before it creates, binds a sandbox once, mints the credential only after the bind, and deletes strays. All lifecycle rules are pure functions, and a property-based simulator ([tests/test_domain_sim.py](tests/test_domain_sim.py)) drives them through random crashes, lost create responses and list lag.
+- **An end-to-end suite runs against the real cluster.** [scripts/e2e.py](scripts/e2e.py) covers fan-out under quota, interactive sessions, terminals with takeover and audit, a reconciler crash, a sandbox lost mid-turn, live permission prompts, and the subscription flows through credential-broker. Each turn report becomes a commit with a fixed tree, parent, author and date, so publishing again is a no-op.
+
+## Tech stack
+
+- Python 3.12, FastAPI, uvicorn, asyncpg, Pydantic, and `cryptography`
+- PostgreSQL 17
+- Kubernetes on kind, gVisor, OpenSandbox 1.1.1 from its Helm chart, NetworkPolicies, and ValidatingAdmissionPolicy
+- Agent Client Protocol (ACP) to drive the agent CLIs, and a WebSocket session protocol, `aidlc.session.v1`
+- Angular 22 and TypeScript for the demo web app in `web/app/`
+- pytest with Hypothesis for unit and property tests
+
+## Design documents
 
 - Architecture diagrams, one page to open in a browser: [docs/architecture/index.html](docs/architecture/index.html). `node scripts/check_diagrams.mjs` renders each one.
 - Design and the reasons behind it: [docs/design/DESIGN.md](docs/design/DESIGN.md)
