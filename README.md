@@ -6,27 +6,9 @@ A tech lead or developer starts a task with one of the four agent CLIs, follows 
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  client["Web app, aidlc CLI, or Zed over ACP"] -- "REST, SSE, WS aidlc.session.v1" --> api["dispatch-api<br/>public :8080, ingest :8081"]
-  term["browser terminal"] -- "WS + single-use ticket" --> att["dispatch-attach :8082"]
-  api --> pg[("Postgres<br/>one role per writer")]
-  att --> pg
-  rec["dispatch-reconciler<br/>lifecycle and publisher"] --> pg
-  rec -- "claim warm sandbox, start runner, delete" --> os["OpenSandbox server"]
-  att -- "PTY" --> os
-  subgraph pools["Sandbox pools: gVisor, default-deny NetworkPolicy, one pool per egress profile"]
-    box["runner daemon + agent CLI<br/>Claude Code, Copilot, Codex, Kiro"]
-  end
-  os -- "execd" --> box
-  box -- "link WS, turn reports" --> api
-  box -- "npm, Maven" --> mirror["package-mirror"]
-  box -. "vendor pools only, one port each" .-> px["egress-proxy<br/>CONNECT allowlist"]
-  px -. "the owner's plan, 443" .-> vendor["agent vendor"]
-  box -. "stored seats only, TLS" .-> br["credential-broker<br/>AES-256-GCM, KEK"]
-  br --> pg
-  rec -- "one commit per turn" --> git["git-server<br/>branch aidlc/task_id"]
-```
+![Architecture: clients reach dispatch-api and dispatch-attach in the control plane, the reconciler claims sandboxes from the OpenSandbox server, and a runner in a gVisor pool leaves only through package-mirror or its own egress-proxy port](docs/readme/architecture.svg)
+
+Dashed lines are paths that only some pools have. The diagram source is [docs/readme/architecture.mmd](docs/readme/architecture.mmd), rendered with [Pele](https://pele.run).
 
 The full set of diagrams, with sequence flows and the secret map, is one page: [docs/architecture/index.html](docs/architecture/index.html). [docs/design/DESIGN.md](docs/design/DESIGN.md) explains each choice.
 
